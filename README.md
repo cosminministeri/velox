@@ -4,7 +4,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/Release-v0.23.0-6EB5FF?style=for-the-badge&labelColor=151518)](https://github.com/cosminministeri/velox/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.24.0-6EB5FF?style=for-the-badge&labelColor=151518)](https://github.com/cosminministeri/velox/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Native_Core_%26_Windows-F97316?style=for-the-badge&logo=rust&logoColor=white&labelColor=0F172A)](crates/core)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack_Compose_Android-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white&labelColor=0F172A)](client-android)
 [![Transport](https://img.shields.io/badge/Transport-MoQ_%2B_RS--GF256_FEC_%2B_BBR-34D399?style=for-the-badge&labelColor=0F172A)](#architettura-end-to-end)
@@ -27,7 +27,7 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.23.0 (Aether Glass Suite PC & Android · Clipboard V2 + D&D · SMTC Media · Floating Toolbar · Controller 0% GPU · KVM Multi-Monitor · ReZume · Bridge Notifiche)** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.24.0 (TwinDesk × Aether Glass Complete · Velox Web Zero-Install · PhoneData SMS/Foto/Contatti/Scan · Notchie Dynamic Island · KVM Pro · Portable · Bulletproof WoL)** | Client tradizionali (Electron / Cloud) |
 |---|---|---|
 | **Aether Glass UI (Windows Direct2D + Android Jetpack Compose)** | **Estetica flagship unificata `#151518` + doppio bloom radiale `#0A84FF`/`#5E5CE6`**: Frameless Titlebar Windows 11 fusa sul vetro, sidebar ultra-snella a 4 voci (`Dispositivi`, `Appunti`, `Condividi`, `Impostazioni`), card vetro `20dp` con top specular rim `1px`, pillole CTA `#6EB5FF`/`#101114` (AAA 8.8:1), **0% CPU a riposo** e parità totale su Android | Interfacce Electron pesanti o disallineate tra desktop e mobile |
 | **Clipboard V2 + Drag & Drop sulle Card + Media & Volume Live** | **Cronologia Appunti sincronizzata (`Appunti`)** event-driven protetta da password manager · **Drag & Drop UIPI-safe direttamente sulle Card Dispositivi** con progress bar inline e trasferimento `0% GPU` · **Controllo Media & Volume PC live** (WASAPI + WinRT SMTC Now Playing sincronizzato su Android) | Trasferimenti separati o nessun controllo media/volume sincronizzato |
@@ -222,7 +222,7 @@ Nella pagina **[Releases](https://github.com/cosminministeri/velox/releases/late
 3. Per aggiungere un amico clicca **`+ Aggiungi Amico`**, scrivi il suo tag **`Username#12345`** e premi **`Invia Richiesta`** — appena accetta, premi **`Avvia ▶`** sulla sua card!
 
 ### 2. Smartphone Android
-1. Installa **`Velox-Android.apk`** (`v0.23.0`, `versionCode 32`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Username#XXXXX, Chiave Personale o permessi).
+1. Installa **`Velox-Android.apk`** (`v0.24.0`, `versionCode 33`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Username#XXXXX, Chiave Personale o permessi).
 2. **Per controllare il PC:** apri il tab **Connetti**, tocca **`+ Amico`** e scrivi il tag **`Username#12345`** del tuo PC (oppure tocca **`▶`** su una card già salvata), scegli qualità/codec (`Auto`/`Ultra 1440p`, `H.264`/`HEVC`) e premi **Connetti**.
 3. **Per controllare il telefono dal PC (senza root):** apri il tab **Condividi**, salva la stessa **Chiave Personale** (o crea un invito Amico), abilita **Controllo Touch da PC** nelle impostazioni Accessibilità di Android e premi **Avvia Condivisione**.
 
@@ -308,12 +308,12 @@ velox/
 ### Comandi principali
 
 ```powershell
-# 1. Lint rigoroso & suite completa test Rust (403 test, inclusi GPU reale DX12, Dual-Stack IPv6, Cursore, Laser, WoL, Amici Tag & Signaling)
+# 1. Lint rigoroso & suite completa test Rust (536 test, inclusi GPU reale DX12, Velox Web WS, Dual-Stack IPv6, Cursore, Laser, WoL Multi-NIC, Amici Tag & Signaling)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # 2. Compila eseguibili Windows Release + Wizard unico Velox-Setup.exe (Inno Setup 6)
-.\scripts\build-installer.ps1 -Version 0.23.0
+.\scripts\build-installer.ps1 -Version 0.24.0
 
 # 3. Oppure installa/aggiorna il servizio Windows SYSTEM+UAC direttamente da CLI
 .\target\release\Velox.exe --install-service

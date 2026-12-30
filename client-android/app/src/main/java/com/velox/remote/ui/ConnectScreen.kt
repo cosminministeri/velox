@@ -5,9 +5,11 @@ import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -120,6 +122,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -129,7 +132,10 @@ import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import com.velox.remote.PendingDeepLinkBridge
 import com.velox.remote.PendingShareBridge
+import com.velox.remote.PendingWidgetActionBridge
+import com.velox.remote.widget.VeloxQuickWidgetProvider
 import com.velox.remote.bridge.ActiveClientSession
+import com.velox.remote.bridge.AetherActivityStore
 import com.velox.remote.bridge.CoreDiagnostics
 import com.velox.remote.bridge.DiscoveredPeer
 import com.velox.remote.bridge.InboundFriendSecret
@@ -158,16 +164,19 @@ import com.velox.remote.ffi.parseUserTagFfi
 import com.velox.remote.ffi.parseVeloxQrUriFfi
 import com.velox.remote.ffi.sendFriendRequestFfi
 import com.velox.remote.ffi.sendFriendRequestViaSignalingFfi
-import com.velox.remote.ffi.sendWakeOnLanFfi
 import com.velox.remote.host.AndroidFriendInbox
 import com.velox.remote.host.CloudPeerSummary
 import com.velox.remote.host.CloudSendFriendRequestResult
 import com.velox.remote.host.CloudSendFriendResponseResult
 import com.velox.remote.host.CloudSignalingClient
+import com.velox.remote.host.LanWolResult
+import com.velox.remote.host.LanWolSender
 import com.velox.remote.host.NetworkAddressProbe
 import com.velox.remote.host.PendingConnectionApproval
 import com.velox.remote.host.PendingIncomingFriendRequest
+import com.velox.remote.host.PhoneDataBridge
 import com.velox.remote.host.PhoneHostUiState
+import com.velox.remote.host.PhoneQuickActionsBridge
 import com.velox.remote.host.TailscalePeerDiscovery
 import com.velox.remote.host.VeloxAccessibilityService
 import com.velox.remote.host.VeloxNotificationBridgeBus
@@ -176,6 +185,7 @@ import com.velox.remote.host.VeloxScreenHostService
 import com.velox.remote.i18n.I18n
 import com.velox.remote.i18n.tr
 import com.velox.remote.i18n.trf
+import com.velox.remote.ui.theme.AetherAccentCatalog
 import com.velox.remote.ui.theme.AetherActivePillBorder
 import com.velox.remote.ui.theme.AetherActivePillFill
 import com.velox.remote.ui.theme.AetherCardShape
@@ -185,11 +195,13 @@ import com.velox.remote.ui.theme.FluentGlassElevatedFillBrush
 import com.velox.remote.ui.theme.FluentGlassFillBrush
 import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
 import com.velox.remote.ui.theme.GlassCardBorderBrush
+import com.velox.remote.ui.theme.LocalAetherPalette
 import com.velox.remote.ui.theme.MobileIconGradient
 import com.velox.remote.ui.theme.VeloxColors
 import com.velox.remote.ui.theme.VeloxCtaDisabledGradient
 import com.velox.remote.ui.theme.VeloxCtaGradient
 import com.velox.remote.ui.theme.VeloxTheme
+import com.velox.remote.ui.theme.VeloxThemeStore
 import com.velox.remote.ui.theme.aetherGlassBackdrop
 import com.velox.remote.update.AppUpdater
 import com.velox.remote.update.AvailableAppUpdate
@@ -353,6 +365,7 @@ fun ConnectScreen(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showQrScanner by rememberSaveable { mutableStateOf(false) }
     var showShareSheet by rememberSaveable { mutableStateOf(false) }
+    var dropActivityTab by rememberSaveable { mutableStateOf<DropActivityTab?>(null) }
     var showConnectCodeDialog by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(initialModeIndex == 1) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
@@ -392,6 +405,11 @@ fun ConnectScreen(
     var sharpChroma444Enabled by rememberSaveable { mutableStateOf(false) }
     var notificationBridgeEnabled by rememberSaveable { mutableStateOf(false) }
     var isNotifListenerGranted by remember { mutableStateOf(false) }
+    var hasPhotosPerm by remember { mutableStateOf(PhoneDataBridge.hasPhotosPermission(context)) }
+    var photosPermPermanentlyDenied by rememberSaveable { mutableStateOf(false) }
+    var hasSmsPerm by remember { mutableStateOf(PhoneDataBridge.hasSmsPermission(context)) }
+    var hasContactsPerm by remember { mutableStateOf(PhoneDataBridge.hasContactsPermission(context)) }
+    var hasDndPolicyPerm by remember { mutableStateOf(PhoneQuickActionsBridge.hasNotificationPolicyAccess(context)) }
 
     // Connection & 1-tap pairing state
     var isConnecting by remember { mutableStateOf(false) }
@@ -514,6 +532,7 @@ fun ConnectScreen(
     }
 
     val pendingDeepLink by PendingDeepLinkBridge.pendingUri.collectAsState()
+    val pendingWidgetAction by PendingWidgetActionBridge.pendingAction.collectAsState()
     val pendingShareUris by PendingShareBridge.pendingUris.collectAsState()
     val pendingShareText by PendingShareBridge.pendingText.collectAsState()
     val pendingShareIsUrl by PendingShareBridge.pendingIsUrl.collectAsState()
@@ -1053,6 +1072,7 @@ fun ConnectScreen(
                 ownerToken = identity.ownerToken,
                 myCertSha256 = identity.certSha256,
                 myInboxPrivkeyB64 = identity.inboxPrivkey,
+                context = appCtx,
             )
             if (poll != null) {
                 if (poll.needsReregister) {
@@ -1152,6 +1172,7 @@ fun ConnectScreen(
                                     tailscaleIp = resp.hostTailscaleIp,
                                     signalingServer = signalingServerSaved.takeIf { it.isNotBlank() },
                                     userTag = resp.hostTag,
+                                    macAddress = VeloxPrefs.normalizeMacAddress(resp.hostMacAddress),
                                     inboxPubkey = resp.hostInboxPubkey.takeIf { it.isNotBlank() },
                                 )
                                 val updatedFriends = withContext(Dispatchers.IO) {
@@ -1348,20 +1369,19 @@ fun ConnectScreen(
 
         scope.launch {
             try {
-                val (lanOk, lanError, cloudResult) = withContext(Dispatchers.IO) {
+                val (lanResult, cloudResult) = withContext(Dispatchers.IO) {
                     coroutineScope {
                         val lanDeferred = async {
                             try {
-                                sendWakeOnLanFfi(mac, lanHint)
-                                true to null
+                                LanWolSender.sendMagicPacket(appCtx, mac, lanHint)
                             } catch (e: CancellationException) {
                                 throw e
-                            } catch (e: FfiException) {
-                                false to VeloxBridge.formatFfiError(e)
-                            } catch (e: LinkageError) {
-                                false to VeloxBridge.formatFfiError(e)
                             } catch (e: RuntimeException) {
-                                false to VeloxBridge.formatFfiError(e)
+                                LanWolResult(
+                                    sentCount = 0,
+                                    hadWifiOrLanNetwork = false,
+                                    error = VeloxBridge.formatFfiError(e),
+                                )
                             }
                         }
                         val cloudDeferred = async {
@@ -1381,10 +1401,10 @@ fun ConnectScreen(
                                 }
                             }
                         }
-                        val (ok, err) = lanDeferred.await()
-                        Triple(ok, err, cloudDeferred.await())
+                        lanDeferred.await() to cloudDeferred.await()
                     }
                 }
+                val lanOk = lanResult.sent
                 val bridgeName = cloudResult?.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                 val cloudErr = cloudResult?.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
                 when {
@@ -1408,8 +1428,12 @@ fun ConnectScreen(
                         homeNotice = trf("Segnale di accensione inviato a %s...", targetName)
                     }
 
+                    !lanResult.hadWifiOrLanNetwork -> {
+                        connectError = cloudErr ?: tr("Nessun Wi-Fi o ponte casa online")
+                    }
+
                     else -> {
-                        connectError = lanError ?: cloudErr
+                        connectError = lanResult.error ?: cloudErr
                             ?: trf("Impossibile inviare il segnale di accensione a %s.", targetName)
                     }
                 }
@@ -2287,6 +2311,18 @@ fun ConnectScreen(
                     connectError = tr("Il certificato del PC non corrisponde al QR Code scansionato.")
                     return@launch
                 }
+                resolved.macAddress?.let { resolvedMac ->
+                    val updatedList = withContext(Dispatchers.IO) {
+                        VeloxPrefs.updateSavedFriendMacAddress(appContext, resolved.veloxId, resolvedMac)
+                    }
+                    if (updatedList != null) {
+                        val currentIds = friends.map { it.veloxId.lowercase(Locale.US) }.toSet()
+                        val reconciled = updatedList.filter { it.veloxId.lowercase(Locale.US) in currentIds }
+                        if (reconciled != friends) {
+                            friends = reconciled
+                        }
+                    }
+                }
 
                 val tried = HashSet<String>()
                 var lastNetworkError: String? = null
@@ -3157,6 +3193,7 @@ fun ConnectScreen(
                         fallbackLanIp = lan,
                         fallbackTailscaleIp = ts,
                         fallbackUserTag = target.userTag,
+                        fallbackMacAddress = VeloxPrefs.normalizeMacAddress(target.macAddress),
                     )
                 }
             }
@@ -3213,6 +3250,19 @@ fun ConnectScreen(
                         val cleanVeloxId = ext.veloxId?.trim()?.takeIf { it.isNotEmpty() }
                             ?.uppercase(Locale.US)
                         val cleanTag = ext.userTag?.trim()?.takeIf { it.isNotEmpty() }
+                        val cleanMac = VeloxPrefs.normalizeMacAddress(ext.macAddress)
+                        if (cleanVeloxId != null && cleanMac != null) {
+                            val updatedList = withContext(Dispatchers.IO) {
+                                VeloxPrefs.updateSavedFriendMacAddress(context, cleanVeloxId, cleanMac)
+                            }
+                            if (updatedList != null) {
+                                val currentIds = friends.map { it.veloxId.lowercase(Locale.US) }.toSet()
+                                val reconciled = updatedList.filter { it.veloxId.lowercase(Locale.US) in currentIds }
+                                if (reconciled != friends) {
+                                    friends = reconciled
+                                }
+                            }
+                        }
 
                         val orderedCandidates = ArrayList<Pair<String, Int>>(4)
                         val seenCandidates = HashSet<String>()
@@ -3252,6 +3302,7 @@ fun ConnectScreen(
                                 tailscaleIp = cleanTs,
                                 signalingServer = null,
                                 userTag = cleanTag,
+                                macAddress = cleanMac,
                             )
                             launchConnection(
                                 activeFriend = ephemeralTarget,
@@ -3369,6 +3420,91 @@ fun ConnectScreen(
                 showSettings = false
                 prefilledFriendInput = uri
                 showAddFriendDialog = true
+            }
+        }
+    }
+
+    // Keep Home Screen widget synced when saved friends change (0% background polling).
+    LaunchedEffect(friends, prefsLoaded) {
+        if (prefsLoaded) {
+            VeloxQuickWidgetProvider.refreshAll(context)
+        }
+    }
+
+    // Dispatch 1-tap Home Screen Widget actions (connect | controller | wol) once ready.
+    LaunchedEffect(pendingWidgetAction, diagState, prefsLoaded) {
+        if (pendingWidgetAction == null || diagState !is DiagnosticsState.Ready || !prefsLoaded) {
+            return@LaunchedEffect
+        }
+        val widgetAction = PendingWidgetActionBridge.consumePendingAction() ?: return@LaunchedEffect
+        val targetFriend = VeloxQuickWidgetProvider.resolveFavoritePc(context)
+            ?: friends.firstOrNull { !it.os.equals("android", ignoreCase = true) }
+            ?: friends.firstOrNull()
+        val livePeer = targetFriend?.let { friend ->
+            peers.firstOrNull { peerMatchesFriend(it, friend) }
+        }
+
+        when (widgetAction) {
+            VeloxQuickWidgetProvider.WIDGET_ACTION_CONNECT -> {
+                if (targetFriend != null) {
+                    launchConnection(
+                        activeFriend = targetFriend,
+                        manualEndpoint = null,
+                        targetCertPin = targetFriend.certSha256,
+                        explicitPin = targetFriend.friendSecret,
+                        deviceKey = "friend:${targetFriend.veloxId}",
+                        extraLivePeer = livePeer,
+                        initialRemoteMode = FfiAetherRemoteInputMode.FULL_STREAM,
+                    )
+                } else {
+                    val lastEp = VeloxPrefs.getLastHost(context)
+                    if (lastEp != null) {
+                        launchConnection(
+                            activeFriend = null,
+                            manualEndpoint = lastEp.host to lastEp.port,
+                            targetCertPin = lastEp.certSha256,
+                            explicitPin = pinInput,
+                            initialRemoteMode = FfiAetherRemoteInputMode.FULL_STREAM,
+                        )
+                    } else {
+                        homeNotice = tr("Salva prima un PC per usare il widget Velox.")
+                    }
+                }
+            }
+
+            VeloxQuickWidgetProvider.WIDGET_ACTION_CONTROLLER -> {
+                if (targetFriend != null) {
+                    launchConnection(
+                        activeFriend = targetFriend,
+                        manualEndpoint = null,
+                        targetCertPin = targetFriend.certSha256,
+                        explicitPin = targetFriend.friendSecret,
+                        deviceKey = "friend:${targetFriend.veloxId}",
+                        extraLivePeer = livePeer,
+                        initialRemoteMode = FfiAetherRemoteInputMode.TOUCHPAD_ONLY,
+                    )
+                } else {
+                    val lastEp = VeloxPrefs.getLastHost(context)
+                    if (lastEp != null) {
+                        launchConnection(
+                            activeFriend = null,
+                            manualEndpoint = lastEp.host to lastEp.port,
+                            targetCertPin = lastEp.certSha256,
+                            explicitPin = pinInput,
+                            initialRemoteMode = FfiAetherRemoteInputMode.TOUCHPAD_ONLY,
+                        )
+                    } else {
+                        homeNotice = tr("Salva prima un PC per usare il widget Velox.")
+                    }
+                }
+            }
+
+            VeloxQuickWidgetProvider.WIDGET_ACTION_WOL -> {
+                if (targetFriend != null && VeloxPrefs.normalizeMacAddress(targetFriend.macAddress) != null) {
+                    triggerWakeOnLan(targetFriend)
+                } else {
+                    homeNotice = tr("Nessun indirizzo MAC salvato per Wake-on-LAN.")
+                }
             }
         }
     }
@@ -3505,6 +3641,21 @@ fun ConnectScreen(
         isNotifListenerGranted = withContext(Dispatchers.IO) {
             VeloxNotificationListenerService.isPermissionGranted(appCtx)
         }
+        hasPhotosPerm = PhoneDataBridge.hasPhotosPermission(appCtx)
+        if (hasPhotosPerm) {
+            photosPermPermanentlyDenied = false
+        }
+        hasSmsPerm = PhoneDataBridge.hasSmsPermission(appCtx)
+        hasContactsPerm = PhoneDataBridge.hasContactsPermission(appCtx)
+        hasDndPolicyPerm = PhoneQuickActionsBridge.hasNotificationPolicyAccess(appCtx)
+        if (prefsLoaded && resumeTick > 0) {
+            val latestFriends = withContext(Dispatchers.IO) {
+                VeloxPrefs.getSavedFriends(appCtx)
+            }
+            if (latestFriends != friends) {
+                friends = latestFriends
+            }
+        }
     }
 
     val mediaProjectionLauncher = rememberLauncherForActivityResult(
@@ -3576,6 +3727,133 @@ fun ConnectScreen(
             context.startActivity(intent)
         } catch (_: RuntimeException) {
             homeNotice = tr("Impossibile aprire l'accesso alle notifiche di Android.")
+        }
+    }
+
+    val openAppPermissionSettings: () -> Unit = {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null),
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(intent)
+        } catch (_: RuntimeException) {
+            homeNotice = tr("Impossibile aprire le impostazioni dei permessi.")
+        }
+    }
+
+    val photosPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        val appCtx = context.applicationContext ?: context
+        hasPhotosPerm = results.values.any { it } || PhoneDataBridge.hasPhotosPermission(appCtx)
+        if (hasPhotosPerm) {
+            photosPermPermanentlyDenied = false
+        } else {
+            var ctx = context
+            while (ctx is ContextWrapper && ctx !is Activity) {
+                ctx = ctx.baseContext
+            }
+            val act = ctx as? Activity
+            val canShowRationale = act == null ||
+                PhoneDataBridge.photosPermissionsToRequest().any { perm ->
+                    ActivityCompat.shouldShowRequestPermissionRationale(act, perm)
+                }
+            photosPermPermanentlyDenied = !canShowRationale
+            homeNotice = tr("Permesso Foto non concesso. Puoi abilitarlo nelle impostazioni di Android.")
+        }
+    }
+
+    val sendSmsPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        val appCtx = context.applicationContext ?: context
+        hasSmsPerm = PhoneDataBridge.hasSmsPermission(appCtx)
+        if (!hasSmsPerm) {
+            homeNotice = tr("Permessi SMS non completi. Puoi abilitarli nelle impostazioni di Android.")
+        }
+    }
+
+    val readSmsPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val appCtx = context.applicationContext ?: context
+        val hasSend = PhoneDataBridge.hasPermission(appCtx, Manifest.permission.SEND_SMS)
+        if (granted && !hasSend) {
+            sendSmsPermLauncher.launch(Manifest.permission.SEND_SMS)
+        } else {
+            hasSmsPerm = PhoneDataBridge.hasSmsPermission(appCtx)
+            if (!hasSmsPerm) {
+                homeNotice = tr("Permessi SMS non completi. Puoi abilitarli nelle impostazioni di Android.")
+            }
+        }
+    }
+
+    val contactsPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val appCtx = context.applicationContext ?: context
+        hasContactsPerm = granted || PhoneDataBridge.hasContactsPermission(appCtx)
+        if (!hasContactsPerm) {
+            homeNotice = tr("Permesso Contatti non concesso. Puoi abilitarlo nelle impostazioni di Android.")
+        }
+    }
+
+    val requestPhotosPermission: () -> Unit = {
+        val appCtx = context.applicationContext ?: context
+        val hasFullPhotos = PhoneDataBridge.hasFullPhotosPermission(appCtx)
+        val hasAnyPhotos = PhoneDataBridge.hasPhotosPermission(appCtx)
+        val hasPartialPhotos = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            hasAnyPhotos && !hasFullPhotos
+        when {
+            hasPartialPhotos -> {
+                // Android 14+ partial access: relaunch runtime picker so the user can select
+                // additional photos or upgrade to full access instead of jumping to App Settings.
+                photosPermPermanentlyDenied = false
+                photosPermLauncher.launch(PhoneDataBridge.photosPermissionsToRequest())
+            }
+            hasFullPhotos || photosPermPermanentlyDenied -> {
+                openAppPermissionSettings()
+            }
+            else -> {
+                photosPermLauncher.launch(PhoneDataBridge.photosPermissionsToRequest())
+            }
+        }
+    }
+
+    val requestSmsPermission: () -> Unit = {
+        val appCtx = context.applicationContext ?: context
+        when {
+            PhoneDataBridge.hasSmsPermission(appCtx) -> openAppPermissionSettings()
+            !PhoneDataBridge.hasPermission(appCtx, Manifest.permission.READ_SMS) ->
+                readSmsPermLauncher.launch(Manifest.permission.READ_SMS)
+            else -> sendSmsPermLauncher.launch(Manifest.permission.SEND_SMS)
+        }
+    }
+
+    val requestContactsPermission: () -> Unit = {
+        val appCtx = context.applicationContext ?: context
+        if (PhoneDataBridge.hasContactsPermission(appCtx)) {
+            openAppPermissionSettings()
+        } else {
+            contactsPermLauncher.launch(Manifest.permission.READ_CONTACTS)
+        }
+    }
+
+    val requestDndPolicyPermission: () -> Unit = {
+        try {
+            context.startActivity(
+                Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS),
+            )
+        } catch (_: ActivityNotFoundException) {
+            homeNotice = tr("Impossibile aprire le impostazioni Non Disturbare.")
+        } catch (_: SecurityException) {
+            homeNotice = tr("Impossibile aprire le impostazioni Non Disturbare.")
+        } catch (_: RuntimeException) {
+            homeNotice = tr("Impossibile aprire le impostazioni Non Disturbare.")
         }
     }
 
@@ -3660,6 +3938,7 @@ fun ConnectScreen(
                             publicEndpoint = null,
                             tailscaleIp = tailscaleIp,
                             signalingServer = signalingSnapshot,
+                            macAddress = null,
                         ),
                     )
                 }
@@ -4031,6 +4310,12 @@ fun ConnectScreen(
                         },
                     )
 
+                    // Compact 1-tap Aether Glass pills for Drop Chat & Unified Activity Feed
+                    HomeDropActivityQuickStrip(
+                        onOpenDrop = { dropActivityTab = DropActivityTab.DROP },
+                        onOpenActivity = { dropActivityTab = DropActivityTab.ACTIVITY },
+                    )
+
                     // Immediate friendly human progress status during active connection or tag search
                     AnimatedVisibility(
                         visible = (isConnecting || searchingTagInFlight != null) && pendingPairing == null,
@@ -4396,6 +4681,14 @@ fun ConnectScreen(
                     }
                 },
                 onOpenNotificationListenerSettings = openNotificationListenerSettings,
+                hasPhotosPermission = hasPhotosPerm,
+                hasSmsPermission = hasSmsPerm,
+                hasContactsPermission = hasContactsPerm,
+                hasDndPolicyPermission = hasDndPolicyPerm,
+                onRequestPhotosPermission = requestPhotosPermission,
+                onRequestSmsPermission = requestSmsPermission,
+                onRequestContactsPermission = requestContactsPermission,
+                onRequestDndPolicyPermission = requestDndPolicyPermission,
                 onCopyShareUri = copyShareUri,
                 onCopyFriendInvite = copyFriendInvite,
                 installedVersion = installedVersion,
@@ -4599,6 +4892,16 @@ fun ConnectScreen(
                 showConnectCodeDialog = true
             },
             onDismiss = { showShareSheet = false },
+        )
+    }
+
+    // Unified Drop Chat & Activity Feed Bottom Sheet
+    val homeDropActivityTab = dropActivityTab
+    if (homeDropActivityTab != null) {
+        DropAndActivitySheet(
+            initialTab = homeDropActivityTab,
+            activeSession = null,
+            onDismiss = { dropActivityTab = null },
         )
     }
 
@@ -5000,6 +5303,83 @@ private fun ZeroFrictionHeader(
                             color = VeloxColors.Cyan,
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeDropActivityQuickStrip(
+    onOpenDrop: () -> Unit,
+    onOpenActivity: () -> Unit,
+) {
+    val dropMessages by AetherActivityStore.dropMessages.collectAsState()
+    val activityItems by AetherActivityStore.activityItems.collectAsState()
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        HomeQuickPillButton(
+            label = tr("Drop"),
+            badgeCount = dropMessages.size.takeIf { it > 0 },
+            onClick = onOpenDrop,
+            modifier = Modifier.weight(1f),
+        )
+        HomeQuickPillButton(
+            label = tr("Activity"),
+            badgeCount = activityItems.size.takeIf { it > 0 },
+            onClick = onOpenActivity,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun HomeQuickPillButton(
+    label: String,
+    badgeCount: Int?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier.heightIn(min = 44.dp),
+        shape = AetherPillShape,
+        color = VeloxColors.GlassBase.copy(alpha = 0.78f),
+        border = BorderStroke(1.dp, GlassCardBorderBrush),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(FluentGlassFillBrush)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = VeloxColors.TextPrimary,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (badgeCount != null && badgeCount > 0) {
+                Surface(
+                    shape = CircleShape,
+                    color = AetherActivePillFill,
+                    border = BorderStroke(1.dp, AetherActivePillBorder),
+                ) {
+                    Text(
+                        text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = VeloxColors.CyanOnContainer,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                    )
                 }
             }
         }
@@ -7179,6 +7559,14 @@ private fun SettingsOverlayScreen(
     isNotifListenerGranted: Boolean,
     onToggleNotificationBridge: (Boolean) -> Unit,
     onOpenNotificationListenerSettings: () -> Unit,
+    hasPhotosPermission: Boolean,
+    hasSmsPermission: Boolean,
+    hasContactsPermission: Boolean,
+    hasDndPolicyPermission: Boolean,
+    onRequestPhotosPermission: () -> Unit,
+    onRequestSmsPermission: () -> Unit,
+    onRequestContactsPermission: () -> Unit,
+    onRequestDndPolicyPermission: () -> Unit,
     onCopyShareUri: () -> Unit,
     onCopyFriendInvite: () -> Unit,
     installedVersion: String,
@@ -7361,6 +7749,184 @@ private fun SettingsOverlayScreen(
                                         onClick = { I18n.setLanguage(settingsContext, I18n.Lang.EN) },
                                         modifier = Modifier.weight(1f),
                                     )
+                                }
+                            }
+                        }
+                    }
+
+                    // 0b. Aspetto (Tema, Stile, Colore accento — aggiornamento live istantaneo)
+                    val appearance by VeloxThemeStore.config.collectAsState()
+                    SettingsCard {
+                        Text(
+                            text = tr("Aspetto"),
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = VeloxColors.TextPrimary,
+                        )
+
+                        // Tema: Scuro | Chiaro | Sistema
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = tr("Tema"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = VeloxColors.TextSecondary,
+                            )
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = AetherPillShape,
+                                color = VeloxColors.Obsidian,
+                                border = BorderStroke(1.dp, GlassCardBorderBrush),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(3.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    SegmentedOptionPill(
+                                        label = tr("Scuro"),
+                                        selected = appearance.themeMode == VeloxPrefs.THEME_DARK,
+                                        onClick = {
+                                            VeloxThemeStore.setThemeMode(
+                                                settingsContext,
+                                                VeloxPrefs.THEME_DARK,
+                                            )
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    SegmentedOptionPill(
+                                        label = tr("Chiaro"),
+                                        selected = appearance.themeMode == VeloxPrefs.THEME_LIGHT,
+                                        onClick = {
+                                            VeloxThemeStore.setThemeMode(
+                                                settingsContext,
+                                                VeloxPrefs.THEME_LIGHT,
+                                            )
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    SegmentedOptionPill(
+                                        label = tr("Sistema"),
+                                        selected = appearance.themeMode == VeloxPrefs.THEME_SYSTEM,
+                                        onClick = {
+                                            VeloxThemeStore.setThemeMode(
+                                                settingsContext,
+                                                VeloxPrefs.THEME_SYSTEM,
+                                            )
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+
+                        // Stile: Aether Glass | Semplice
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = tr("Stile"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = VeloxColors.TextSecondary,
+                            )
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = AetherPillShape,
+                                color = VeloxColors.Obsidian,
+                                border = BorderStroke(1.dp, GlassCardBorderBrush),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(3.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    SegmentedOptionPill(
+                                        label = tr("Aether Glass"),
+                                        selected = appearance.styleMode == VeloxPrefs.STYLE_GLASS,
+                                        onClick = {
+                                            VeloxThemeStore.setStyleMode(
+                                                settingsContext,
+                                                VeloxPrefs.STYLE_GLASS,
+                                            )
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    SegmentedOptionPill(
+                                        label = tr("Semplice"),
+                                        selected = appearance.styleMode == VeloxPrefs.STYLE_SIMPLE,
+                                        onClick = {
+                                            VeloxThemeStore.setStyleMode(
+                                                settingsContext,
+                                                VeloxPrefs.STYLE_SIMPLE,
+                                            )
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+
+                        // Colore accento: 6 swatches (360dp-safe, 44dp touch targets)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = tr("Colore accento"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = VeloxColors.TextSecondary,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                val isDarkPalette = LocalAetherPalette.current.isDark
+                                for (spec in AetherAccentCatalog) {
+                                    val selected = appearance.accentColor == spec.key
+                                    val swatchColor = if (isDarkPalette) spec.primary else spec.lightPrimary
+                                    val swatchName = if (currentLanguage == I18n.Lang.EN) {
+                                        spec.labelEn
+                                    } else {
+                                        spec.labelIt
+                                    }
+                                    val swatchDesc = trf("Accento %s", swatchName)
+                                    Surface(
+                                        onClick = {
+                                            VeloxThemeStore.setAccentColor(
+                                                settingsContext,
+                                                spec.key,
+                                            )
+                                        },
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .semantics { contentDescription = swatchDesc },
+                                        shape = CircleShape,
+                                        color = if (selected) {
+                                            swatchColor.copy(alpha = 0.22f)
+                                        } else {
+                                            Color.Transparent
+                                        },
+                                        border = BorderStroke(
+                                            width = if (selected) 2.dp else 1.dp,
+                                            color = if (selected) swatchColor else VeloxColors.SlateBorder,
+                                        ),
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(26.dp)
+                                                    .clip(CircleShape)
+                                                    .background(swatchColor),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                if (selected) {
+                                                    Text(
+                                                        text = "✓",
+                                                        style = MaterialTheme.typography.labelMedium.copy(
+                                                            fontWeight = FontWeight.Bold,
+                                                        ),
+                                                        color = VeloxColors.CyanDeep,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -7630,6 +8196,62 @@ private fun SettingsOverlayScreen(
                                         color = if (notificationBridgeEnabled) VeloxColors.Amber else VeloxColors.Cyan,
                                     )
                                 }
+                            }
+                        }
+                    }
+
+                    // 2c. Integrazione Telefono (Foto, SMS, Contatti, DND — opt-in granulare)
+                    SettingsCard {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = tr("Integrazione Telefono (Foto, SMS, Contatti, DND)"),
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = VeloxColors.TextPrimary,
+                            )
+                            Text(
+                                text = tr("Concedi solo ciò che vuoi condividere con il PC connesso. Nessuna attività in background a riposo."),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VeloxColors.TextSecondary,
+                            )
+                        }
+
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                PhoneDataPermissionPill(
+                                    label = tr("Foto"),
+                                    granted = hasPhotosPermission,
+                                    onClick = onRequestPhotosPermission,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                PhoneDataPermissionPill(
+                                    label = tr("SMS"),
+                                    granted = hasSmsPermission,
+                                    onClick = onRequestSmsPermission,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                PhoneDataPermissionPill(
+                                    label = tr("Contatti"),
+                                    granted = hasContactsPermission,
+                                    onClick = onRequestContactsPermission,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                PhoneDataPermissionPill(
+                                    label = tr("Non Disturbare"),
+                                    granted = hasDndPolicyPermission,
+                                    onClick = onRequestDndPolicyPermission,
+                                    modifier = Modifier.weight(1f),
+                                )
                             }
                         }
                     }
@@ -8232,6 +8854,52 @@ private fun SettingsOverlayScreen(
                     Spacer(modifier = Modifier.height(16.dp))
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun PhoneDataPermissionPill(
+    label: String,
+    granted: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val bgColor = if (granted) VeloxColors.EmeraldContainer else VeloxColors.SlateContainer
+    val borderColor = if (granted) VeloxColors.EmeraldBorder else VeloxColors.SlateBorder
+    val textColor = if (granted) VeloxColors.EmeraldOnContainer else VeloxColors.TextPrimary
+    val pillDesc = if (granted) {
+        trf("%s: permesso attivo", label)
+    } else {
+        trf("%s: richiedi permesso", label)
+    }
+    Surface(
+        onClick = onClick,
+        modifier = modifier
+            .heightIn(min = 44.dp)
+            .semantics { contentDescription = pillDesc },
+        shape = AetherPillShape,
+        color = bgColor,
+        border = BorderStroke(1.dp, borderColor),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+        ) {
+            StatusDot(isOnline = granted)
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = if (granted) FontWeight.Bold else FontWeight.SemiBold,
+                ),
+                color = textColor,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -10348,6 +11016,9 @@ private suspend fun reconnectAccessCodeSession(
                 TerminalReconnectException(tr("Il certificato del PC non corrisponde al QR Code scansionato.")),
             )
         }
+        resolved.macAddress?.let { resolvedMac ->
+            VeloxPrefs.updateSavedFriendMacAddress(appContext, resolved.veloxId, resolvedMac)
+        }
 
         val tried = HashSet<String>()
         var lastError: String? = null
@@ -10824,6 +11495,7 @@ private fun FfiFriendInfo.toSavedFriend(): SavedFriend = SavedFriend(
     tailscaleIp = tailscaleIp?.trim()?.takeIf { it.isNotEmpty() },
     signalingServer = signalingServer?.trim()?.takeIf { it.isNotEmpty() },
     userTag = userTag?.trim()?.takeIf { it.isNotEmpty() },
+    macAddress = VeloxPrefs.normalizeMacAddress(macAddress),
 )
 
 private fun parseEndpointHostPort(rawEndpoint: String, fallbackPort: Int): Pair<String, Int>? {

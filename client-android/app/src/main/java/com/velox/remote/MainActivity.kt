@@ -1,11 +1,18 @@
 package com.velox.remote
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.app.PictureInPictureParams
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Rect
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.widget.Toast
@@ -13,6 +20,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -21,6 +29,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -37,6 +46,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -51,14 +61,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.content.IntentCompat
 import androidx.core.net.toUri
 import com.velox.remote.bridge.ActiveClientSession
 import com.velox.remote.bridge.ClipboardHistoryStore
+import com.velox.remote.bridge.VeloxPrefs
+import com.velox.remote.ffi.FfiAetherRemoteCaptureMode
 import com.velox.remote.ffi.FfiAetherRemoteInputMode
 import com.velox.remote.ffi.FfiAetherRezumeHandoff
 import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.host.AndroidFriendInbox
+import com.velox.remote.host.PendingRemoteCaptureBridge
+import com.velox.remote.host.PhoneDataBridge
+import com.velox.remote.host.RemoteCaptureRequest
 import com.velox.remote.host.VeloxScreenHostService
 import com.velox.remote.i18n.I18n
 import com.velox.remote.i18n.tr
@@ -78,14 +95,41 @@ import com.velox.remote.ui.theme.GlassCardBorderActiveBrush
 import com.velox.remote.ui.theme.GlassCardBorderBrush
 import com.velox.remote.ui.theme.VeloxColors
 import com.velox.remote.ui.theme.VeloxTheme
+import com.velox.remote.ui.theme.VeloxThemeStore
 import com.velox.remote.update.AppUpdater
+import com.velox.remote.widget.VeloxQuickWidgetProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.Locale
+
+/**
+ * Shared state holder for Home Screen Widget 1-tap actions (`connect` | `controller` | `wol`).
+ */
+object PendingWidgetActionBridge {
+    val pendingAction = MutableStateFlow<String?>(null)
+
+    @Synchronized
+    fun setPendingAction(action: String) {
+        val clean = action.trim().lowercase(Locale.US)
+        if (clean != VeloxQuickWidgetProvider.WIDGET_ACTION_CONNECT &&
+            clean != VeloxQuickWidgetProvider.WIDGET_ACTION_CONTROLLER &&
+            clean != VeloxQuickWidgetProvider.WIDGET_ACTION_WOL
+        ) {
+            return
+        }
+        pendingAction.value = clean
+    }
+
+    @Synchronized
+    fun consumePendingAction(): String? = pendingAction.getAndUpdate { null }
+}
 
 /**
  * Shared state holder for `velox://` deep links received via Android's system camera,
@@ -164,12 +208,73 @@ class MainActivity : ComponentActivity() {
     private var lastReconnectFactory: (suspend () -> Result<ActiveClientSession>)? = null
     private var pendingHomeMessage by mutableStateOf<String?>(null)
     private var pendingQuickClipboardSend: Boolean = false
+    private val _isInPipMode = MutableStateFlow(false)
+    val isInPipMode: StateFlow<Boolean> = _isInPipMode.asStateFlow()
     private val teardownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gamepadController by lazy { GamepadController(applicationContext) }
+
+    private data class ActiveRemoteCapture(
+        val sessionId: Long,
+        val requestId: String,
+        val mode: FfiAetherRemoteCaptureMode,
+        val outputFile: File,
+    )
+
+    private val takeRemotePictureLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicture(),
+    ) { captured ->
+        val cap = activeRemoteCapture
+        activeRemoteCapture = null
+        if (cap == null) {
+            restoreAutoPipIfActive()
+            return@registerForActivityResult
+        }
+        val live = (activeSession ?: retainedSession)
+            ?.takeIf { !it.isClosed && it.disconnectReason.value == null && it.sessionId == cap.sessionId }
+        restoreAutoPipIfActive(live ?: activeSession ?: retainedSession)
+        if (captured && cap.outputFile.isFile && cap.outputFile.length() > 0L && live != null) {
+            live.streamCapturedRemotePhoto(cap.requestId, cap.outputFile, cap.mode)
+        } else {
+            runCatching { cap.outputFile.delete() }
+            live?.notifyRemotePhotoStatus(
+                requestId = cap.requestId,
+                ok = false,
+                detail = if (captured) "empty_capture" else "cancelled",
+            )
+        }
+    }
+
+    private val remoteCameraPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val pending = pendingCameraPermCapture
+        pendingCameraPermCapture = null
+        if (pending == null) {
+            restoreAutoPipIfActive()
+            return@registerForActivityResult
+        }
+        val live = (activeSession ?: retainedSession)
+            ?.takeIf { !it.isClosed && it.disconnectReason.value == null && it.sessionId == pending.sessionId }
+        if (live == null) {
+            restoreAutoPipIfActive()
+            return@registerForActivityResult
+        }
+        if (granted) {
+            launchTakeRemotePicture(pending, live)
+        } else {
+            restoreAutoPipIfActive(live)
+            live.notifyRemotePhotoStatus(
+                requestId = pending.requestId,
+                ok = false,
+                detail = "camera_permission_denied",
+            )
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         I18n.init(this)
+        VeloxThemeStore.init(this)
         ActiveClientSession.configureAppContext(applicationContext)
         if (activeSession == null && retainedSession != null) {
             activeSession = retainedSession
@@ -188,17 +293,67 @@ class MainActivity : ComponentActivity() {
             handleIncomingIntent(intent)
         }
         if (isFinishing) return
-        window.decorView.setBackgroundColor(AETHER_CANVAS_ARGB)
+        val initialDark = VeloxThemeStore.isEffectiveDark()
+        window.decorView.setBackgroundColor(
+            if (initialDark) AETHER_CANVAS_ARGB else AETHER_CANVAS_LIGHT_ARGB,
+        )
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            statusBarStyle = if (initialDark) {
+                SystemBarStyle.dark(Color.TRANSPARENT)
+            } else {
+                SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+            },
+            navigationBarStyle = if (initialDark) {
+                SystemBarStyle.dark(Color.TRANSPARENT)
+            } else {
+                SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+            },
         )
         setContent {
-            VeloxTheme {
+            val appearance by VeloxThemeStore.config.collectAsState()
+            val systemDark = isSystemInDarkTheme()
+            val effectiveDark = when (VeloxPrefs.normalizeUiThemeMode(appearance.themeMode)) {
+                VeloxPrefs.THEME_LIGHT -> false
+                VeloxPrefs.THEME_SYSTEM -> systemDark
+                else -> true
+            }
+            LaunchedEffect(effectiveDark) {
+                window.decorView.setBackgroundColor(
+                    if (effectiveDark) AETHER_CANVAS_ARGB else AETHER_CANVAS_LIGHT_ARGB,
+                )
+                enableEdgeToEdge(
+                    statusBarStyle = if (effectiveDark) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (effectiveDark) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    },
+                )
+            }
+            VeloxTheme(
+                themeMode = appearance.themeMode,
+                styleMode = appearance.styleMode,
+                accentColor = appearance.accentColor,
+            ) {
                 var languageChosen by remember { mutableStateOf(I18n.isChosen(this@MainActivity)) }
                 val currentSession = activeSession
+                val inPipMode by isInPipMode.collectAsState()
                 val pendingFriendReq by AndroidFriendInbox.pendingFriendRequest.collectAsState()
                 val pendingConnApproval by VeloxScreenHostService.pendingConnectionApproval.collectAsState()
+                val pendingRemoteCapture by PendingRemoteCaptureBridge.pendingRequest.collectAsState()
+
+                LaunchedEffect(pendingRemoteCapture, currentSession) {
+                    if (pendingRemoteCapture == null) return@LaunchedEffect
+                    val req = PendingRemoteCaptureBridge.consumePendingRequest() ?: return@LaunchedEffect
+                    val live = currentSession
+                        ?.takeIf { !it.isClosed && it.disconnectReason.value == null && it.sessionId == req.sessionId }
+                        ?: return@LaunchedEffect
+                    handleRemoteCaptureRequest(req, live)
+                }
 
                 if (!languageChosen && currentSession == null) {
                     LanguagePickerScreen(
@@ -208,6 +363,9 @@ class MainActivity : ComponentActivity() {
                         },
                     )
                 } else if (currentSession == null) {
+                    LaunchedEffect(Unit) {
+                        updatePipParams(autoEnter = false, videoSize = 16 to 9)
+                    }
                     ConnectScreen(
                         onSessionConnected = { newSession ->
                             pendingHomeMessage = null
@@ -220,6 +378,7 @@ class MainActivity : ComponentActivity() {
                             activeSession = newSession
                             liveSessionRef = newSession
                             syncQuickSettingsTile(newSession)
+                            VeloxQuickWidgetProvider.refreshAll(applicationContext)
                             dispatchPendingShareToSession(newSession)
                         },
                         onRegisterReconnectFactory = { factory ->
@@ -231,6 +390,16 @@ class MainActivity : ComponentActivity() {
                 } else {
                     key(currentSession) {
                         val remoteMode by currentSession.remoteInputMode.collectAsState()
+                        val streamVideoSize by currentSession.videoSize.collectAsState()
+                        val streamDisconnectReason by currentSession.disconnectReason.collectAsState()
+                        LaunchedEffect(currentSession, remoteMode, streamVideoSize, streamDisconnectReason) {
+                            val canAutoPip = streamDisconnectReason == null &&
+                                !currentSession.isClosed &&
+                                remoteMode == FfiAetherRemoteInputMode.FULL_STREAM &&
+                                activeRemoteCapture == null &&
+                                pendingCameraPermCapture == null
+                            updatePipParams(autoEnter = canAutoPip, videoSize = streamVideoSize)
+                        }
                         val handleExitSession: () -> Unit = {
                             lastReconnectFactory = null
                             retainedReconnectFactory = null
@@ -278,6 +447,12 @@ class MainActivity : ComponentActivity() {
                                 StreamScreen(
                                     session = currentSession,
                                     gamepadController = gamepadController,
+                                    isInPipMode = inPipMode,
+                                    onEnterPip = if (supportsPip()) {
+                                        { enterStreamPip() }
+                                    } else {
+                                        null
+                                    },
                                     onOpenRemoteController = {
                                         currentSession.setRemoteInputMode(
                                             FfiAetherRemoteInputMode.TOUCHPAD_ONLY,
@@ -305,7 +480,7 @@ class MainActivity : ComponentActivity() {
                             }
 
                             AnimatedVisibility(
-                                visible = incomingRezume != null,
+                                visible = incomingRezume != null && !inPipMode,
                                 enter = fadeIn(tween(150)) + slideInVertically(tween(170)) { -it / 2 },
                                 exit = fadeOut(tween(130)) + slideOutVertically(tween(150)) { -it / 2 },
                                 modifier = Modifier
@@ -387,8 +562,101 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        PendingRemoteCaptureBridge.setActivityForeground(true)
+        _isInPipMode.value = isInPictureInPictureMode
         AppUpdater.resumePendingInstallIfPermitted(this)
     }
+
+    override fun onPause() {
+        PendingRemoteCaptureBridge.setActivityForeground(false)
+        super.onPause()
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Android 12+ enters PiP automatically via setAutoEnterEnabled(true).
+            return
+        }
+        val live = activeSession?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+        if (live != null &&
+            activeRemoteCapture == null &&
+            pendingCameraPermCapture == null &&
+            live.remoteInputMode.value == FfiAetherRemoteInputMode.FULL_STREAM &&
+            !_isInPipMode.value
+        ) {
+            enterStreamPip()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        _isInPipMode.value = isInPictureInPictureMode
+    }
+
+    private fun buildPipParams(
+        autoEnter: Boolean,
+        videoSize: Pair<Int, Int>,
+    ): PictureInPictureParams {
+        val (rawW, rawH) = videoSize
+        val aspectRatio = if (rawW > 0 && rawH > 0) {
+            val ratioFloat = rawW.toFloat() / rawH.toFloat()
+            if (ratioFloat in 0.42f..2.38f) {
+                Rational(rawW, rawH)
+            } else {
+                Rational(16, 9)
+            }
+        } else {
+            Rational(16, 9)
+        }
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(aspectRatio)
+        val decor = window?.decorView
+        if (decor != null && decor.width > 0 && decor.height > 0) {
+            builder.setSourceRectHint(Rect(0, 0, decor.width, decor.height))
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(autoEnter)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    private fun updatePipParams(
+        autoEnter: Boolean,
+        videoSize: Pair<Int, Int>,
+    ) {
+        if (!supportsPip()) return
+        try {
+            setPictureInPictureParams(buildPipParams(autoEnter = autoEnter, videoSize = videoSize))
+        } catch (_: IllegalStateException) {
+            // Activity not in a state that accepts PiP params yet.
+        } catch (_: SecurityException) {
+            // PiP disabled by system/device policy.
+        }
+    }
+
+    fun enterStreamPip(): Boolean {
+        if (!supportsPip()) return false
+        val live = activeSession?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+            ?: return false
+        if (live.remoteInputMode.value != FfiAetherRemoteInputMode.FULL_STREAM) return false
+        return try {
+            enterPictureInPictureMode(
+                buildPipParams(autoEnter = true, videoSize = live.videoSize.value),
+            )
+        } catch (_: IllegalStateException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    private fun supportsPip(): Boolean =
+        packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
 
     @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -424,11 +692,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun restoreAutoPipIfActive(
+        session: ActiveClientSession? = activeSession ?: retainedSession,
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val live = session?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+        val canAutoPip = live != null &&
+            activeRemoteCapture == null &&
+            pendingCameraPermCapture == null &&
+            live.remoteInputMode.value == FfiAetherRemoteInputMode.FULL_STREAM
+        updatePipParams(
+            autoEnter = canAutoPip,
+            videoSize = live?.videoSize?.value ?: (16 to 9),
+        )
+    }
+
     override fun onDestroy() {
+        val keepForActivityRecreation = isChangingConfigurations ||
+            (!isFinishing && (activeRemoteCapture != null || pendingCameraPermCapture != null))
         val session = activeSession
         activeSession = null
         if (session != null) {
-            if (isChangingConfigurations) {
+            if (keepForActivityRecreation) {
                 retainedSession = session
                 retainedReconnectFactory = lastReconnectFactory
             } else {
@@ -439,15 +724,146 @@ class MainActivity : ComponentActivity() {
                 lastReconnectFactory = null
                 closeSessionAsync(session)
             }
-        } else if (!isChangingConfigurations) {
+        } else if (!keepForActivityRecreation) {
             retainedReconnectFactory = null
             lastReconnectFactory = null
+        }
+        if (!keepForActivityRecreation) {
+            activeRemoteCapture?.let { runCatching { it.outputFile.delete() } }
+            activeRemoteCapture = null
+            pendingCameraPermCapture = null
         }
         super.onDestroy()
     }
 
+    private fun handleRemoteCaptureRequest(
+        request: RemoteCaptureRequest,
+        session: ActiveClientSession,
+    ) {
+        if (activeRemoteCapture != null || pendingCameraPermCapture != null) {
+            session.notifyRemotePhotoStatus(
+                requestId = request.requestId,
+                ok = false,
+                detail = "camera_busy",
+            )
+            return
+        }
+        val hasCameraPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasCameraPerm) {
+            pendingCameraPermCapture = request
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                updatePipParams(autoEnter = false, videoSize = session.videoSize.value)
+            }
+            try {
+                remoteCameraPermLauncher.launch(Manifest.permission.CAMERA)
+            } catch (_: RuntimeException) {
+                pendingCameraPermCapture = null
+                restoreAutoPipIfActive(session)
+                session.notifyRemotePhotoStatus(
+                    requestId = request.requestId,
+                    ok = false,
+                    detail = "camera_permission_denied",
+                )
+            }
+            return
+        }
+        launchTakeRemotePicture(request, session)
+    }
+
+    private fun launchTakeRemotePicture(
+        request: RemoteCaptureRequest,
+        session: ActiveClientSession,
+    ) {
+        val dir = File(cacheDir, PhoneDataBridge.CAMERA_CAPTURE_CACHE_SUBDIR)
+        if (!dir.exists() && !dir.mkdirs()) {
+            restoreAutoPipIfActive(session)
+            session.notifyRemotePhotoStatus(
+                requestId = request.requestId,
+                ok = false,
+                detail = "cache_unavailable",
+            )
+            return
+        }
+        PhoneDataBridge.cleanupCameraCacheDir(applicationContext)
+        val outFile = File(dir, "velox_remote_${System.currentTimeMillis()}.jpg")
+        val uri = try {
+            FileProvider.getUriForFile(this, "${packageName}.fileprovider", outFile)
+        } catch (_: IllegalArgumentException) {
+            runCatching { outFile.delete() }
+            restoreAutoPipIfActive(session)
+            session.notifyRemotePhotoStatus(
+                requestId = request.requestId,
+                ok = false,
+                detail = "fileprovider_error",
+            )
+            return
+        }
+        activeRemoteCapture = ActiveRemoteCapture(
+            sessionId = request.sessionId,
+            requestId = request.requestId,
+            mode = request.mode,
+            outputFile = outFile,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            updatePipParams(autoEnter = false, videoSize = session.videoSize.value)
+        }
+        try {
+            takeRemotePictureLauncher.launch(uri)
+        } catch (_: ActivityNotFoundException) {
+            activeRemoteCapture = null
+            runCatching { outFile.delete() }
+            restoreAutoPipIfActive(session)
+            session.notifyRemotePhotoStatus(
+                requestId = request.requestId,
+                ok = false,
+                detail = "camera_unavailable",
+            )
+        } catch (_: SecurityException) {
+            activeRemoteCapture = null
+            runCatching { outFile.delete() }
+            restoreAutoPipIfActive(session)
+            session.notifyRemotePhotoStatus(
+                requestId = request.requestId,
+                ok = false,
+                detail = "camera_permission_denied",
+            )
+        } catch (_: RuntimeException) {
+            activeRemoteCapture = null
+            runCatching { outFile.delete() }
+            restoreAutoPipIfActive(session)
+            session.notifyRemotePhotoStatus(
+                requestId = request.requestId,
+                ok = false,
+                detail = "camera_unavailable",
+            )
+        }
+    }
+
     private fun handleIncomingIntent(incoming: Intent?) {
         if (incoming == null) return
+        val widgetAction = try {
+            incoming.getStringExtra(VeloxQuickWidgetProvider.EXTRA_WIDGET_ACTION)
+                ?.trim()
+                ?.lowercase(Locale.US)
+        } catch (_: RuntimeException) {
+            null
+        }
+        if (!widgetAction.isNullOrEmpty()) {
+            val widgetToken = try {
+                incoming.getStringExtra(VeloxQuickWidgetProvider.EXTRA_WIDGET_TOKEN)
+            } catch (_: RuntimeException) {
+                null
+            }
+            setIntent(Intent(Intent.ACTION_MAIN))
+            if (!VeloxPrefs.isValidWidgetAuthToken(this, widgetToken)) {
+                return
+            }
+            handleWidgetActionIntent(widgetAction)
+            return
+        }
         if (incoming.action == ACTION_SEND_CLIPBOARD_QUICK) {
             // Clear processed action so recreation never re-triggers clipboard push.
             setIntent(Intent(Intent.ACTION_MAIN))
@@ -466,6 +882,34 @@ class MainActivity : ComponentActivity() {
             return
         }
         handleShareIntent(incoming)
+    }
+
+    private fun handleWidgetActionIntent(widgetAction: String) {
+        if (widgetAction != VeloxQuickWidgetProvider.WIDGET_ACTION_CONNECT &&
+            widgetAction != VeloxQuickWidgetProvider.WIDGET_ACTION_CONTROLLER &&
+            widgetAction != VeloxQuickWidgetProvider.WIDGET_ACTION_WOL
+        ) {
+            return
+        }
+        val sameActivitySession = (activeSession ?: retainedSession)
+            ?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+        val crossTaskSession = if (sameActivitySession == null) {
+            liveSessionRef?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+        } else {
+            null
+        }
+        if (sameActivitySession != null || crossTaskSession != null) {
+            Toast.makeText(
+                applicationContext,
+                tr("Sessione Velox già attiva."),
+                Toast.LENGTH_SHORT,
+            ).show()
+            if (crossTaskSession != null && !isFinishing && !isDestroyed) {
+                finish()
+            }
+            return
+        }
+        PendingWidgetActionBridge.setPendingAction(widgetAction)
     }
 
     private fun handleDeepLinkIntent(incoming: Intent) {
@@ -790,6 +1234,7 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         private const val AETHER_CANVAS_ARGB = 0xFF151518.toInt()
+        private const val AETHER_CANVAS_LIGHT_ARGB = 0xFFF3F5FA.toInt()
         private const val DEEP_LINK_SCHEME = "velox"
         private val ALLOWED_DEEP_LINK_HOSTS = setOf("pair", "qr", "friend")
         private const val MIN_DEEP_LINK_LEN = 10
@@ -799,6 +1244,8 @@ class MainActivity : ComponentActivity() {
         private const val MAX_SHARED_TEXT_UTF8_BYTES = 2_097_152
         private var retainedSession: ActiveClientSession? = null
         private var retainedReconnectFactory: (suspend () -> Result<ActiveClientSession>)? = null
+        private var activeRemoteCapture: ActiveRemoteCapture? = null
+        private var pendingCameraPermCapture: RemoteCaptureRequest? = null
 
         @Volatile
         private var liveSessionRef: ActiveClientSession? = null

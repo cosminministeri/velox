@@ -121,12 +121,27 @@ pub struct DiscoveredNamePeer {
     pub rtt_ms: Option<u16>,
 }
 
+/// Pure helper selecting the preferred physical Wake-on-LAN MAC address from enumerated LAN
+/// adapters, strictly prioritizing wired Ethernet (`is_ethernet == true`) over Wi-Fi.
+pub(crate) fn select_primary_lan_mac(adapters: &[crate::LocalLanInterface]) -> Option<String> {
+    if let Some(eth_mac) = adapters.iter().find_map(|a| {
+        a.is_ethernet
+            .then_some(a.mac_address.as_deref())
+            .flatten()
+            .and_then(normalize_mac_address)
+    }) {
+        return Some(eth_mac);
+    }
+    adapters
+        .iter()
+        .find_map(|a| a.mac_address.as_deref().and_then(normalize_mac_address))
+}
+
 /// Resolves the unicast Ethernet MAC address (`AA:BB:CC:DD:EE:FF`) of the local Windows LAN
-/// interface bound to `lan_ip` via lightweight `iphlpapi::SendARP` (~0.1 ms, zero external crates).
+/// interface bound to a strictly private RFC1918 IPv4 address via `iphlpapi::SendARP` (~0.1 ms).
 ///
-/// Only accepts strictly private RFC1918 IPv4 LAN addresses; returns `None` for loopback,
-/// Tailscale CGNAT, public WAN IPs, or invalid/multicast/zero MACs.
-pub fn discover_primary_lan_mac(lan_ip: &str) -> Option<String> {
+/// Returns `None` for loopback, Tailscale CGNAT, public WAN IPs, or invalid/multicast/zero MACs.
+pub fn discover_lan_mac_via_arp(lan_ip: &str) -> Option<String> {
     let v4 = lan_ip.trim().parse::<Ipv4Addr>().ok()?;
     if !is_private_lan_ipv4(v4) {
         return None;
@@ -169,6 +184,22 @@ pub fn discover_primary_lan_mac(lan_ip: &str) -> Option<String> {
         let _ = v4;
         None
     }
+}
+
+/// Resolves this PC's primary physical Wake-on-LAN MAC address (`AA:BB:CC:DD:EE:FF`), strictly
+/// prioritizing wired Ethernet (`IF_TYPE_ETHERNET_CSMACD`) over Wi-Fi from active physical LAN
+/// adapters, and falling back to `SendARP` only when no adapter reported a valid 6-byte MAC.
+pub fn discover_primary_lan_mac() -> Option<String> {
+    let adapters = crate::discover_local_lan_adapters();
+    if let Some(mac) = select_primary_lan_mac(&adapters) {
+        return Some(mac);
+    }
+    for lan_ip in discover_local_lan_ips() {
+        if let Some(mac) = discover_lan_mac_via_arp(&lan_ip) {
+            return Some(mac);
+        }
+    }
+    None
 }
 
 /// Case-insensitive multi-token substring match against a device's readable `name` and optional `user_tag`.
@@ -940,7 +971,10 @@ fn discovered_name_peer_from_mdns(
         os: rec.os,
         ip: effective_ip_str,
         lan_ip,
-        mac_address: None,
+        mac_address: rec
+            .mac_address
+            .as_deref()
+            .and_then(normalize_mac_address),
         port: rec.port,
         online: true,
         velox_ready: true,
@@ -1665,7 +1699,7 @@ fn default_network_provider(fallback_lan: String, fallback_ts: Option<String>) -
             .next()
             .unwrap_or_else(|| fallback_lan.clone());
         let ts = discover_tailscale_ipv4().or_else(|| fallback_ts.clone());
-        let mac = discover_primary_lan_mac(&lan);
+        let mac = discover_primary_lan_mac();
         (lan, ts, mac)
     })
 }
@@ -1832,6 +1866,7 @@ fn spawn_mdns_responder_thread(
                         velox_id: velox_id.clone(),
                         user_tag: live_user_tag.clone(),
                         os: "windows".to_owned(),
+                        mac_address: discover_primary_lan_mac(),
                     };
                     cached = Some(CachedMdnsPayload {
                         refreshed_at: Instant::now(),
@@ -2698,6 +2733,7 @@ mod tests {
             velox_id: Some("VLX-AAAA-1111".to_owned()),
             user_tag: None,
             os: "windows".to_owned(),
+            mac_address: Some("aa-bb-cc-dd-ee-ff".to_owned()),
         };
         let mdns_from_lan = super::discovered_name_peer_from_mdns(
             spoof_wan_rec.clone(),
@@ -2706,9 +2742,14 @@ mod tests {
         .expect("LAN src replaces disallowed WAN A-record");
         assert_eq!(mdns_from_lan.ip, "192.168.1.50");
         assert_eq!(mdns_from_lan.lan_ip.as_deref(), Some("192.168.1.50"));
+        assert_eq!(
+            mdns_from_lan.mac_address.as_deref(),
+            Some("AA:BB:CC:DD:EE:FF")
+        );
 
         let spoof_loop_rec = velox_core::mdns::MdnsPeerRecord {
             ipv4: "127.0.0.1".to_owned(),
+            mac_address: Some("01:00:5E:00:00:01".to_owned()),
             ..spoof_wan_rec.clone()
         };
         let mdns_loop_from_lan = super::discovered_name_peer_from_mdns(
@@ -2718,6 +2759,7 @@ mod tests {
         .expect("LAN src replaces spoofed 127.0.0.1 A-record");
         assert_eq!(mdns_loop_from_lan.ip, "192.168.1.50");
         assert_eq!(mdns_loop_from_lan.lan_ip.as_deref(), Some("192.168.1.50"));
+        assert_eq!(mdns_loop_from_lan.mac_address, None);
 
         assert!(super::discovered_name_peer_from_mdns(
             spoof_wan_rec,
@@ -2780,22 +2822,59 @@ mod tests {
             .expect("peer parses without bad mac");
         assert_eq!(parsed_bad.mac_address, None);
 
-        // Non-private IPs must return None immediately from discover_primary_lan_mac.
-        assert_eq!(discover_primary_lan_mac("127.0.0.1"), None);
-        assert_eq!(discover_primary_lan_mac("8.8.8.8"), None);
-        assert_eq!(discover_primary_lan_mac("100.64.0.10"), None);
-        assert_eq!(discover_primary_lan_mac("not-an-ip"), None);
+        // Non-private IPs must return None immediately from discover_lan_mac_via_arp.
+        assert_eq!(super::discover_lan_mac_via_arp("127.0.0.1"), None);
+        assert_eq!(super::discover_lan_mac_via_arp("8.8.8.8"), None);
+        assert_eq!(super::discover_lan_mac_via_arp("100.64.0.10"), None);
+        assert_eq!(super::discover_lan_mac_via_arp("not-an-ip"), None);
 
-        // On Windows hosts with an active private LAN interface, SendARP resolves a valid unicast MAC.
+        // select_primary_lan_mac strictly prioritizes wired Ethernet over Wi-Fi even if Wi-Fi is first.
+        let mixed = vec![
+            crate::LocalLanInterface {
+                ip: Ipv4Addr::new(192, 168, 1, 20),
+                prefix_len: 24,
+                mac_address: Some("10:20:30:40:50:60".to_owned()),
+                is_ethernet: false,
+            },
+            crate::LocalLanInterface {
+                ip: Ipv4Addr::new(192, 168, 1, 10),
+                prefix_len: 24,
+                mac_address: Some("aa-bb-cc-dd-ee-ff".to_owned()),
+                is_ethernet: true,
+            },
+        ];
+        assert_eq!(
+            super::select_primary_lan_mac(&mixed).as_deref(),
+            Some("AA:BB:CC:DD:EE:FF")
+        );
+        // Falls back to Wi-Fi when no Ethernet adapter carries a valid unicast MAC.
+        let wifi_only = vec![
+            crate::LocalLanInterface {
+                ip: Ipv4Addr::new(192, 168, 1, 10),
+                prefix_len: 24,
+                mac_address: Some("01:00:5E:00:00:01".to_owned()),
+                is_ethernet: true,
+            },
+            crate::LocalLanInterface {
+                ip: Ipv4Addr::new(192, 168, 1, 20),
+                prefix_len: 24,
+                mac_address: Some("10:20:30:40:50:60".to_owned()),
+                is_ethernet: false,
+            },
+        ];
+        assert_eq!(
+            super::select_primary_lan_mac(&wifi_only).as_deref(),
+            Some("10:20:30:40:50:60")
+        );
+
+        // On Windows hosts with an active private LAN interface, discover_primary_lan_mac resolves a valid unicast MAC.
         #[cfg(windows)]
         {
-            for lan_ip in crate::discover_local_lan_ips() {
-                if let Some(mac) = discover_primary_lan_mac(&lan_ip) {
-                    assert!(
-                        velox_core::wol::normalize_mac_address(&mac).is_some(),
-                        "SendARP returned non-normalized MAC {mac:?}"
-                    );
-                }
+            if let Some(mac) = discover_primary_lan_mac() {
+                assert!(
+                    velox_core::wol::normalize_mac_address(&mac).is_some(),
+                    "discover_primary_lan_mac returned non-normalized MAC {mac:?}"
+                );
             }
         }
     }

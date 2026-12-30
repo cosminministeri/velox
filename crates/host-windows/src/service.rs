@@ -7,6 +7,7 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Windows Service Control Manager (SCM) service name.
@@ -92,6 +93,36 @@ pub const REZUME_INBOX_FILENAME: &str = "rezume_inbox.json";
 pub const REZUME_PUSH_FILENAME: &str = "rezume_push.json";
 /// Named kernel auto-reset event signaled when a ReZume push request is ready.
 pub const REZUME_PUSH_EVENT: &str = "Global\\VeloxRezumePush";
+/// Runtime IPC file carrying recent incoming/relayed Drop messages (max 100 items, SYSTEM+Admins).
+pub const DROP_INBOX_FILENAME: &str = "drop_inbox.json";
+/// Runtime IPC file carrying a Dashboard-initiated Drop push request to connected clients.
+pub const DROP_PUSH_FILENAME: &str = "drop_push.json";
+/// Named kernel auto-reset event signaled when a Drop push request is ready.
+pub const DROP_PUSH_EVENT: &str = "Global\\VeloxDropPush";
+/// Runtime IPC file carrying latest mobile phone quick-control state (SYSTEM+Admins).
+pub const PHONE_STATE_FILENAME: &str = "phone_state.json";
+/// Runtime IPC file carrying a Dashboard-initiated phone quick-control action (SYSTEM+Admins).
+pub const PHONE_ACTION_FILENAME: &str = "phone_action.json";
+/// Named kernel auto-reset event signaled when a phone control action is ready.
+pub const PHONE_ACTION_EVENT: &str = "Global\\VeloxPhoneAction";
+/// Runtime IPC file carrying a sanitized Auto-OTP copied indicator (app name only, NEVER digits).
+pub const OTP_TOAST_FILENAME: &str = "otp_toast.json";
+/// Runtime IPC file carrying connected phone SMS/Photos/Contacts state (SYSTEM+Admins).
+pub const PHONE_DATA_STATE_FILENAME: &str = "phone_data_state.json";
+/// Runtime IPC file carrying a Dashboard-initiated `PhoneDataV2` request (SYSTEM+Admins).
+pub const PHONE_DATA_REQ_FILENAME: &str = "phone_data_req.json";
+/// Named kernel auto-reset event signaled when a `PhoneDataV2` request is ready.
+pub const PHONE_DATA_REQ_EVENT: &str = "Global\\VeloxPhoneDataReq";
+/// Bounded subdirectory under config dir holding cached JPEG photo thumbnails (`<= 24` files).
+pub const PHONE_THUMBS_DIRNAME: &str = "phone_thumbs";
+/// Sibling marker file next to `Velox.exe` that automatically enables Portable Edition.
+pub const PORTABLE_MARKER_FILENAME: &str = "velox.portable";
+/// Subdirectory next to `Velox.exe` holding all settings/identity/IPC files in Portable Edition.
+pub const PORTABLE_DATA_DIRNAME: &str = "velox-data";
+/// Per-user IPC file carrying a Windows Explorer context-menu action (`send_file` / `qr_share`).
+pub const EXPLORER_ACTION_FILENAME: &str = "explorer_action.json";
+/// Named kernel auto-reset event signaled by Explorer context-menu CLI to wake the Dashboard.
+pub const EXPLORER_ACTION_EVENT: &str = "Global\\VeloxExplorerAction";
 
 const LIVE_STATUS_FILENAME: &str = "live_status.json";
 const MAX_LIVE_STATUS_BYTES: usize = 16 * 1024;
@@ -112,12 +143,22 @@ const MAX_NOTIFICATION_ACTION_IPC_BYTES: usize = 4 * 1024;
 const MAX_REZUME_INBOX_IPC: usize = 10;
 const MAX_REZUME_INBOX_IPC_BYTES: usize = 64 * 1024;
 const MAX_REZUME_PUSH_IPC_BYTES: usize = 8 * 1024;
+const MAX_DROP_INBOX_IPC_BYTES: usize = velox_core::drop_store::MAX_DROP_STORE_FILE_BYTES;
+const MAX_DROP_PUSH_IPC_BYTES: usize = 96 * 1024;
+const MAX_PHONE_STATE_IPC_BYTES: usize = 8 * 1024;
+const MAX_PHONE_ACTION_IPC_BYTES: usize = 4 * 1024;
+const MAX_PHONE_DATA_STATE_IPC_BYTES: usize = 384 * 1024;
+const MAX_PHONE_DATA_REQ_IPC_BYTES: usize = 16 * 1024;
+const MAX_PHONE_THUMBS_CACHED: usize = 24;
+const MAX_OTP_TOAST_IPC_BYTES: usize = 2 * 1024;
+const MAX_EXPLORER_ACTION_IPC_BYTES: usize = 16 * 1024;
 const MAX_JSON_SKIP_DEPTH: usize = 8;
 const SENT_FRIEND_REQUEST_TTL_SECS: u64 = 48 * 3600;
 const SENT_FRIEND_REQUEST_CAP: usize = 64;
 const HANDLED_FRIEND_REQUEST_TTL_SECS: u64 = 24 * 3600;
 const HANDLED_FRIEND_REQUEST_CAP: usize = 64;
 
+static PORTABLE_MODE: OnceLock<bool> = OnceLock::new();
 static LIVE_STATUS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static IN_PROCESS_APPROVAL_ACK: AtomicBool = AtomicBool::new(false);
 static IN_PROCESS_CLIPBOARD_PUSH_SIGNAL: AtomicBool = AtomicBool::new(false);
@@ -125,6 +166,290 @@ static IN_PROCESS_HOST_FILE_PUSH_SIGNAL: AtomicBool = AtomicBool::new(false);
 static IN_PROCESS_HOST_FILE_PUSH_CANCEL_SIGNAL: AtomicBool = AtomicBool::new(false);
 static IN_PROCESS_NOTIFICATION_ACTION_SIGNAL: AtomicBool = AtomicBool::new(false);
 static IN_PROCESS_REZUME_PUSH_SIGNAL: AtomicBool = AtomicBool::new(false);
+static IN_PROCESS_DROP_PUSH_SIGNAL: AtomicBool = AtomicBool::new(false);
+static IN_PROCESS_PHONE_ACTION_SIGNAL: AtomicBool = AtomicBool::new(false);
+static IN_PROCESS_PHONE_DATA_REQ_SIGNAL: AtomicBool = AtomicBool::new(false);
+static IN_PROCESS_EXPLORER_ACTION_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+fn detect_sibling_portable_marker() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    let marker = dir.join(PORTABLE_MARKER_FILENAME);
+    let Ok(meta) = std::fs::symlink_metadata(&marker) else {
+        return false;
+    };
+    meta.file_type().is_file() && !is_symlink_or_reparse_path(&marker)
+}
+
+/// Initializes global Portable Edition mode (`--portable` CLI flag OR sibling `velox.portable` file).
+/// Safe to call multiple times; the first call locks the process-wide mode.
+pub fn init_portable_mode(cli_flag: bool) {
+    let _ = PORTABLE_MODE.set(cli_flag || detect_sibling_portable_marker());
+}
+
+/// Returns `true` when Velox is running in Portable Edition (zero installation, zero UAC,
+/// data stored in `<exe_dir>\velox-data\`).
+pub fn is_portable_mode() -> bool {
+    *PORTABLE_MODE.get_or_init(detect_sibling_portable_marker)
+}
+
+/// Resolves and anti-reparse-validates `<exe_dir>\velox-data\` for Portable Edition.
+pub fn portable_data_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?.to_path_buf();
+    velox_core::file_sync::ensure_no_reparse_in_path_chain(&exe_dir).ok()?;
+    let data_dir = exe_dir.join(PORTABLE_DATA_DIRNAME);
+    if data_dir.exists() {
+        if is_symlink_or_reparse_path(&data_dir) || !data_dir.is_dir() {
+            return None;
+        }
+    } else if std::fs::create_dir_all(&data_dir).is_err() {
+        return None;
+    }
+    velox_core::file_sync::ensure_no_reparse_in_path_chain(&data_dir).ok()?;
+    Some(data_dir)
+}
+
+/// Resolves a fail-closed per-user fallback directory (`%LOCALAPPDATA%\Velox-Portable`)
+/// verified anti-reparse, used strictly if `<exe_dir>\velox-data\` was rejected or unwritable
+/// in Portable mode (NEVER falls back to `std::env::current_dir()`).
+fn portable_safe_fallback_dir() -> PathBuf {
+    let local_base = {
+        #[cfg(windows)]
+        {
+            win::local_app_data_dir().or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        }
+    };
+
+    if let Some(base) = local_base {
+        if velox_core::file_sync::ensure_no_reparse_in_path_chain(&base).is_ok() {
+            let candidate = base.join("Velox-Portable");
+            let existing_safe = candidate.exists()
+                && !is_symlink_or_reparse_path(&candidate)
+                && candidate.is_dir();
+            if (existing_safe
+                || (!candidate.exists() && std::fs::create_dir_all(&candidate).is_ok()))
+                && velox_core::file_sync::ensure_no_reparse_in_path_chain(&candidate).is_ok()
+            {
+                return candidate;
+            }
+        }
+    }
+
+    let pid_dir_name = format!("Velox-Portable-{}", std::process::id());
+    let tmp_base = std::env::temp_dir();
+    if velox_core::file_sync::ensure_no_reparse_in_path_chain(&tmp_base).is_ok() {
+        let tmp_fallback = tmp_base.join(&pid_dir_name);
+        let existing_safe = tmp_fallback.exists()
+            && !is_symlink_or_reparse_path(&tmp_fallback)
+            && tmp_fallback.is_dir();
+        if (existing_safe
+            || (!tmp_fallback.exists() && std::fs::create_dir_all(&tmp_fallback).is_ok()))
+            && !is_symlink_or_reparse_path(&tmp_fallback)
+            && velox_core::file_sync::ensure_no_reparse_in_path_chain(&tmp_fallback).is_ok()
+        {
+            return tmp_fallback;
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let sys_tmp = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("Temp");
+        if velox_core::file_sync::ensure_no_reparse_in_path_chain(&sys_tmp).is_ok() {
+            let candidate = sys_tmp.join(&pid_dir_name);
+            let existing_safe = candidate.exists()
+                && !is_symlink_or_reparse_path(&candidate)
+                && candidate.is_dir();
+            if (existing_safe
+                || (!candidate.exists() && std::fs::create_dir_all(&candidate).is_ok()))
+                && !is_symlink_or_reparse_path(&candidate)
+                && velox_core::file_sync::ensure_no_reparse_in_path_chain(&candidate).is_ok()
+            {
+                return candidate;
+            }
+        }
+    }
+
+    // Last-resort fail-closed non-existent sentinel path (never silently follows a poisoned reparse).
+    PathBuf::from(format!(r"\\?\Velox-Portable-Unavailable-{}", std::process::id()))
+}
+
+/// Returns the default configuration directory:
+/// - In Portable Edition (`is_portable_mode()`), resolves to `<exe_dir>\velox-data\`
+///   (validated anti-reparse), never touching `C:\ProgramData\Velox` and never falling back
+///   blindly to `current_dir()`. If `<exe_dir>\velox-data\` is rejected (e.g., symlink/junction),
+///   fails closed to a verified per-user `%LOCALAPPDATA%\Velox-Portable` directory.
+/// - Otherwise resolves to `C:\ProgramData\Velox` (or `%PROGRAMDATA%\Velox`).
+pub fn default_config_dir() -> PathBuf {
+    if is_portable_mode() {
+        if let Some(dir) = portable_data_dir() {
+            return dir;
+        }
+        let safe_fallback = portable_safe_fallback_dir();
+        tracing::warn!(
+            fallback_dir = %safe_fallback.display(),
+            "security: portable data dir next to executable was unavailable or failed anti-reparse verification; falling back fail-closed to per-user safe directory"
+        );
+        return safe_fallback;
+    }
+    #[cfg(windows)]
+    {
+        win::program_data_velox_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(r"C:\ProgramData\Velox")
+    }
+}
+
+/// Returns `true` when `VeloxService` is permitted to spawn `--system-host` at the Windows
+/// pre-login Lock/Login Screen (`Winlogon`, e.g. immediately after a Wake-on-LAN cold boot):
+/// - Always requires `settings.host_accepting_connections == true` (respects Invisible/Paused mode).
+/// - Permitted when `settings.auto_start_windows == true`, OR when `friends.json` contains at
+///   least one inbound `FriendAccess::Unattended` grant (`INV-*` / `os == "invite"`).
+pub(crate) fn should_host_at_pre_login(config_dir: &Path) -> bool {
+    let settings = velox_core::settings::VeloxSettings::load(
+        &config_dir.join(velox_core::settings::SETTINGS_FILENAME),
+    );
+    if !settings.host_accepting_connections {
+        return false;
+    }
+    if settings.auto_start_windows {
+        return true;
+    }
+    let friends =
+        velox_core::friends::FriendsStore::load(&config_dir.join(crate::FRIENDS_FILENAME));
+    friends.entries.iter().any(|entry| {
+        entry.access == velox_core::friends::FriendAccess::Unattended
+            && (entry.velox_id.starts_with("INV-") || entry.os.eq_ignore_ascii_case("invite"))
+    })
+}
+
+/// Cached photo metadata persisted in `phone_data_state.json`; thumbnails are stored separately
+/// under `<config_dir>\phone_thumbs\<safe_name>.jpg` (never inline base64).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhonePhotoItemIpc {
+    pub photo_id: String,
+    pub file_name: String,
+    pub album: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+    pub timestamp_unix: u64,
+    pub thumb_file: Option<String>,
+}
+
+/// Aggregated phone data state (`SMS`, `Photos`, `Contacts`, remote camera & backup status)
+/// mirrored from host runtime to Dashboard via `phone_data_state.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoneDataStateIpc {
+    pub client_id: u64,
+    pub device_name: String,
+    pub sms_threads: Vec<velox_core::protocol::AetherSmsThread>,
+    pub sms_permission_missing: bool,
+    pub photos: Vec<PhonePhotoItemIpc>,
+    pub photos_total_count: u32,
+    pub photos_permission_missing: bool,
+    pub contacts: Vec<velox_core::protocol::AetherContactEntry>,
+    pub contacts_permission_missing: bool,
+    pub last_sms_result: Option<(bool, String)>,
+    pub last_photo_status: Option<(bool, String)>,
+    pub last_saved_photo_path: Option<String>,
+    pub saved_photo_ids: Vec<String>,
+    pub updated_unix: u64,
+}
+
+/// Dashboard-to-Host `PhoneDataV2` request persisted in `phone_data_req.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcPhoneDataRequest {
+    pub target_client_id: Option<u64>,
+    pub data: velox_core::protocol::AetherPhoneData,
+}
+
+/// Latest connected phone state mirrored from host runtime to Dashboard via `phone_state.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AetherPhoneStateIpc {
+    pub client_id: u64,
+    pub device_name: String,
+    pub dnd_enabled: bool,
+    pub torch_on: bool,
+    pub ringer_mode: velox_core::protocol::AetherRingerMode,
+    pub media_volume_pct: u8,
+    pub call_state: velox_core::protocol::AetherCallState,
+    pub caller_label: Option<String>,
+    pub battery_pct: Option<u8>,
+    pub charging: bool,
+    pub storage_used_gb: Option<u16>,
+    pub storage_total_gb: Option<u16>,
+    pub network_label: Option<String>,
+    pub updated_unix: u64,
+}
+
+/// Phone quick-control action submitted by the Velox Dashboard to the host via `phone_action.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcPhoneActionRequest {
+    pub target_client_id: Option<u64>,
+    pub action: velox_core::protocol::AetherPhoneAction,
+    pub timestamp_unix: u64,
+}
+
+/// Sanitized non-secret indicator written when Auto-OTP copies a 2FA code to the clipboard.
+/// NEVER stores the raw OTP digits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcOtpToast {
+    pub app_name: String,
+    pub timestamp_unix: u64,
+}
+
+/// Kind of Windows Explorer right-click action forwarded to the Velox Dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplorerActionKind {
+    SendFile,
+    QrShare,
+}
+
+impl ExplorerActionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SendFile => "send_file",
+            Self::QrShare => "qr_share",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "send_file" => Some(Self::SendFile),
+            "qr_share" => Some(Self::QrShare),
+            _ => None,
+        }
+    }
+}
+
+/// Validated Explorer context-menu action persisted in `explorer_action.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcExplorerAction {
+    pub kind: ExplorerActionKind,
+    pub path: String,
+    pub timestamp_unix: u64,
+}
 
 /// Single bridged mobile notification shared between host runtime and Dashboard via IPC.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -460,7 +785,11 @@ pub fn impersonate_active_console_user() -> Result<ActiveUserImpersonationGuard,
 
 /// Returns the shared `%PROGRAMDATA%\Velox` configuration directory when running as `SYSTEM`
 /// or when Windows Service mode is active (`service.mode` marker present).
+/// Always returns `None` in Portable Edition so portable installs never touch `ProgramData`.
 pub fn shared_service_config_dir() -> Option<PathBuf> {
+    if is_portable_mode() {
+        return None;
+    }
     #[cfg(windows)]
     {
         win::shared_service_config_dir()
@@ -565,6 +894,11 @@ pub fn poll_show_existing_ui_event() -> bool {
     }
 }
 
+/// Signals `Global\VeloxShowExistingUi` to wake an already-running Velox Dashboard window.
+pub fn signal_show_existing_ui_event() -> bool {
+    signal_existing_admin_event(UI_SHOW_EXISTING_EVENT)
+}
+
 /// Signals `--system-host` (`Global\VeloxKickClient`) to immediately disconnect the active client.
 pub fn signal_kick_active_client() -> bool {
     #[cfg(windows)]
@@ -616,7 +950,11 @@ pub fn poll_kick_and_block_active_client() -> bool {
 
 /// Enables or disables automatic elevated startup at Windows logon via Scheduled Task
 /// `VeloxAutostart` (`RunLevel=HighestAvailable`, zero UAC prompt at boot).
+/// Disabled in Portable Edition so zero tasks or registry keys are written.
 pub fn configure_windows_autostart(enabled: bool) -> Result<(), String> {
+    if is_portable_mode() {
+        return Err("disabled in Portable mode".to_owned());
+    }
     #[cfg(windows)]
     {
         win::configure_windows_autostart_native(enabled)
@@ -677,7 +1015,11 @@ pub fn user_startup_entry_state() -> UserStartupEntryState {
 
 /// Reconciles `settings.auto_start_windows` with the Task Manager startup entry and (when elevated)
 /// repairs `VeloxAutostart` + `HKCU\...\Run\Velox` in the background. Returns the desired value.
+/// Always a no-op returning `false` in Portable Edition.
 pub fn reconcile_user_autostart(setting_enabled: bool) -> bool {
+    if is_portable_mode() {
+        return false;
+    }
     #[cfg(windows)]
     {
         win::reconcile_user_autostart_native(setting_enabled)
@@ -3411,8 +3753,10 @@ pub fn clear_host_file_push_status(dir: &Path) {
 
 /// Safely removes all transient session runtime IPC files (`clipboard_history.json`,
 /// `clipboard_push.json`, `host_file_push.json`, `host_file_push_status.json`, `now_playing.json`,
-/// `notifications_inbox.json`, `notification_action.json`, `rezume_inbox.json`, `rezume_push.json`)
+/// `notifications_inbox.json`, `notification_action.json`, `rezume_inbox.json`, `rezume_push.json`,
+/// `drop_inbox.json`, `drop_push.json`)
 /// without following symlinks or NTFS reparse points.
+/// Persistent user Drop history (`drop_history.json`) is intentionally kept separate and untouched.
 pub fn clear_pending_session_ipc_files(dir: &Path) {
     for name in [
         CLIPBOARD_HISTORY_IPC_FILENAME,
@@ -3424,9 +3768,17 @@ pub fn clear_pending_session_ipc_files(dir: &Path) {
         NOTIFICATION_ACTION_FILENAME,
         REZUME_INBOX_FILENAME,
         REZUME_PUSH_FILENAME,
+        DROP_INBOX_FILENAME,
+        DROP_PUSH_FILENAME,
+        PHONE_STATE_FILENAME,
+        PHONE_ACTION_FILENAME,
+        PHONE_DATA_STATE_FILENAME,
+        PHONE_DATA_REQ_FILENAME,
+        OTP_TOAST_FILENAME,
     ] {
         remove_ipc_file_safe(&dir.join(name));
     }
+    clean_phone_thumbs_dir_safe(dir);
 }
 
 pub(crate) fn clear_notifications_and_rezume_ipc(dir: &Path) {
@@ -4051,6 +4403,1883 @@ pub(crate) fn poll_rezume_push_event() -> bool {
     local || kernel
 }
 
+fn serialize_drop_message_json(msg: &velox_core::protocol::AetherDropMessage) -> String {
+    let mut entry = String::with_capacity(msg.text.len().min(512) + 256);
+    entry.push('{');
+    push_json_key(&mut entry, "message_id", true);
+    push_json_str(&mut entry, &msg.message_id);
+    push_json_key(&mut entry, "sender_device", false);
+    push_json_str(&mut entry, &msg.sender_device);
+    push_json_key(&mut entry, "target_device", false);
+    match msg.target_device.as_deref() {
+        Some(target) => push_json_str(&mut entry, target),
+        None => entry.push_str("null"),
+    }
+    push_json_key(&mut entry, "kind", false);
+    push_json_str(&mut entry, msg.kind.as_str());
+    push_json_key(&mut entry, "text", false);
+    push_json_str(&mut entry, &msg.text);
+    push_json_key(&mut entry, "file_name", false);
+    match msg.file_name.as_deref() {
+        Some(name) => push_json_str(&mut entry, name),
+        None => entry.push_str("null"),
+    }
+    push_json_key(&mut entry, "file_size", false);
+    match msg.file_size {
+        Some(sz) => entry.push_str(&sz.to_string()),
+        None => entry.push_str("null"),
+    }
+    push_json_key(&mut entry, "sha256_hex", false);
+    match msg.sha256_hex.as_deref() {
+        Some(hex) => push_json_str(&mut entry, hex),
+        None => entry.push_str("null"),
+    }
+    push_json_key(&mut entry, "timestamp_unix", false);
+    entry.push_str(&msg.timestamp_unix.to_string());
+    entry.push('}');
+    entry
+}
+
+fn parse_drop_message_object(
+    parser: &mut JsonParser<'_>,
+) -> Option<velox_core::protocol::AetherDropMessage> {
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+
+    let mut message_id = String::new();
+    let mut sender_device = String::new();
+    let mut target_device: Option<String> = None;
+    let mut kind: Option<velox_core::protocol::AetherDropKind> = None;
+    let mut text = String::new();
+    let mut file_name: Option<String> = None;
+    let mut file_size: Option<u64> = None;
+    let mut sha256_hex: Option<String> = None;
+    let mut timestamp_unix: u64 = 0;
+    let mut has_id = false;
+
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "message_id" => {
+                message_id = parser.parse_string()?;
+                has_id = true;
+            }
+            "sender_device" => {
+                sender_device = parser.parse_string()?;
+            }
+            "target_device" => {
+                target_device = parser.parse_opt_string()?;
+            }
+            "kind" => {
+                let raw = parser.parse_string()?;
+                kind = velox_core::protocol::AetherDropKind::parse_str(&raw);
+                kind?;
+            }
+            "text" => {
+                text = parser.parse_string()?;
+            }
+            "file_name" => {
+                file_name = parser.parse_opt_string()?;
+            }
+            "file_size" => {
+                file_size = parser.parse_opt_u64()?;
+            }
+            "sha256_hex" => {
+                sha256_hex = parser.parse_opt_string()?;
+            }
+            "timestamp_unix" => {
+                timestamp_unix = parser.parse_u64()?;
+            }
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    if !has_id {
+        return None;
+    }
+    let msg = velox_core::protocol::AetherDropMessage {
+        schema_version: velox_core::AETHER_CONTROL_SCHEMA_VERSION,
+        message_id,
+        sender_device,
+        target_device,
+        kind: kind?,
+        text,
+        file_name,
+        file_size,
+        sha256_hex,
+        timestamp_unix,
+    };
+    msg.validate().ok()?;
+    Some(msg)
+}
+
+/// Atomically writes `drop_inbox.json` (capped at 100 entries newest-first, `SYSTEM + Administrators` DACL).
+pub fn write_drop_inbox_ipc(
+    dir: &Path,
+    store: &velox_core::drop_store::DropStore,
+) -> Result<(), String> {
+    let json = store.to_json_string();
+    write_admin_only_file_atomic_bounded(
+        dir,
+        DROP_INBOX_FILENAME,
+        &json,
+        MAX_DROP_INBOX_IPC_BYTES,
+    )
+}
+
+/// Atomically writes `drop_history.json` with a restricted DACL (`SYSTEM + Administrators`
+/// when elevated, or `SYSTEM + Administrators + current user` in portable/user mode).
+pub fn write_drop_history_protected(
+    dir: &Path,
+    store: &velox_core::drop_store::DropStore,
+) -> Result<(), String> {
+    let json = store.to_json_string();
+    write_admin_only_file_atomic_bounded(
+        dir,
+        velox_core::drop_store::DROP_STORE_FILENAME,
+        &json,
+        velox_core::drop_store::MAX_DROP_STORE_FILE_BYTES,
+    )
+}
+
+/// Reads and validates `drop_inbox.json` (bounded, anti-reparse, capped at 100 entries newest-first).
+pub fn read_drop_inbox_ipc(dir: &Path) -> velox_core::drop_store::DropStore {
+    let path = dir.join(DROP_INBOX_FILENAME);
+    let Some(raw) = read_bounded_ipc_file(&path, MAX_DROP_INBOX_IPC_BYTES) else {
+        return velox_core::drop_store::DropStore::new();
+    };
+    velox_core::drop_store::DropStore::from_json_str(&raw).unwrap_or_default()
+}
+
+/// Validates, atomically writes `drop_push.json` (`SYSTEM + Administrators` DACL),
+/// and signals `DROP_PUSH_EVENT`.
+pub fn write_drop_push_request(
+    dir: &Path,
+    msg: &velox_core::protocol::AetherDropMessage,
+) -> Result<(), String> {
+    msg.validate()
+        .map_err(|e| format!("invalid drop push message: {e}"))?;
+    let json = serialize_drop_message_json(msg);
+    write_admin_only_file_atomic_bounded(dir, DROP_PUSH_FILENAME, &json, MAX_DROP_PUSH_IPC_BYTES)?;
+    IN_PROCESS_DROP_PUSH_SIGNAL.store(true, Ordering::Release);
+    let _ = signal_existing_admin_event(DROP_PUSH_EVENT);
+    Ok(())
+}
+
+/// Reads and atomically consumes `drop_push.json`.
+pub fn take_drop_push_request(dir: &Path) -> Option<velox_core::protocol::AetherDropMessage> {
+    let raw = claim_and_read_bounded_ipc_file(dir, DROP_PUSH_FILENAME, MAX_DROP_PUSH_IPC_BYTES)?;
+    let mut parser = JsonParser::new(&raw);
+    let msg = parse_drop_message_object(&mut parser)?;
+    parser.skip_ws();
+    (parser.pos == parser.bytes.len()).then_some(msg)
+}
+
+pub(crate) fn poll_drop_push_event() -> bool {
+    let local = IN_PROCESS_DROP_PUSH_SIGNAL.swap(false, Ordering::AcqRel);
+    let kernel = poll_existing_admin_event(DROP_PUSH_EVENT);
+    local || kernel
+}
+
+fn ringer_mode_as_str(mode: velox_core::protocol::AetherRingerMode) -> &'static str {
+    match mode {
+        velox_core::protocol::AetherRingerMode::Normal => "normal",
+        velox_core::protocol::AetherRingerMode::Vibrate => "vibrate",
+        velox_core::protocol::AetherRingerMode::Silent => "silent",
+    }
+}
+
+fn parse_ringer_mode_str(raw: &str) -> Option<velox_core::protocol::AetherRingerMode> {
+    match raw.trim() {
+        "normal" => Some(velox_core::protocol::AetherRingerMode::Normal),
+        "vibrate" => Some(velox_core::protocol::AetherRingerMode::Vibrate),
+        "silent" => Some(velox_core::protocol::AetherRingerMode::Silent),
+        _ => None,
+    }
+}
+
+fn call_state_as_str(state: velox_core::protocol::AetherCallState) -> &'static str {
+    match state {
+        velox_core::protocol::AetherCallState::Idle => "idle",
+        velox_core::protocol::AetherCallState::Ringing => "ringing",
+        velox_core::protocol::AetherCallState::Offhook => "offhook",
+    }
+}
+
+fn parse_call_state_str(raw: &str) -> Option<velox_core::protocol::AetherCallState> {
+    match raw.trim() {
+        "idle" => Some(velox_core::protocol::AetherCallState::Idle),
+        "ringing" => Some(velox_core::protocol::AetherCallState::Ringing),
+        "offhook" => Some(velox_core::protocol::AetherCallState::Offhook),
+        _ => None,
+    }
+}
+
+fn sanitize_phone_label(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if is_unsafe_ipc_char(ch) {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_owned()
+}
+
+fn serialize_phone_state_json(state: &AetherPhoneStateIpc) -> String {
+    let mut out = String::with_capacity(384);
+    out.push('{');
+    push_json_key(&mut out, "client_id", true);
+    out.push_str(&state.client_id.to_string());
+    push_json_key(&mut out, "device_name", false);
+    push_json_str(&mut out, &sanitize_phone_label(&state.device_name, 64));
+    push_json_key(&mut out, "dnd_enabled", false);
+    out.push_str(if state.dnd_enabled { "true" } else { "false" });
+    push_json_key(&mut out, "torch_on", false);
+    out.push_str(if state.torch_on { "true" } else { "false" });
+    push_json_key(&mut out, "ringer_mode", false);
+    push_json_str(&mut out, ringer_mode_as_str(state.ringer_mode));
+    push_json_key(&mut out, "media_volume_pct", false);
+    out.push_str(&state.media_volume_pct.min(100).to_string());
+    push_json_key(&mut out, "call_state", false);
+    push_json_str(&mut out, call_state_as_str(state.call_state));
+    push_json_key(&mut out, "caller_label", false);
+    match state.caller_label.as_deref() {
+        Some(lbl) => {
+            let clean = sanitize_phone_label(lbl, 64);
+            if clean.is_empty() {
+                out.push_str("null");
+            } else {
+                push_json_str(&mut out, &clean);
+            }
+        }
+        None => out.push_str("null"),
+    }
+    push_json_key(&mut out, "battery_pct", false);
+    match state.battery_pct {
+        Some(b) => out.push_str(&b.min(100).to_string()),
+        None => out.push_str("null"),
+    }
+    push_json_key(&mut out, "charging", false);
+    out.push_str(if state.charging { "true" } else { "false" });
+    push_json_key(&mut out, "storage_used_gb", false);
+    match state.storage_used_gb {
+        Some(v) => out.push_str(&v.to_string()),
+        None => out.push_str("null"),
+    }
+    push_json_key(&mut out, "storage_total_gb", false);
+    match state.storage_total_gb {
+        Some(v) => out.push_str(&v.to_string()),
+        None => out.push_str("null"),
+    }
+    push_json_key(&mut out, "network_label", false);
+    match state.network_label.as_deref() {
+        Some(lbl) => {
+            let clean = sanitize_phone_label(lbl, 32);
+            if clean.is_empty() {
+                out.push_str("null");
+            } else {
+                push_json_str(&mut out, &clean);
+            }
+        }
+        None => out.push_str("null"),
+    }
+    push_json_key(&mut out, "updated_unix", false);
+    out.push_str(&state.updated_unix.to_string());
+    out.push('}');
+    out
+}
+
+fn parse_phone_state_object(parser: &mut JsonParser<'_>) -> Option<AetherPhoneStateIpc> {
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+
+    let mut client_id: u64 = 0;
+    let mut device_name = String::new();
+    let mut dnd_enabled = false;
+    let mut torch_on = false;
+    let mut ringer_mode = velox_core::protocol::AetherRingerMode::Normal;
+    let mut media_volume_pct: u8 = 0;
+    let mut call_state = velox_core::protocol::AetherCallState::Idle;
+    let mut caller_label: Option<String> = None;
+    let mut battery_pct: Option<u8> = None;
+    let mut charging = false;
+    let mut storage_used_gb: Option<u16> = None;
+    let mut storage_total_gb: Option<u16> = None;
+    let mut network_label: Option<String> = None;
+    let mut updated_unix: u64 = 0;
+    let mut has_client_id = false;
+
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "client_id" => {
+                client_id = parser.parse_u64()?;
+                has_client_id = true;
+            }
+            "device_name" => {
+                device_name = sanitize_phone_label(&parser.parse_string()?, 64);
+            }
+            "dnd_enabled" => dnd_enabled = parser.parse_bool()?,
+            "torch_on" => torch_on = parser.parse_bool()?,
+            "ringer_mode" => {
+                let raw = parser.parse_string()?;
+                ringer_mode = parse_ringer_mode_str(&raw)?;
+            }
+            "media_volume_pct" => {
+                let v = parser.parse_u64()?;
+                if v > 100 {
+                    return None;
+                }
+                media_volume_pct = v as u8;
+            }
+            "call_state" => {
+                let raw = parser.parse_string()?;
+                call_state = parse_call_state_str(&raw)?;
+            }
+            "caller_label" => {
+                caller_label = parser
+                    .parse_opt_string()?
+                    .map(|s| sanitize_phone_label(&s, 64))
+                    .filter(|s| !s.is_empty());
+            }
+            "battery_pct" => {
+                battery_pct = match parser.parse_opt_u64()? {
+                    Some(v) if v <= 100 => Some(v as u8),
+                    Some(_) => return None,
+                    None => None,
+                };
+            }
+            "charging" => charging = parser.parse_bool()?,
+            "storage_used_gb" => {
+                storage_used_gb = match parser.parse_opt_u64()? {
+                    Some(v) => Some(u16::try_from(v).ok()?),
+                    None => None,
+                };
+            }
+            "storage_total_gb" => {
+                storage_total_gb = match parser.parse_opt_u64()? {
+                    Some(v) => Some(u16::try_from(v).ok()?),
+                    None => None,
+                };
+            }
+            "network_label" => {
+                network_label = parser
+                    .parse_opt_string()?
+                    .map(|s| sanitize_phone_label(&s, 32))
+                    .filter(|s| !s.is_empty());
+            }
+            "updated_unix" => updated_unix = parser.parse_u64()?,
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    if !has_client_id {
+        return None;
+    }
+    Some(AetherPhoneStateIpc {
+        client_id,
+        device_name,
+        dnd_enabled,
+        torch_on,
+        ringer_mode,
+        media_volume_pct,
+        call_state,
+        caller_label,
+        battery_pct,
+        charging,
+        storage_used_gb,
+        storage_total_gb,
+        network_label,
+        updated_unix,
+    })
+}
+
+/// Atomically writes `phone_state.json` (`SYSTEM + Administrators` DACL, anti-reparse).
+pub fn write_phone_state_ipc(dir: &Path, state: &AetherPhoneStateIpc) -> Result<(), String> {
+    let json = serialize_phone_state_json(state);
+    write_admin_only_file_atomic_bounded(
+        dir,
+        PHONE_STATE_FILENAME,
+        &json,
+        MAX_PHONE_STATE_IPC_BYTES,
+    )
+}
+
+/// Reads and validates `phone_state.json` (bounded, anti-reparse).
+pub fn read_phone_state_ipc(dir: &Path) -> Option<AetherPhoneStateIpc> {
+    let path = dir.join(PHONE_STATE_FILENAME);
+    let raw = read_bounded_ipc_file(&path, MAX_PHONE_STATE_IPC_BYTES)?;
+    let mut parser = JsonParser::new(&raw);
+    let state = parse_phone_state_object(&mut parser)?;
+    parser.skip_ws();
+    (parser.pos == parser.bytes.len()).then_some(state)
+}
+
+/// Safely removes `phone_state.json` without following symlinks/reparse points.
+pub fn clear_phone_state_ipc(dir: &Path) {
+    remove_ipc_file_safe(&dir.join(PHONE_STATE_FILENAME));
+}
+
+fn serialize_phone_action_json(req: &IpcPhoneActionRequest) -> Result<String, String> {
+    use velox_core::protocol::AetherPhoneAction;
+    let mut out = String::with_capacity(256);
+    out.push('{');
+    push_json_key(&mut out, "target_client_id", true);
+    match req.target_client_id {
+        Some(id) => out.push_str(&id.to_string()),
+        None => out.push_str("null"),
+    }
+    push_json_key(&mut out, "timestamp_unix", false);
+    out.push_str(&req.timestamp_unix.to_string());
+    match &req.action {
+        AetherPhoneAction::RequestState => {
+            push_json_key(&mut out, "action", false);
+            push_json_str(&mut out, "request_state");
+        }
+        AetherPhoneAction::RingPhone => {
+            push_json_key(&mut out, "action", false);
+            push_json_str(&mut out, "ring_phone");
+        }
+        AetherPhoneAction::StopRing => {
+            push_json_key(&mut out, "action", false);
+            push_json_str(&mut out, "stop_ring");
+        }
+        AetherPhoneAction::SetDnd { enabled } => {
+            push_json_key(&mut out, "action", false);
+            push_json_str(&mut out, "set_dnd");
+            push_json_key(&mut out, "enabled", false);
+            out.push_str(if *enabled { "true" } else { "false" });
+        }
+        AetherPhoneAction::SetTorch { enabled } => {
+            push_json_key(&mut out, "action", false);
+            push_json_str(&mut out, "set_torch");
+            push_json_key(&mut out, "enabled", false);
+            out.push_str(if *enabled { "true" } else { "false" });
+        }
+        AetherPhoneAction::SetRingerMode { mode } => {
+            push_json_key(&mut out, "action", false);
+            push_json_str(&mut out, "set_ringer_mode");
+            push_json_key(&mut out, "mode", false);
+            push_json_str(&mut out, ringer_mode_as_str(*mode));
+        }
+        AetherPhoneAction::SetMediaVolume { level_pct } => {
+            if *level_pct > 100 {
+                return Err("media volume percentage must be <= 100".to_owned());
+            }
+            push_json_key(&mut out, "action", false);
+            push_json_str(&mut out, "set_media_volume");
+            push_json_key(&mut out, "level_pct", false);
+            out.push_str(&level_pct.to_string());
+        }
+        AetherPhoneAction::FollowDndSync { enabled } => {
+            push_json_key(&mut out, "action", false);
+            push_json_str(&mut out, "follow_dnd_sync");
+            push_json_key(&mut out, "enabled", false);
+            out.push_str(if *enabled { "true" } else { "false" });
+        }
+        AetherPhoneAction::StateReport { .. } => {
+            return Err("StateReport is not a valid Dashboard-to-Host phone action".to_owned());
+        }
+    }
+    out.push('}');
+    Ok(out)
+}
+
+fn parse_phone_action_object(parser: &mut JsonParser<'_>) -> Option<IpcPhoneActionRequest> {
+    use velox_core::protocol::AetherPhoneAction;
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+
+    let mut target_client_id: Option<u64> = None;
+    let mut timestamp_unix: u64 = 0;
+    let mut action_name: Option<String> = None;
+    let mut enabled: Option<bool> = None;
+    let mut mode: Option<velox_core::protocol::AetherRingerMode> = None;
+    let mut level_pct: Option<u8> = None;
+
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "target_client_id" => target_client_id = parser.parse_opt_u64()?,
+            "timestamp_unix" => timestamp_unix = parser.parse_u64()?,
+            "action" => action_name = Some(parser.parse_string()?),
+            "enabled" => enabled = Some(parser.parse_bool()?),
+            "mode" => {
+                let raw = parser.parse_string()?;
+                mode = Some(parse_ringer_mode_str(&raw)?);
+            }
+            "level_pct" => {
+                let v = parser.parse_u64()?;
+                if v > 100 {
+                    return None;
+                }
+                level_pct = Some(v as u8);
+            }
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    let action = match action_name?.as_str() {
+        "request_state" => AetherPhoneAction::RequestState,
+        "ring_phone" => AetherPhoneAction::RingPhone,
+        "stop_ring" => AetherPhoneAction::StopRing,
+        "set_dnd" => AetherPhoneAction::SetDnd { enabled: enabled? },
+        "set_torch" => AetherPhoneAction::SetTorch { enabled: enabled? },
+        "set_ringer_mode" => AetherPhoneAction::SetRingerMode { mode: mode? },
+        "set_media_volume" => AetherPhoneAction::SetMediaVolume {
+            level_pct: level_pct?,
+        },
+        "follow_dnd_sync" => AetherPhoneAction::FollowDndSync { enabled: enabled? },
+        _ => return None,
+    };
+    let check = velox_core::protocol::AetherPhoneControl {
+        schema_version: velox_core::AETHER_CONTROL_SCHEMA_VERSION,
+        action: action.clone(),
+        timestamp_unix,
+    };
+    check.validate().ok()?;
+    Some(IpcPhoneActionRequest {
+        target_client_id,
+        action,
+        timestamp_unix,
+    })
+}
+
+/// Validates, atomically writes `phone_action.json` (`SYSTEM + Administrators` DACL),
+/// and signals `PHONE_ACTION_EVENT`.
+pub fn write_phone_action_request(dir: &Path, req: &IpcPhoneActionRequest) -> Result<(), String> {
+    let check = velox_core::protocol::AetherPhoneControl {
+        schema_version: velox_core::AETHER_CONTROL_SCHEMA_VERSION,
+        action: req.action.clone(),
+        timestamp_unix: req.timestamp_unix,
+    };
+    check
+        .validate()
+        .map_err(|e| format!("invalid phone action request: {e}"))?;
+    let json = serialize_phone_action_json(req)?;
+    write_admin_only_file_atomic_bounded(
+        dir,
+        PHONE_ACTION_FILENAME,
+        &json,
+        MAX_PHONE_ACTION_IPC_BYTES,
+    )?;
+    IN_PROCESS_PHONE_ACTION_SIGNAL.store(true, Ordering::Release);
+    let _ = signal_existing_admin_event(PHONE_ACTION_EVENT);
+    Ok(())
+}
+
+/// Reads and atomically consumes `phone_action.json`.
+pub fn take_phone_action_request(dir: &Path) -> Option<IpcPhoneActionRequest> {
+    let raw = claim_and_read_bounded_ipc_file(dir, PHONE_ACTION_FILENAME, MAX_PHONE_ACTION_IPC_BYTES)?;
+    let mut parser = JsonParser::new(&raw);
+    let req = parse_phone_action_object(&mut parser)?;
+    parser.skip_ws();
+    (parser.pos == parser.bytes.len()).then_some(req)
+}
+
+pub(crate) fn poll_phone_action_event() -> bool {
+    let local = IN_PROCESS_PHONE_ACTION_SIGNAL.swap(false, Ordering::AcqRel);
+    let kernel = poll_existing_admin_event(PHONE_ACTION_EVENT);
+    local || kernel
+}
+
+// ── PhoneDataV2 IPC (`phone_data_state.json`, `phone_data_req.json`, `phone_thumbs/`) ─────────
+
+/// Produces a deterministic, traversal-proof thumbnail filename (`thumb_<24-hex>.jpg`)
+/// from an arbitrary `photo_id`.
+pub fn sanitize_phone_thumb_filename(photo_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(photo_id.as_bytes());
+    let mut hex = String::with_capacity(24);
+    for byte in &digest[..12] {
+        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+    }
+    format!("thumb_{hex}.jpg")
+}
+
+/// Safely writes a bounded JPEG thumbnail into `<dir>\phone_thumbs\<safe_name>.jpg`
+/// with anti-reparse verification and a hard cap of 24 cached files.
+pub fn write_phone_thumb_safe(
+    dir: &Path,
+    photo_id: &str,
+    jpeg_bytes: &[u8],
+) -> Result<String, String> {
+    if photo_id.is_empty() || photo_id.len() > velox_core::protocol::MAX_AETHER_ID_BYTES {
+        return Err("invalid photo_id for thumbnail".to_owned());
+    }
+    if jpeg_bytes.len() < 4
+        || jpeg_bytes.len() > velox_core::protocol::MAX_AETHER_PHOTO_THUMB_BYTES
+        || jpeg_bytes[0] != 0xFF
+        || jpeg_bytes[1] != 0xD8
+    {
+        return Err("invalid or oversized JPEG thumbnail".to_owned());
+    }
+    velox_core::file_sync::ensure_no_reparse_in_path_chain(dir)
+        .map_err(|e| format!("unsafe config dir for phone_thumbs: {e}"))?;
+    let thumbs_dir = dir.join(PHONE_THUMBS_DIRNAME);
+    if thumbs_dir.exists() {
+        if is_symlink_or_reparse_path(&thumbs_dir) || !thumbs_dir.is_dir() {
+            return Err("refusing to write into symlink/reparse phone_thumbs dir".to_owned());
+        }
+    } else {
+        std::fs::create_dir_all(&thumbs_dir)
+            .map_err(|e| format!("failed to create phone_thumbs dir: {e}"))?;
+    }
+    velox_core::file_sync::ensure_no_reparse_in_path_chain(&thumbs_dir)
+        .map_err(|e| format!("unsafe phone_thumbs dir chain: {e}"))?;
+
+    let safe_name = sanitize_phone_thumb_filename(photo_id);
+    let target = thumbs_dir.join(&safe_name);
+    if is_symlink_or_reparse_path(&target) {
+        return Err("refusing to overwrite symlink/reparse thumbnail file".to_owned());
+    }
+
+    let seq = LIVE_STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = thumbs_dir.join(format!("{safe_name}.tmp.{}.{seq}", std::process::id()));
+    {
+        #[cfg(windows)]
+        let mut f = win::create_restricted_ipc_temp_file(&tmp)?;
+        #[cfg(not(windows))]
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("create temp thumb failed: {e}"))?;
+        f.write_all(jpeg_bytes)
+            .map_err(|e| format!("write temp thumb failed: {e}"))?;
+        let _ = f.sync_all();
+    }
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        remove_ipc_file_safe(&tmp);
+        return Err(format!("atomic rename thumb failed: {err}"));
+    }
+
+    // Enforce bounded cache size (<= MAX_PHONE_THUMBS_CACHED).
+    if let Ok(entries) = std::fs::read_dir(&thumbs_dir) {
+        let mut jpgs: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.file_name().and_then(|n| n.to_str()) == Some(safe_name.as_str()) {
+                    return None;
+                }
+                if is_symlink_or_reparse_path(&p) {
+                    return None;
+                }
+                let meta = std::fs::symlink_metadata(&p).ok()?;
+                if !meta.file_type().is_file() {
+                    return None;
+                }
+                let name = p.file_name()?.to_str()?;
+                if !name.ends_with(".jpg") {
+                    return None;
+                }
+                Some((meta.modified().unwrap_or(UNIX_EPOCH), p))
+            })
+            .collect();
+        if jpgs.len() >= MAX_PHONE_THUMBS_CACHED {
+            jpgs.sort_by_key(|(m, _)| *m);
+            let remove_count = jpgs.len().saturating_sub(MAX_PHONE_THUMBS_CACHED - 1);
+            for (_, stale_path) in jpgs.into_iter().take(remove_count) {
+                remove_ipc_file_safe(&stale_path);
+            }
+        }
+    }
+
+    Ok(safe_name)
+}
+
+/// Removes cached JPEG thumbnails not referenced by `keep_files` without following symlinks.
+pub fn prune_phone_thumbs_except(dir: &Path, keep_files: &[String]) {
+    if is_symlink_or_reparse_path(dir) {
+        return;
+    }
+    let thumbs_dir = dir.join(PHONE_THUMBS_DIRNAME);
+    if !thumbs_dir.exists() || is_symlink_or_reparse_path(&thumbs_dir) || !thumbs_dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&thumbs_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !keep_files.iter().any(|k| k == name) {
+            remove_ipc_file_safe(&p);
+        }
+    }
+}
+
+/// Safely removes all cached phone thumbnails in `<dir>\phone_thumbs\` without following symlinks.
+pub fn clean_phone_thumbs_dir_safe(dir: &Path) {
+    if is_symlink_or_reparse_path(dir) {
+        return;
+    }
+    let thumbs_dir = dir.join(PHONE_THUMBS_DIRNAME);
+    if !thumbs_dir.exists() || is_symlink_or_reparse_path(&thumbs_dir) || !thumbs_dir.is_dir() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(&thumbs_dir) {
+        for entry in entries.flatten() {
+            remove_ipc_file_safe(&entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(&thumbs_dir);
+}
+
+fn serialize_phone_data_state_json(state: &PhoneDataStateIpc) -> String {
+    let mut out = String::with_capacity(2048);
+    out.push('{');
+    push_json_key(&mut out, "client_id", true);
+    out.push_str(&state.client_id.to_string());
+    push_json_key(&mut out, "device_name", false);
+    push_json_str(&mut out, &state.device_name);
+    push_json_key(&mut out, "sms_permission_missing", false);
+    out.push_str(if state.sms_permission_missing { "true" } else { "false" });
+    push_json_key(&mut out, "sms_threads", false);
+    out.push('[');
+    for (ti, th) in state
+        .sms_threads
+        .iter()
+        .take(velox_core::protocol::MAX_AETHER_SMS_THREADS)
+        .enumerate()
+    {
+        if ti > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        push_json_key(&mut out, "thread_id", true);
+        push_json_str(&mut out, &th.thread_id);
+        push_json_key(&mut out, "address", false);
+        push_json_str(&mut out, &th.address);
+        push_json_key(&mut out, "contact_name", false);
+        push_json_opt_str(&mut out, th.contact_name.as_deref());
+        push_json_key(&mut out, "snippet", false);
+        push_json_str(&mut out, &th.snippet);
+        push_json_key(&mut out, "unread_count", false);
+        out.push_str(&th.unread_count.to_string());
+        push_json_key(&mut out, "timestamp_unix", false);
+        out.push_str(&th.timestamp_unix.to_string());
+        push_json_key(&mut out, "messages", false);
+        out.push('[');
+        for (mi, msg) in th
+            .messages
+            .iter()
+            .take(velox_core::protocol::MAX_AETHER_SMS_MESSAGES_PER_THREAD)
+            .enumerate()
+        {
+            if mi > 0 {
+                out.push(',');
+            }
+            out.push('{');
+            push_json_key(&mut out, "id", true);
+            push_json_str(&mut out, &msg.id);
+            push_json_key(&mut out, "address", false);
+            push_json_str(&mut out, &msg.address);
+            push_json_key(&mut out, "contact_name", false);
+            push_json_opt_str(&mut out, msg.contact_name.as_deref());
+            push_json_key(&mut out, "body", false);
+            push_json_str(&mut out, &msg.body);
+            push_json_key(&mut out, "incoming", false);
+            out.push_str(if msg.incoming { "true" } else { "false" });
+            push_json_key(&mut out, "timestamp_unix", false);
+            out.push_str(&msg.timestamp_unix.to_string());
+            out.push('}');
+        }
+        out.push_str("]}");
+    }
+    out.push(']');
+
+    push_json_key(&mut out, "photos_total_count", false);
+    out.push_str(&state.photos_total_count.to_string());
+    push_json_key(&mut out, "photos_permission_missing", false);
+    out.push_str(if state.photos_permission_missing { "true" } else { "false" });
+    push_json_key(&mut out, "photos", false);
+    out.push('[');
+    for (pi, ph) in state
+        .photos
+        .iter()
+        .take(velox_core::protocol::MAX_AETHER_PHOTO_LIST_ITEMS)
+        .enumerate()
+    {
+        if pi > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        push_json_key(&mut out, "photo_id", true);
+        push_json_str(&mut out, &ph.photo_id);
+        push_json_key(&mut out, "file_name", false);
+        push_json_str(&mut out, &ph.file_name);
+        push_json_key(&mut out, "album", false);
+        push_json_str(&mut out, &ph.album);
+        push_json_key(&mut out, "width", false);
+        out.push_str(&ph.width.to_string());
+        push_json_key(&mut out, "height", false);
+        out.push_str(&ph.height.to_string());
+        push_json_key(&mut out, "size_bytes", false);
+        out.push_str(&ph.size_bytes.to_string());
+        push_json_key(&mut out, "timestamp_unix", false);
+        out.push_str(&ph.timestamp_unix.to_string());
+        push_json_key(&mut out, "thumb_file", false);
+        push_json_opt_str(&mut out, ph.thumb_file.as_deref());
+        out.push('}');
+    }
+    out.push(']');
+
+    push_json_key(&mut out, "contacts_permission_missing", false);
+    out.push_str(if state.contacts_permission_missing { "true" } else { "false" });
+    push_json_key(&mut out, "contacts", false);
+    out.push('[');
+    for (ci, ct) in state
+        .contacts
+        .iter()
+        .take(velox_core::protocol::MAX_AETHER_CONTACTS_LIMIT)
+        .enumerate()
+    {
+        if ci > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        push_json_key(&mut out, "contact_id", true);
+        push_json_str(&mut out, &ct.contact_id);
+        push_json_key(&mut out, "display_name", false);
+        push_json_str(&mut out, &ct.display_name);
+        push_json_key(&mut out, "phone_number", false);
+        push_json_str(&mut out, &ct.phone_number);
+        out.push('}');
+    }
+    out.push(']');
+
+    push_json_key(&mut out, "last_sms_ok", false);
+    match &state.last_sms_result {
+        Some((ok, _)) => out.push_str(if *ok { "true" } else { "false" }),
+        None => out.push_str("null"),
+    }
+    push_json_key(&mut out, "last_sms_detail", false);
+    push_json_opt_str(
+        &mut out,
+        state.last_sms_result.as_ref().map(|(_, d)| d.as_str()),
+    );
+    push_json_key(&mut out, "last_photo_ok", false);
+    match &state.last_photo_status {
+        Some((ok, _)) => out.push_str(if *ok { "true" } else { "false" }),
+        None => out.push_str("null"),
+    }
+    push_json_key(&mut out, "last_photo_detail", false);
+    push_json_opt_str(
+        &mut out,
+        state.last_photo_status.as_ref().map(|(_, d)| d.as_str()),
+    );
+    push_json_key(&mut out, "last_saved_photo_path", false);
+    push_json_opt_str(&mut out, state.last_saved_photo_path.as_deref());
+    push_json_key(&mut out, "saved_photo_ids", false);
+    out.push('[');
+    for (si, sid) in state.saved_photo_ids.iter().take(128).enumerate() {
+        if si > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, sid);
+    }
+    out.push(']');
+    push_json_key(&mut out, "updated_unix", false);
+    out.push_str(&state.updated_unix.to_string());
+    out.push('}');
+    out
+}
+
+fn parse_sms_message_object(
+    parser: &mut JsonParser<'_>,
+) -> Option<velox_core::protocol::AetherSmsMessage> {
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        parser.pos += 1;
+        return None;
+    }
+    let mut id = String::new();
+    let mut address = String::new();
+    let mut contact_name = None;
+    let mut body = String::new();
+    let mut incoming = true;
+    let mut timestamp_unix = 0u64;
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "id" => id = sanitize_phone_label(&parser.parse_string()?, velox_core::protocol::MAX_AETHER_ID_BYTES),
+            "address" => address = sanitize_phone_label(&parser.parse_string()?, velox_core::protocol::MAX_AETHER_SMS_ADDRESS_BYTES),
+            "contact_name" => {
+                contact_name = parser
+                    .parse_opt_string()?
+                    .map(|s| sanitize_phone_label(&s, velox_core::protocol::MAX_AETHER_CONTACT_NAME_BYTES))
+                    .filter(|s| !s.is_empty());
+            }
+            "body" => body = sanitize_ipc_utf8_bytes(&parser.parse_string()?, velox_core::protocol::MAX_AETHER_SMS_BODY_BYTES, true),
+            "incoming" => incoming = parser.parse_bool()?,
+            "timestamp_unix" => timestamp_unix = parser.parse_u64()?,
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if id.is_empty() || address.is_empty() {
+        return None;
+    }
+    Some(velox_core::protocol::AetherSmsMessage {
+        id,
+        address,
+        contact_name,
+        body,
+        incoming,
+        timestamp_unix,
+    })
+}
+
+fn parse_sms_thread_object(
+    parser: &mut JsonParser<'_>,
+) -> Option<velox_core::protocol::AetherSmsThread> {
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        parser.pos += 1;
+        return None;
+    }
+    let mut thread_id = String::new();
+    let mut address = String::new();
+    let mut contact_name = None;
+    let mut snippet = String::new();
+    let mut unread_count = 0u16;
+    let mut timestamp_unix = 0u64;
+    let mut messages = Vec::new();
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "thread_id" => thread_id = sanitize_phone_label(&parser.parse_string()?, velox_core::protocol::MAX_AETHER_ID_BYTES),
+            "address" => address = sanitize_phone_label(&parser.parse_string()?, velox_core::protocol::MAX_AETHER_SMS_ADDRESS_BYTES),
+            "contact_name" => {
+                contact_name = parser
+                    .parse_opt_string()?
+                    .map(|s| sanitize_phone_label(&s, velox_core::protocol::MAX_AETHER_CONTACT_NAME_BYTES))
+                    .filter(|s| !s.is_empty());
+            }
+            "snippet" => snippet = sanitize_phone_label(&parser.parse_string()?, velox_core::protocol::MAX_AETHER_SMS_SNIPPET_BYTES),
+            "unread_count" => unread_count = parser.parse_u64()?.min(u16::MAX as u64) as u16,
+            "timestamp_unix" => timestamp_unix = parser.parse_u64()?,
+            "messages" => {
+                parser.expect_byte(b'[')?;
+                parser.skip_ws();
+                if parser.peek_byte() == Some(b']') {
+                    parser.pos += 1;
+                } else {
+                    loop {
+                        let m = parse_sms_message_object(parser)?;
+                        if messages.len()
+                            < velox_core::protocol::MAX_AETHER_SMS_MESSAGES_PER_THREAD
+                        {
+                            messages.push(m);
+                        }
+                        parser.skip_ws();
+                        match parser.peek_byte()? {
+                            b',' => parser.pos += 1,
+                            b']' => {
+                                parser.pos += 1;
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if thread_id.is_empty() || address.is_empty() {
+        return None;
+    }
+    Some(velox_core::protocol::AetherSmsThread {
+        thread_id,
+        address,
+        contact_name,
+        snippet,
+        unread_count,
+        timestamp_unix,
+        messages,
+    })
+}
+
+fn parse_photo_item_ipc_object(parser: &mut JsonParser<'_>) -> Option<PhonePhotoItemIpc> {
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        parser.pos += 1;
+        return None;
+    }
+    let mut photo_id = String::new();
+    let mut file_name = String::new();
+    let mut album = String::new();
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut size_bytes = 0u64;
+    let mut timestamp_unix = 0u64;
+    let mut thumb_file = None;
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "photo_id" => photo_id = sanitize_phone_label(&parser.parse_string()?, velox_core::protocol::MAX_AETHER_ID_BYTES),
+            "file_name" => file_name = sanitize_phone_label(&parser.parse_string()?, velox_core::protocol::MAX_AETHER_PHOTO_FILE_NAME_BYTES),
+            "album" => album = sanitize_phone_label(&parser.parse_string()?, velox_core::protocol::MAX_AETHER_PHOTO_ALBUM_BYTES),
+            "width" => width = parser.parse_u64()?.min(u32::MAX as u64) as u32,
+            "height" => height = parser.parse_u64()?.min(u32::MAX as u64) as u32,
+            "size_bytes" => size_bytes = parser.parse_u64()?,
+            "timestamp_unix" => timestamp_unix = parser.parse_u64()?,
+            "thumb_file" => {
+                thumb_file = parser.parse_opt_string()?.filter(|s| {
+                    velox_core::file_sync::validate_single_name(s).is_ok()
+                        && s.ends_with(".jpg")
+                });
+            }
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if photo_id.is_empty() || file_name.is_empty() {
+        return None;
+    }
+    Some(PhonePhotoItemIpc {
+        photo_id,
+        file_name,
+        album,
+        width,
+        height,
+        size_bytes,
+        timestamp_unix,
+        thumb_file,
+    })
+}
+
+fn parse_contact_entry_object(
+    parser: &mut JsonParser<'_>,
+) -> Option<velox_core::protocol::AetherContactEntry> {
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        parser.pos += 1;
+        return None;
+    }
+    let mut contact_id = String::new();
+    let mut display_name = String::new();
+    let mut phone_number = String::new();
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "contact_id" => contact_id = sanitize_phone_label(&parser.parse_string()?, velox_core::protocol::MAX_AETHER_ID_BYTES),
+            "display_name" => display_name = sanitize_phone_label(&parser.parse_string()?, velox_core::protocol::MAX_AETHER_CONTACT_NAME_BYTES),
+            "phone_number" => phone_number = sanitize_phone_label(&parser.parse_string()?, velox_core::protocol::MAX_AETHER_PHONE_NUMBER_BYTES),
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if contact_id.is_empty() || phone_number.is_empty() {
+        return None;
+    }
+    Some(velox_core::protocol::AetherContactEntry {
+        contact_id,
+        display_name,
+        phone_number,
+    })
+}
+
+fn parse_opt_bool(parser: &mut JsonParser<'_>) -> Option<Option<bool>> {
+    parser.skip_ws();
+    if parser.bytes[parser.pos..].starts_with(b"null") {
+        parser.pos += 4;
+        return Some(None);
+    }
+    parser.parse_bool().map(Some)
+}
+
+fn parse_phone_data_state_object(parser: &mut JsonParser<'_>) -> Option<PhoneDataStateIpc> {
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+    let mut has_client_id = false;
+    let mut client_id = 0u64;
+    let mut device_name = String::new();
+    let mut sms_threads = Vec::new();
+    let mut sms_permission_missing = false;
+    let mut photos = Vec::new();
+    let mut photos_total_count = 0u32;
+    let mut photos_permission_missing = false;
+    let mut contacts = Vec::new();
+    let mut contacts_permission_missing = false;
+    let mut last_sms_ok: Option<bool> = None;
+    let mut last_sms_detail: Option<String> = None;
+    let mut last_photo_ok: Option<bool> = None;
+    let mut last_photo_detail: Option<String> = None;
+    let mut last_saved_photo_path: Option<String> = None;
+    let mut saved_photo_ids: Vec<String> = Vec::new();
+    let mut updated_unix = 0u64;
+
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "client_id" => {
+                client_id = parser.parse_u64()?;
+                has_client_id = true;
+            }
+            "device_name" => device_name = sanitize_phone_label(&parser.parse_string()?, 64),
+            "sms_permission_missing" => sms_permission_missing = parser.parse_bool()?,
+            "sms_threads" => {
+                parser.expect_byte(b'[')?;
+                parser.skip_ws();
+                if parser.peek_byte() == Some(b']') {
+                    parser.pos += 1;
+                } else {
+                    loop {
+                        let th = parse_sms_thread_object(parser)?;
+                        if sms_threads.len() < velox_core::protocol::MAX_AETHER_SMS_THREADS {
+                            sms_threads.push(th);
+                        }
+                        parser.skip_ws();
+                        match parser.peek_byte()? {
+                            b',' => parser.pos += 1,
+                            b']' => {
+                                parser.pos += 1;
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            "photos_total_count" => {
+                photos_total_count = parser.parse_u64()?.min(u32::MAX as u64) as u32;
+            }
+            "photos_permission_missing" => photos_permission_missing = parser.parse_bool()?,
+            "photos" => {
+                parser.expect_byte(b'[')?;
+                parser.skip_ws();
+                if parser.peek_byte() == Some(b']') {
+                    parser.pos += 1;
+                } else {
+                    loop {
+                        let ph = parse_photo_item_ipc_object(parser)?;
+                        if photos.len() < velox_core::protocol::MAX_AETHER_PHOTO_LIST_ITEMS {
+                            photos.push(ph);
+                        }
+                        parser.skip_ws();
+                        match parser.peek_byte()? {
+                            b',' => parser.pos += 1,
+                            b']' => {
+                                parser.pos += 1;
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            "contacts_permission_missing" => contacts_permission_missing = parser.parse_bool()?,
+            "contacts" => {
+                parser.expect_byte(b'[')?;
+                parser.skip_ws();
+                if parser.peek_byte() == Some(b']') {
+                    parser.pos += 1;
+                } else {
+                    loop {
+                        let ct = parse_contact_entry_object(parser)?;
+                        if contacts.len() < velox_core::protocol::MAX_AETHER_CONTACTS_LIMIT {
+                            contacts.push(ct);
+                        }
+                        parser.skip_ws();
+                        match parser.peek_byte()? {
+                            b',' => parser.pos += 1,
+                            b']' => {
+                                parser.pos += 1;
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            "last_sms_ok" => last_sms_ok = parse_opt_bool(parser)?,
+            "last_sms_detail" => {
+                last_sms_detail = parser
+                    .parse_opt_string()?
+                    .map(|s| sanitize_phone_label(&s, velox_core::protocol::MAX_AETHER_PHONE_DETAIL_BYTES));
+            }
+            "last_photo_ok" => last_photo_ok = parse_opt_bool(parser)?,
+            "last_photo_detail" => {
+                last_photo_detail = parser
+                    .parse_opt_string()?
+                    .map(|s| sanitize_phone_label(&s, velox_core::protocol::MAX_AETHER_PHONE_DETAIL_BYTES));
+            }
+            "last_saved_photo_path" => {
+                last_saved_photo_path = parser
+                    .parse_opt_string()?
+                    .map(|s| sanitize_phone_label(&s, 260))
+                    .filter(|s| !s.is_empty());
+            }
+            "saved_photo_ids" => {
+                saved_photo_ids = parser
+                    .parse_string_array_strict(128)?
+                    .into_iter()
+                    .map(|s| sanitize_phone_label(&s, velox_core::protocol::MAX_AETHER_ID_BYTES))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            "updated_unix" => updated_unix = parser.parse_u64()?,
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if !has_client_id {
+        return None;
+    }
+    Some(PhoneDataStateIpc {
+        client_id,
+        device_name,
+        sms_threads,
+        sms_permission_missing,
+        photos,
+        photos_total_count,
+        photos_permission_missing,
+        contacts,
+        contacts_permission_missing,
+        last_sms_result: last_sms_ok.map(|ok| (ok, last_sms_detail.unwrap_or_default())),
+        last_photo_status: last_photo_ok.map(|ok| (ok, last_photo_detail.unwrap_or_default())),
+        last_saved_photo_path,
+        saved_photo_ids,
+        updated_unix,
+    })
+}
+
+/// Atomically writes `phone_data_state.json` (`SYSTEM + Administrators` DACL, anti-reparse).
+pub fn write_phone_data_state_ipc(dir: &Path, state: &PhoneDataStateIpc) -> Result<(), String> {
+    let mut trimmed = state.clone();
+    let mut json = serialize_phone_data_state_json(&trimmed);
+    while json.len() > MAX_PHONE_DATA_STATE_IPC_BYTES && !trimmed.sms_threads.is_empty() {
+        trimmed.sms_threads.pop();
+        json = serialize_phone_data_state_json(&trimmed);
+    }
+    write_admin_only_file_atomic_bounded(
+        dir,
+        PHONE_DATA_STATE_FILENAME,
+        &json,
+        MAX_PHONE_DATA_STATE_IPC_BYTES,
+    )
+}
+
+/// Reads and validates `phone_data_state.json` (bounded, anti-reparse).
+pub fn read_phone_data_state_ipc(dir: &Path) -> Option<PhoneDataStateIpc> {
+    let path = dir.join(PHONE_DATA_STATE_FILENAME);
+    let raw = read_bounded_ipc_file(&path, MAX_PHONE_DATA_STATE_IPC_BYTES)?;
+    let mut parser = JsonParser::new(&raw);
+    let state = parse_phone_data_state_object(&mut parser)?;
+    parser.skip_ws();
+    (parser.pos == parser.bytes.len()).then_some(state)
+}
+
+/// Safely removes `phone_data_state.json` and clears cached thumbnails.
+pub fn clear_phone_data_state_ipc(dir: &Path) {
+    remove_ipc_file_safe(&dir.join(PHONE_DATA_STATE_FILENAME));
+    clean_phone_thumbs_dir_safe(dir);
+}
+
+fn serialize_phone_data_req_json(req: &IpcPhoneDataRequest) -> Result<String, String> {
+    use velox_core::protocol::{AetherPhoneDataPayload, AetherRemoteCaptureMode};
+    let mut out = String::with_capacity(256);
+    out.push('{');
+    push_json_key(&mut out, "target_client_id", true);
+    match req.target_client_id {
+        Some(id) => out.push_str(&id.to_string()),
+        None => out.push_str("null"),
+    }
+    push_json_key(&mut out, "request_id", false);
+    push_json_str(&mut out, &req.data.request_id);
+    push_json_key(&mut out, "timestamp_unix", false);
+    out.push_str(&req.data.timestamp_unix.to_string());
+    match &req.data.payload {
+        AetherPhoneDataPayload::RequestSmsThreads { limit } => {
+            push_json_key(&mut out, "kind", false);
+            push_json_str(&mut out, "request_sms_threads");
+            push_json_key(&mut out, "limit", false);
+            out.push_str(&limit.to_string());
+        }
+        AetherPhoneDataPayload::SendSms { address, body } => {
+            push_json_key(&mut out, "kind", false);
+            push_json_str(&mut out, "send_sms");
+            push_json_key(&mut out, "address", false);
+            push_json_str(&mut out, address);
+            push_json_key(&mut out, "body", false);
+            push_json_str(&mut out, body);
+        }
+        AetherPhoneDataPayload::RequestPhotoList {
+            album,
+            offset,
+            limit,
+        } => {
+            push_json_key(&mut out, "kind", false);
+            push_json_str(&mut out, "request_photo_list");
+            push_json_key(&mut out, "album", false);
+            push_json_opt_str(&mut out, album.as_deref());
+            push_json_key(&mut out, "offset", false);
+            out.push_str(&offset.to_string());
+            push_json_key(&mut out, "limit", false);
+            out.push_str(&limit.to_string());
+        }
+        AetherPhoneDataPayload::RequestPhotoFull { photo_id } => {
+            push_json_key(&mut out, "kind", false);
+            push_json_str(&mut out, "request_photo_full");
+            push_json_key(&mut out, "photo_id", false);
+            push_json_str(&mut out, photo_id);
+        }
+        AetherPhoneDataPayload::RequestContacts { query, limit } => {
+            push_json_key(&mut out, "kind", false);
+            push_json_str(&mut out, "request_contacts");
+            push_json_key(&mut out, "query", false);
+            push_json_str(&mut out, query);
+            push_json_key(&mut out, "limit", false);
+            out.push_str(&limit.to_string());
+        }
+        AetherPhoneDataPayload::DialPhone { phone_number } => {
+            push_json_key(&mut out, "kind", false);
+            push_json_str(&mut out, "dial_phone");
+            push_json_key(&mut out, "phone_number", false);
+            push_json_str(&mut out, phone_number);
+        }
+        AetherPhoneDataPayload::TakeRemotePhoto { mode } => {
+            push_json_key(&mut out, "kind", false);
+            push_json_str(&mut out, "take_remote_photo");
+            push_json_key(&mut out, "mode", false);
+            push_json_str(
+                &mut out,
+                match mode {
+                    AetherRemoteCaptureMode::Photo => "photo",
+                    AetherRemoteCaptureMode::DocumentScan => "document_scan",
+                },
+            );
+        }
+        _ => {
+            return Err("unsupported Dashboard-to-Host PhoneDataV2 payload".to_owned());
+        }
+    }
+    out.push('}');
+    Ok(out)
+}
+
+fn parse_phone_data_req_object(parser: &mut JsonParser<'_>) -> Option<IpcPhoneDataRequest> {
+    use velox_core::protocol::{AetherPhoneData, AetherPhoneDataPayload, AetherRemoteCaptureMode};
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+    let mut target_client_id: Option<u64> = None;
+    let mut request_id = String::new();
+    let mut timestamp_unix = 0u64;
+    let mut kind: Option<String> = None;
+    let mut limit: Option<u8> = None;
+    let mut offset: u32 = 0;
+    let mut address: Option<String> = None;
+    let mut body: Option<String> = None;
+    let mut album: Option<String> = None;
+    let mut photo_id: Option<String> = None;
+    let mut query: String = String::new();
+    let mut phone_number: Option<String> = None;
+    let mut mode: Option<AetherRemoteCaptureMode> = None;
+
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "target_client_id" => target_client_id = parser.parse_opt_u64()?,
+            "request_id" => request_id = parser.parse_string()?,
+            "timestamp_unix" => timestamp_unix = parser.parse_u64()?,
+            "kind" => kind = Some(parser.parse_string()?),
+            "limit" => {
+                let v = parser.parse_u64()?;
+                if v > u8::MAX as u64 {
+                    return None;
+                }
+                limit = Some(v as u8);
+            }
+            "offset" => offset = parser.parse_u64()?.min(u32::MAX as u64) as u32,
+            "address" => address = Some(parser.parse_string()?),
+            "body" => body = Some(parser.parse_string()?),
+            "album" => album = parser.parse_opt_string()?,
+            "photo_id" => photo_id = Some(parser.parse_string()?),
+            "query" => query = parser.parse_string()?,
+            "phone_number" => phone_number = Some(parser.parse_string()?),
+            "mode" => {
+                mode = match parser.parse_string()?.as_str() {
+                    "photo" => Some(AetherRemoteCaptureMode::Photo),
+                    "document_scan" => Some(AetherRemoteCaptureMode::DocumentScan),
+                    _ => return None,
+                };
+            }
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    let payload = match kind?.as_str() {
+        "request_sms_threads" => AetherPhoneDataPayload::RequestSmsThreads { limit: limit? },
+        "send_sms" => AetherPhoneDataPayload::SendSms {
+            address: address?,
+            body: body?,
+        },
+        "request_photo_list" => AetherPhoneDataPayload::RequestPhotoList {
+            album,
+            offset,
+            limit: limit?,
+        },
+        "request_photo_full" => AetherPhoneDataPayload::RequestPhotoFull {
+            photo_id: photo_id?,
+        },
+        "request_contacts" => AetherPhoneDataPayload::RequestContacts {
+            query,
+            limit: limit?,
+        },
+        "dial_phone" => AetherPhoneDataPayload::DialPhone {
+            phone_number: phone_number?,
+        },
+        "take_remote_photo" => AetherPhoneDataPayload::TakeRemotePhoto { mode: mode? },
+        _ => return None,
+    };
+    let data = AetherPhoneData {
+        schema_version: velox_core::AETHER_CONTROL_SCHEMA_VERSION,
+        request_id,
+        payload,
+        timestamp_unix,
+    };
+    data.validate().ok()?;
+    Some(IpcPhoneDataRequest {
+        target_client_id,
+        data,
+    })
+}
+
+/// Validates, atomically writes `phone_data_req.json` (`SYSTEM + Administrators` DACL),
+/// and signals `PHONE_DATA_REQ_EVENT`.
+pub fn write_phone_data_request(dir: &Path, req: &IpcPhoneDataRequest) -> Result<(), String> {
+    req.data
+        .validate()
+        .map_err(|e| format!("invalid PhoneDataV2 request: {e}"))?;
+    let json = serialize_phone_data_req_json(req)?;
+    write_admin_only_file_atomic_bounded(
+        dir,
+        PHONE_DATA_REQ_FILENAME,
+        &json,
+        MAX_PHONE_DATA_REQ_IPC_BYTES,
+    )?;
+    IN_PROCESS_PHONE_DATA_REQ_SIGNAL.store(true, Ordering::Release);
+    let _ = signal_existing_admin_event(PHONE_DATA_REQ_EVENT);
+    Ok(())
+}
+
+/// Reads and atomically consumes `phone_data_req.json`.
+pub fn take_phone_data_request(dir: &Path) -> Option<IpcPhoneDataRequest> {
+    let raw = claim_and_read_bounded_ipc_file(
+        dir,
+        PHONE_DATA_REQ_FILENAME,
+        MAX_PHONE_DATA_REQ_IPC_BYTES,
+    )?;
+    let mut parser = JsonParser::new(&raw);
+    let req = parse_phone_data_req_object(&mut parser)?;
+    parser.skip_ws();
+    (parser.pos == parser.bytes.len()).then_some(req)
+}
+
+pub(crate) fn poll_phone_data_req_event() -> bool {
+    let local = IN_PROCESS_PHONE_DATA_REQ_SIGNAL.swap(false, Ordering::AcqRel);
+    let kernel = poll_existing_admin_event(PHONE_DATA_REQ_EVENT);
+    local || kernel
+}
+
+/// Atomically writes a sanitized non-secret Auto-OTP toast indicator (`otp_toast.json`).
+/// NEVER stores the raw OTP digits.
+pub fn write_otp_toast_ipc(dir: &Path, app_name: &str, timestamp_unix: u64) -> Result<(), String> {
+    let clean_app = sanitize_phone_label(app_name, 64);
+    let mut out = String::with_capacity(128);
+    out.push('{');
+    push_json_key(&mut out, "app_name", true);
+    push_json_str(&mut out, &clean_app);
+    push_json_key(&mut out, "timestamp_unix", false);
+    out.push_str(&timestamp_unix.to_string());
+    out.push('}');
+    write_admin_only_file_atomic_bounded(
+        dir,
+        OTP_TOAST_FILENAME,
+        &out,
+        MAX_OTP_TOAST_IPC_BYTES,
+    )
+}
+
+/// Reads and atomically consumes `otp_toast.json`.
+pub fn take_otp_toast_ipc(dir: &Path) -> Option<IpcOtpToast> {
+    let raw = claim_and_read_bounded_ipc_file(dir, OTP_TOAST_FILENAME, MAX_OTP_TOAST_IPC_BYTES)?;
+    let mut parser = JsonParser::new(&raw);
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+    let mut app_name = String::new();
+    let mut timestamp_unix = 0u64;
+    let mut has_ts = false;
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "app_name" => app_name = sanitize_phone_label(&parser.parse_string()?, 64),
+            "timestamp_unix" => {
+                timestamp_unix = parser.parse_u64()?;
+                has_ts = true;
+            }
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() || !has_ts {
+        return None;
+    }
+    Some(IpcOtpToast {
+        app_name,
+        timestamp_unix,
+    })
+}
+
+/// Returns the per-user directory (`%LOCALAPPDATA%\Velox`) used for Explorer context-menu IPC,
+/// so Medium-integrity Explorer invocations can signal the running Dashboard without UAC.
+pub fn explorer_action_ipc_dir() -> Option<PathBuf> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+    let base = PathBuf::from(local_app_data);
+    if is_symlink_or_reparse_path(&base) {
+        return None;
+    }
+    let dir = base.join("Velox");
+    if is_symlink_or_reparse_path(&dir) {
+        return None;
+    }
+    Some(dir)
+}
+
+/// Validates `raw_path` using [`velox_core::file_sync::validate_safe_drop_paths`], writes
+/// `explorer_action.json` atomically into `dir`, and signals `EXPLORER_ACTION_EVENT`.
+pub fn write_explorer_action_in_dir(
+    dir: &Path,
+    kind: ExplorerActionKind,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("empty Explorer action path".to_owned());
+    }
+    let validated = velox_core::file_sync::validate_safe_drop_paths(&[trimmed.to_owned()])
+        .map_err(|e| format!("unsafe Explorer action path rejected: {e}"))?;
+    let canonical = validated
+        .into_iter()
+        .next()
+        .ok_or_else(|| "empty validated Explorer action path".to_owned())?;
+    if kind == ExplorerActionKind::QrShare && !canonical.is_file() {
+        return Err("QR share requires a regular file".to_owned());
+    }
+    let canonical_str = canonical.to_string_lossy().into_owned();
+    let ts = current_unix_secs();
+    let mut out = String::with_capacity(canonical_str.len() + 96);
+    out.push('{');
+    push_json_key(&mut out, "action", true);
+    push_json_str(&mut out, kind.as_str());
+    push_json_key(&mut out, "path", false);
+    push_json_str(&mut out, &canonical_str);
+    push_json_key(&mut out, "timestamp_unix", false);
+    out.push_str(&ts.to_string());
+    out.push('}');
+    write_admin_only_file_atomic_bounded(
+        dir,
+        EXPLORER_ACTION_FILENAME,
+        &out,
+        MAX_EXPLORER_ACTION_IPC_BYTES,
+    )?;
+    IN_PROCESS_EXPLORER_ACTION_SIGNAL.store(true, Ordering::Release);
+    let _ = signal_existing_admin_event(EXPLORER_ACTION_EVENT);
+    Ok(canonical)
+}
+
+/// Validates and writes an Explorer context-menu action into `%LOCALAPPDATA%\Velox`.
+pub fn write_explorer_action(kind: ExplorerActionKind, raw_path: &str) -> Result<PathBuf, String> {
+    let dir = explorer_action_ipc_dir()
+        .ok_or_else(|| "unable to resolve safe LOCALAPPDATA\\Velox directory".to_owned())?;
+    write_explorer_action_in_dir(&dir, kind, raw_path)
+}
+
+/// Reads, atomically consumes, and re-validates `explorer_action.json` from `dir` (fail-closed).
+pub fn take_explorer_action_in_dir(dir: &Path) -> Option<IpcExplorerAction> {
+    let raw =
+        claim_and_read_bounded_ipc_file(dir, EXPLORER_ACTION_FILENAME, MAX_EXPLORER_ACTION_IPC_BYTES)?;
+    let mut parser = JsonParser::new(&raw);
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+    let mut kind: Option<ExplorerActionKind> = None;
+    let mut path: Option<String> = None;
+    let mut timestamp_unix: u64 = 0;
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "action" => {
+                let raw_kind = parser.parse_string()?;
+                kind = ExplorerActionKind::parse_str(&raw_kind);
+                kind?;
+            }
+            "path" => path = Some(parser.parse_string()?),
+            "timestamp_unix" => timestamp_unix = parser.parse_u64()?,
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return None;
+    }
+    let kind = kind?;
+    let raw_path = path?;
+    // Fail-closed re-validation at consumption time (anti-TOCTOU & anti-spoofing).
+    let validated = velox_core::file_sync::validate_safe_drop_paths(&[raw_path]).ok()?;
+    let canonical = validated.into_iter().next()?;
+    if kind == ExplorerActionKind::QrShare && !canonical.is_file() {
+        return None;
+    }
+    Some(IpcExplorerAction {
+        kind,
+        path: canonical.to_string_lossy().into_owned(),
+        timestamp_unix,
+    })
+}
+
+/// Reads and consumes `explorer_action.json` from `%LOCALAPPDATA%\Velox`.
+pub fn take_explorer_action() -> Option<IpcExplorerAction> {
+    let dir = explorer_action_ipc_dir()?;
+    take_explorer_action_in_dir(&dir)
+}
+
+pub(crate) fn poll_explorer_action_event() -> bool {
+    let local = IN_PROCESS_EXPLORER_ACTION_SIGNAL.swap(false, Ordering::AcqRel);
+    let kernel = poll_existing_admin_event(EXPLORER_ACTION_EVENT);
+    local || kernel
+}
+
+/// Returns `true` if Velox's Windows Explorer right-click context menu entries are registered
+/// under `HKCU\Software\Classes` (zero UAC).
+pub fn is_explorer_context_menu_installed() -> bool {
+    #[cfg(windows)]
+    {
+        win::is_explorer_context_menu_installed_native()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Registers Velox's 3 Explorer context-menu entries under `HKCU\Software\Classes` (zero UAC):
+/// - `*\shell\VeloxSend` (`--send-file "%1"`)
+/// - `*\shell\VeloxQrShare` (`--qr-share "%1"`)
+/// - `Directory\shell\VeloxSend` (`--send-file "%1"`)
+///
+/// Disabled in Portable Edition so zero registry keys are written.
+pub fn install_explorer_context_menu(exe_path: &Path) -> Result<(), String> {
+    if is_portable_mode() {
+        return Err("disabled in Portable mode".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        win::install_explorer_context_menu_native(exe_path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe_path;
+        Err("Explorer context menu is only supported on Windows".to_owned())
+    }
+}
+
+/// Removes ONLY Velox's 3 Explorer context-menu keys from `HKCU\Software\Classes`.
+pub fn uninstall_explorer_context_menu() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win::uninstall_explorer_context_menu_native()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
 /// Signals cancellation of any active host-to-client file push (in-process + `HOST_FILE_PUSH_CANCEL_EVENT`).
 pub fn signal_host_file_push_cancel() {
     IN_PROCESS_HOST_FILE_PUSH_CANCEL_SIGNAL.store(true, Ordering::Release);
@@ -4397,7 +6626,11 @@ mod win {
         NOTIFICATION_ACTION_EVENT, NOTIFICATION_ACTION_FILENAME, NOW_PLAYING_FILENAME,
         PENDING_APPROVAL_FILENAME, PENDING_DECISION_FILENAME,
         PENDING_FRIEND_REQUESTS_FILENAME, REZUME_INBOX_FILENAME, REZUME_PUSH_EVENT,
-        REZUME_PUSH_FILENAME, SENT_FRIEND_REQUESTS_FILENAME, SERVICE_MODE_MARKER,
+        REZUME_PUSH_FILENAME, DROP_INBOX_FILENAME, DROP_PUSH_EVENT, DROP_PUSH_FILENAME,
+        EXPLORER_ACTION_EVENT, OTP_TOAST_FILENAME, PHONE_ACTION_EVENT, PHONE_ACTION_FILENAME,
+        PHONE_DATA_REQ_EVENT, PHONE_DATA_REQ_FILENAME, PHONE_DATA_STATE_FILENAME,
+        PHONE_STATE_FILENAME,
+        SENT_FRIEND_REQUESTS_FILENAME, SERVICE_MODE_MARKER,
         SERVICE_NAME, SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT,
         UI_ACTIVE_MUTEX, UI_REQUEST_LAUNCH_EVENT, UI_SHOW_EXISTING_EVENT, UI_WAKE_EVENT,
     };
@@ -4419,7 +6652,7 @@ mod win {
     use windows::Win32::Foundation::{
         CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_ACCESS_DENIED,
         ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+        ERROR_NO_TOKEN, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
         ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, FALSE, GENERIC_READ,
         GENERIC_WRITE, HANDLE, HLOCAL, HMODULE, HWND, LUID, NO_ERROR, TRUE, WAIT_ABANDONED,
         WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
@@ -4457,10 +6690,10 @@ mod win {
         GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-        RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
-        KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
-        REG_VALUE_TYPE,
+        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
+        RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
+        REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
     };
     use windows::Win32::System::RemoteDesktop::{
         WTSGetActiveConsoleSessionId, WTSQueryUserToken,
@@ -4498,12 +6731,13 @@ mod win {
         STARTUPINFOW, SYNCHRONIZATION_ACCESS_RIGHTS, SYNCHRONIZATION_SYNCHRONIZE,
     };
     use windows::Win32::UI::Shell::{
-        FOLDERID_Desktop, FOLDERID_ProgramData, FOLDERID_ProgramFiles, GetUserProfileDirectoryW,
-        IShellLinkW, SHGetKnownFolderPath, ShellExecuteW, ShellLink, KF_FLAG_DEFAULT,
+        FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
+        GetUserProfileDirectoryW, IShellLinkW, SHGetKnownFolderPath, ShellExecuteW, ShellLink,
+        KF_FLAG_DEFAULT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         MessageBoxW, MB_ICONERROR, MB_OK, SW_HIDE, SW_SHOWNORMAL, WTS_CONSOLE_CONNECT,
-        WTS_CONSOLE_DISCONNECT,
+        WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOGOFF, WTS_SESSION_LOGON,
     };
 
     /// Full Control for SYSTEM (`SY`) and Built-in Administrators (`BA`),
@@ -5488,11 +7722,16 @@ mod win {
 
     fn autostart_target_exe() -> Result<PathBuf, String> {
         let installed = installed_service_exe_path();
-        if installed.is_file() {
+        if !super::is_symlink_or_reparse_path(&installed)
+            && velox_core::file_sync::ensure_no_reparse_in_path_chain(&installed).is_ok()
+            && installed.is_file()
+        {
             Ok(installed)
         } else {
-            std::env::current_exe()
-                .map_err(|e| format!("impossibile determinare percorso Velox.exe: {e}"))
+            Err(format!(
+                "autostart requires installed Velox binary under Program Files ({})",
+                installed.display()
+            ))
         }
     }
 
@@ -5619,6 +7858,120 @@ mod win {
         let _ = unsafe { RegDeleteValueW(key.raw(), PCWSTR::from_raw(name_w.as_ptr())) };
     }
 
+    const EXPLORER_MENU_FILE_SEND_KEY: &str = r"Software\Classes\*\shell\VeloxSend";
+    const EXPLORER_MENU_FILE_QR_KEY: &str = r"Software\Classes\*\shell\VeloxQrShare";
+    const EXPLORER_MENU_DIR_SEND_KEY: &str = r"Software\Classes\Directory\shell\VeloxSend";
+
+    fn reg_set_sz(root: HKEY, subkey: &str, name: &str, value: &str) -> Result<(), String> {
+        let wide = to_wide_null(value);
+        let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
+        reg_write_value(root, subkey, name, REG_SZ, &bytes)
+    }
+
+    fn reg_delete_tree_if_exists(root: HKEY, subkey: &str) -> Result<(), String> {
+        let subkey_w = to_wide_null(subkey);
+        // SAFETY: Deleting a specific owned `HKCU\Software\Classes\...\Velox*` subkey tree.
+        let status = unsafe { RegDeleteTreeW(root, PCWSTR::from_raw(subkey_w.as_ptr())) };
+        // `ERROR_FILE_NOT_FOUND` (2) / `ERROR_PATH_NOT_FOUND` (3) mean already uninstalled.
+        if status == NO_ERROR || status.0 == 2 || status.0 == 3 {
+            Ok(())
+        } else {
+            Err(format!("RegDeleteTreeW({subkey}) fallito: {:?}", status))
+        }
+    }
+
+    pub(super) fn is_explorer_context_menu_installed_native() -> bool {
+        if is_running_as_system() {
+            return false;
+        }
+        let check_key = |subkey: &str| {
+            let cmd_key = format!(r"{subkey}\command");
+            matches!(
+                reg_read_value(HKEY_CURRENT_USER, &cmd_key, ""),
+                Some((ty, data)) if (ty == REG_SZ || ty == REG_EXPAND_SZ) && !data.is_empty()
+            )
+        };
+        check_key(EXPLORER_MENU_FILE_SEND_KEY)
+            && check_key(EXPLORER_MENU_FILE_QR_KEY)
+            && check_key(EXPLORER_MENU_DIR_SEND_KEY)
+    }
+
+    pub(super) fn install_explorer_context_menu_native(exe_path: &Path) -> Result<(), String> {
+        if super::is_portable_mode() {
+            return Err("disabled in Portable mode".to_owned());
+        }
+        if is_running_as_system() {
+            return Err("cannot install per-user Explorer context menu as LocalSystem".to_owned());
+        }
+        if super::is_symlink_or_reparse_path(exe_path)
+            || velox_core::file_sync::ensure_no_reparse_in_path_chain(exe_path).is_err()
+            || !exe_path.is_file()
+        {
+            return Err("invalid Velox executable path for Explorer context menu".to_owned());
+        }
+        let exe_str = exe_path
+            .to_str()
+            .ok_or_else(|| "executable path is not valid UTF-8".to_owned())?
+            .trim();
+        if exe_str.is_empty()
+            || exe_str.contains('"')
+            || exe_str.chars().any(char::is_control)
+        {
+            return Err("executable path contains disallowed characters".to_owned());
+        }
+        let icon_val = format!("{exe_str},0");
+        let send_cmd = format!("\"{exe_str}\" --send-file \"%1\"");
+        let qr_cmd = format!("\"{exe_str}\" --qr-share \"%1\"");
+
+        let entries: [(&str, &str, &str); 3] = [
+            (
+                EXPLORER_MENU_FILE_SEND_KEY,
+                crate::i18n::tr("Invia con Velox"),
+                &send_cmd,
+            ),
+            (
+                EXPLORER_MENU_FILE_QR_KEY,
+                crate::i18n::tr("Condividi via QR (Velox)"),
+                &qr_cmd,
+            ),
+            (
+                EXPLORER_MENU_DIR_SEND_KEY,
+                crate::i18n::tr("Invia cartella con Velox"),
+                &send_cmd,
+            ),
+        ];
+
+        for (key, label, cmd) in entries {
+            reg_set_sz(HKEY_CURRENT_USER, key, "", label)?;
+            reg_set_sz(HKEY_CURRENT_USER, key, "Icon", &icon_val)?;
+            let cmd_subkey = format!(r"{key}\command");
+            reg_set_sz(HKEY_CURRENT_USER, &cmd_subkey, "", cmd)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn uninstall_explorer_context_menu_native() -> Result<(), String> {
+        if is_running_as_system() {
+            return Ok(());
+        }
+        let mut first_err: Option<String> = None;
+        for key in [
+            EXPLORER_MENU_FILE_SEND_KEY,
+            EXPLORER_MENU_FILE_QR_KEY,
+            EXPLORER_MENU_DIR_SEND_KEY,
+        ] {
+            if let Err(err) = reg_delete_tree_if_exists(HKEY_CURRENT_USER, key) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn user_startup_entry_state_native() -> super::UserStartupEntryState {
         use super::UserStartupEntryState as S;
         // `HKCU` of `LocalSystem` is not the interactive user's hive: never touch it.
@@ -5694,6 +8047,9 @@ mod win {
 
     pub(super) fn reconcile_user_autostart_native(setting_enabled: bool) -> bool {
         use super::UserStartupEntryState as S;
+        if super::is_portable_mode() {
+            return false;
+        }
         if is_running_as_system() || !is_running_as_admin() {
             return setting_enabled;
         }
@@ -5719,6 +8075,9 @@ mod win {
     }
 
     pub(super) fn configure_windows_autostart_native(enabled: bool) -> Result<(), String> {
+        if super::is_portable_mode() {
+            return Err("disabled in Portable mode".to_owned());
+        }
         if !enabled {
             delete_autostart_task();
             delete_user_run_entry(false);
@@ -6310,7 +8669,11 @@ mod win {
         base.join("Velox").join("Velox.exe")
     }
 
-    fn program_data_velox_dir() -> PathBuf {
+    pub(super) fn local_app_data_dir() -> Option<PathBuf> {
+        known_folder_path(&FOLDERID_LocalAppData)
+    }
+
+    pub(super) fn program_data_velox_dir() -> PathBuf {
         let base = known_folder_path(&FOLDERID_ProgramData)
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
         base.join("Velox")
@@ -6803,6 +9166,14 @@ mod win {
             NOTIFICATION_ACTION_FILENAME,
             REZUME_INBOX_FILENAME,
             REZUME_PUSH_FILENAME,
+            DROP_INBOX_FILENAME,
+            DROP_PUSH_FILENAME,
+            PHONE_STATE_FILENAME,
+            PHONE_ACTION_FILENAME,
+            PHONE_DATA_STATE_FILENAME,
+            PHONE_DATA_REQ_FILENAME,
+            OTP_TOAST_FILENAME,
+            velox_core::drop_store::DROP_STORE_FILENAME,
         ];
         const PUBLIC_READ_FILES: &[&str] = &[
             "host_cert.der",
@@ -6942,6 +9313,7 @@ mod win {
             "Velox Service mDNS LAN (UDP 5353)".to_owned(),
             "Velox Service Updates Tailscale (TCP 47987)".to_owned(),
             "Velox Service Updates LAN (TCP 47987)".to_owned(),
+            "Velox LAN Web & QR Share (TCP LocalSubnet)".to_owned(),
             "Velox Host (UDP 47984)".to_owned(),
             "Velox Host LAN (UDP 47984)".to_owned(),
             "Velox Host Tailscale (UDP 47984)".to_owned(),
@@ -7005,7 +9377,7 @@ mod win {
 
         let add_rule = |name: &str,
                         proto: &str,
-                        local_port: u16,
+                        local_port: &str,
                         profile: &str,
                         remote_ip: Option<&str>,
                         edge_traversal: bool| {
@@ -7037,6 +9409,11 @@ mod win {
             }
         };
 
+        let port_str = port.to_string();
+        let discovery_port_str = DISCOVERY_PORT.to_string();
+        let mdns_port_str = velox_core::mdns::MDNS_PORT.to_string();
+        let updates_port_str = UPDATES_HTTP_PORT.to_string();
+
         // Fortress Firewall Policy:
         // - LAN rules use `profile=any` + `remoteip=LocalSubnet` so home Wi-Fi/Ethernet networks
         //   classified as "Public" by Windows 10/11 still allow local LAN discovery, mDNS and QUIC.
@@ -7048,14 +9425,21 @@ mod win {
         //   (`allow_public_wan = false` silently drops 100% of unsolicited IPv4/IPv6 WAN datagrams
         //   with 0 bytes of response before Quinn/TLS ever parses them, admitting ONLY peers
         //   authenticated via E2E Cloud Punch or already connected peers).
-        add_rule(&lan_rule, "UDP", port, "any", Some("LocalSubnet"), false);
-        add_rule(&ts_rule, "UDP", port, "any", Some("100.64.0.0/10"), false);
-        add_rule(&p2p_rule, "UDP", port, "any", None, true);
+        add_rule(&lan_rule, "UDP", &port_str, "any", Some("LocalSubnet"), false);
+        add_rule(
+            &ts_rule,
+            "UDP",
+            &port_str,
+            "any",
+            Some("100.64.0.0/10"),
+            false,
+        );
+        add_rule(&p2p_rule, "UDP", &port_str, "any", None, true);
         if port != DISCOVERY_PORT {
             add_rule(
                 "Velox Service Discovery LAN (UDP 47986)",
                 "UDP",
-                DISCOVERY_PORT,
+                &discovery_port_str,
                 "any",
                 Some("LocalSubnet"),
                 false,
@@ -7063,7 +9447,7 @@ mod win {
             add_rule(
                 "Velox Service Discovery Tailscale (UDP 47986)",
                 "UDP",
-                DISCOVERY_PORT,
+                &discovery_port_str,
                 "any",
                 Some("100.64.0.0/10"),
                 false,
@@ -7073,18 +9457,27 @@ mod win {
         add_rule(
             "Velox Service mDNS LAN (UDP 5353)",
             "UDP",
-            velox_core::mdns::MDNS_PORT,
+            &mdns_port_str,
             "any",
             Some("LocalSubnet"),
             false,
         );
-        // Peer-to-peer update HTTP server is Tailscale-only (zero TCP port opened on LAN/Public Wi-Fi).
+        // Peer-to-peer update HTTP server is Tailscale-only (zero TCP port opened on WAN).
         add_rule(
             "Velox Service Updates Tailscale (TCP 47987)",
             "TCP",
-            UPDATES_HTTP_PORT,
+            &updates_port_str,
             "any",
             Some("100.64.0.0/10"),
+            false,
+        );
+        // Velox Web & QR Share ephemeral HTTP servers strictly scoped to LocalSubnet (zero WAN exposure).
+        add_rule(
+            "Velox LAN Web & QR Share (TCP LocalSubnet)",
+            "TCP",
+            "any",
+            "any",
+            Some("LocalSubnet"),
             false,
         );
     }
@@ -7803,10 +10196,23 @@ mod win {
                     NOTIFICATION_ACTION_FILENAME,
                     REZUME_INBOX_FILENAME,
                     REZUME_PUSH_FILENAME,
+                    DROP_INBOX_FILENAME,
+                    DROP_PUSH_FILENAME,
+                    PHONE_STATE_FILENAME,
+                    PHONE_ACTION_FILENAME,
+                    PHONE_DATA_STATE_FILENAME,
+                    PHONE_DATA_REQ_FILENAME,
+                    OTP_TOAST_FILENAME,
                 ] {
                     remove_regular_file_if_present(&program_data_dir.join(runtime_file));
                 }
+                super::clean_phone_thumbs_dir_safe(&program_data_dir);
             }
+        }
+
+        let _ = super::uninstall_explorer_context_menu();
+        if let Some(exp_dir) = super::explorer_action_ipc_dir() {
+            remove_regular_file_if_present(&exp_dir.join(super::EXPLORER_ACTION_FILENAME));
         }
 
         tracing::info!(
@@ -8466,6 +10872,14 @@ mod win {
             create_named_auto_event(NOTIFICATION_ACTION_EVENT, APPROVAL_EVENT_SDDL).ok();
         let _rezume_push_event =
             create_named_auto_event(REZUME_PUSH_EVENT, APPROVAL_EVENT_SDDL).ok();
+        let _drop_push_event =
+            create_named_auto_event(DROP_PUSH_EVENT, APPROVAL_EVENT_SDDL).ok();
+        let _phone_action_event =
+            create_named_auto_event(PHONE_ACTION_EVENT, APPROVAL_EVENT_SDDL).ok();
+        let _phone_data_req_event =
+            create_named_auto_event(PHONE_DATA_REQ_EVENT, APPROVAL_EVENT_SDDL).ok();
+        let _explorer_action_event =
+            create_named_auto_event(EXPLORER_ACTION_EVENT, UI_WAKE_EVENT_SDDL).ok();
 
         let runtime_lock = SERVICE_RUNTIME.get_or_init(|| Mutex::new(ServiceRuntimeHandles::default()));
         if let Ok(mut rt) = runtime_lock.lock() {
@@ -8498,6 +10912,9 @@ mod win {
         let mut child: Option<ChildHostProcess> = None;
         let mut last_spawn_attempt: Option<Instant> = None;
         let mut last_ui_launch_at: Option<Instant> = None;
+        let mut pre_login_handoff_until: Option<Instant> = None;
+        let config_dir = program_data_velox_dir();
+        const PRE_LOGIN_LOGON_HANDOFF_GRACE: Duration = Duration::from_secs(20);
 
         while !SERVICE_STOP_REQUESTED.load(Ordering::SeqCst) {
             if let Some(active_child) = child.as_ref() {
@@ -8524,21 +10941,42 @@ mod win {
             let _ = SESSION_CHANGED_FLAG.swap(false, Ordering::SeqCst);
             // SAFETY: Returns the active physical console session ID or `0xFFFFFFFF`.
             let console_session = unsafe { WTSGetActiveConsoleSessionId() };
-            // Enforce strict opt-in hosting: `--system-host` runs ONLY while the user's Velox app
-            // (window or System Tray) is open and holding `Global\VeloxUiActive`.
+            // Enforce opt-in hosting while a user is logged in (`Global\VeloxUiActive`),
+            // PLUS automatic pre-login Lock Screen hosting after a Wake-on-LAN / cold boot when
+            // nobody has logged in yet (`WTSQueryUserToken` -> `ERROR_NO_TOKEN`) and either
+            // `auto_start_windows` or an inbound `Unattended` friend grant is enabled.
             let ui_active = is_velox_ui_active(&ui_mutex);
+            if ui_active {
+                pre_login_handoff_until = None;
+            }
+            let pre_login_host = !ui_active
+                && console_session != NO_ACTIVE_CONSOLE_SESSION
+                && is_console_session_pre_login(console_session)
+                && super::should_host_at_pre_login(&config_dir);
+            if pre_login_host {
+                pre_login_handoff_until = Some(Instant::now() + PRE_LOGIN_LOGON_HANDOFF_GRACE);
+            }
+            let in_logon_handoff = !ui_active
+                && !pre_login_host
+                && child.is_some()
+                && pre_login_handoff_until.is_some_and(|deadline| Instant::now() < deadline)
+                && super::should_host_at_pre_login(&config_dir);
+            let should_host = console_session != NO_ACTIVE_CONSOLE_SESSION
+                && (ui_active || pre_login_host || in_logon_handoff);
 
-            if console_session == NO_ACTIVE_CONSOLE_SESSION || !ui_active {
+            if !should_host {
+                pre_login_handoff_until = None;
                 if let Some(old_child) = child.take() {
                     tracing::info!(
                         pid = old_child.pid,
                         session_id = old_child.session_id,
                         ui_active,
+                        pre_login_host,
                         "Velox UI closed or no active console session; stopping --system-host"
                     );
                     stop_child_gracefully(old_child, &stop_event);
                 }
-                if !ui_active {
+                if !ui_active && !pre_login_host {
                     // Reset crash backoff once Velox UI is closed so reopening starts immediately.
                     last_spawn_attempt = None;
                 }
@@ -8678,7 +11116,11 @@ mod win {
                 NO_ERROR.0
             }
             SERVICE_CONTROL_SESSIONCHANGE => {
-                if event_type == WTS_CONSOLE_CONNECT || event_type == WTS_CONSOLE_DISCONNECT {
+                if event_type == WTS_CONSOLE_CONNECT
+                    || event_type == WTS_CONSOLE_DISCONNECT
+                    || event_type == WTS_SESSION_LOGON
+                    || event_type == WTS_SESSION_LOGOFF
+                {
                     SESSION_CHANGED_FLAG.store(true, Ordering::SeqCst);
                     if let Some(rt) = SERVICE_RUNTIME.get().and_then(|lock| lock.lock().ok()) {
                         if let Some(wake_event) = rt.wake_event {
@@ -8691,6 +11133,25 @@ mod win {
             }
             SERVICE_CONTROL_INTERROGATE => NO_ERROR.0,
             _ => ERROR_CALL_NOT_IMPLEMENTED.0,
+        }
+    }
+
+    /// Returns `true` when `console_session` is an active physical console session with no
+    /// interactive user logged in yet (`WTSQueryUserToken` fails with `ERROR_NO_TOKEN` / `1008`),
+    /// i.e., Windows is at the pre-login Lock/Login Screen (`Winlogon`) after Wake-on-LAN or boot.
+    fn is_console_session_pre_login(console_session: u32) -> bool {
+        if console_session == NO_ACTIVE_CONSOLE_SESSION {
+            return false;
+        }
+        let mut raw_token = HANDLE::default();
+        // SAFETY: `WTSQueryUserToken` requires `SE_TCB_NAME` (held by `NT AUTHORITY\SYSTEM`) and
+        // returns `ERROR_NO_TOKEN` (`1008`) when nobody is logged in on `console_session`.
+        match unsafe { WTSQueryUserToken(console_session, &mut raw_token) } {
+            Ok(()) => {
+                let _ = HandleGuard::new(raw_token);
+                false
+            }
+            Err(err) => err.code() == ERROR_NO_TOKEN.to_hresult(),
         }
     }
 
@@ -10246,6 +12707,425 @@ mod tests {
                 "expected {fname} to be removed by clear_pending_session_ipc_files"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn drop_v2_ipc_roundtrip_validation_and_transient_cleanup_preserve_history() {
+        use velox_core::drop_store::{DropEntry, DropStore, DROP_STORE_FILENAME};
+        use velox_core::protocol::{
+            AetherDropKind, AetherDropMessage, AETHER_CONTROL_SCHEMA_VERSION,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "velox-drop-ipc-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&base);
+
+        let mut store = DropStore::new();
+        let msg = AetherDropMessage {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            message_id: "drp-100".to_owned(),
+            sender_device: "Pixel 9".to_owned(),
+            target_device: None,
+            kind: AetherDropKind::Text,
+            text: "Ciao dal telefono!".to_owned(),
+            file_name: None,
+            file_size: None,
+            sha256_hex: None,
+            timestamp_unix: 1_700_000_100,
+        };
+        assert!(store.add_entry(DropEntry::from_message(&msg, false)));
+        write_drop_inbox_ipc(&base, &store).expect("write drop inbox");
+        let loaded = read_drop_inbox_ipc(&base);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.entries_newest_first()[0].message_id, "drp-100");
+
+        write_drop_push_request(&base, &msg).expect("write drop push");
+        assert!(poll_drop_push_event());
+        let taken = take_drop_push_request(&base).expect("take drop push");
+        assert_eq!(taken.message_id, "drp-100");
+        assert!(take_drop_push_request(&base).is_none());
+
+        // Persistent user history (`drop_history.json`) must NOT be removed by session cleanup.
+        let history_path = base.join(DROP_STORE_FILENAME);
+        store
+            .save_to_path_atomic(&history_path)
+            .expect("save drop history");
+        write_drop_inbox_ipc(&base, &store).expect("reseed drop inbox");
+        write_drop_push_request(&base, &msg).expect("reseed drop push");
+        clear_pending_session_ipc_files(&base);
+        assert!(!base.join(DROP_INBOX_FILENAME).exists());
+        assert!(!base.join(DROP_PUSH_FILENAME).exists());
+        assert!(history_path.exists(), "drop_history.json must remain intact");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phone_state_and_action_ipc_roundtrip_and_cleanup() {
+        use velox_core::protocol::{AetherCallState, AetherPhoneAction, AetherRingerMode};
+        let base = std::env::temp_dir().join(format!(
+            "velox-phone-ipc-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp test dir");
+
+        let state = AetherPhoneStateIpc {
+            client_id: 42,
+            device_name: "Pixel 9 Pro".to_owned(),
+            dnd_enabled: true,
+            torch_on: false,
+            ringer_mode: AetherRingerMode::Vibrate,
+            media_volume_pct: 65,
+            call_state: AetherCallState::Ringing,
+            caller_label: Some("Mario Rossi".to_owned()),
+            battery_pct: Some(78),
+            charging: true,
+            storage_used_gb: Some(38),
+            storage_total_gb: Some(128),
+            network_label: Some("Wi-Fi 5G".to_owned()),
+            updated_unix: 1_700_000_500,
+        };
+        write_phone_state_ipc(&base, &state).expect("write phone_state.json");
+        let loaded = read_phone_state_ipc(&base).expect("read phone_state.json");
+        assert_eq!(loaded, state);
+
+        let req = IpcPhoneActionRequest {
+            target_client_id: Some(42),
+            action: AetherPhoneAction::SetTorch { enabled: true },
+            timestamp_unix: 1_700_000_505,
+        };
+        write_phone_action_request(&base, &req).expect("write phone_action.json");
+        assert!(poll_phone_action_event());
+        let taken = take_phone_action_request(&base).expect("take phone_action.json");
+        assert_eq!(taken, req);
+        assert!(take_phone_action_request(&base).is_none());
+
+        // Reject StateReport as a Dashboard-to-Host action.
+        let invalid_req = IpcPhoneActionRequest {
+            target_client_id: None,
+            action: AetherPhoneAction::StateReport {
+                dnd_enabled: false,
+                torch_on: false,
+                ringer_mode: AetherRingerMode::Normal,
+                media_volume_pct: 50,
+                call_state: AetherCallState::Idle,
+                caller_label: None,
+                battery_pct: None,
+                charging: false,
+                storage_used_gb: None,
+                storage_total_gb: None,
+                network_label: None,
+            },
+            timestamp_unix: 1_700_000_510,
+        };
+        assert!(write_phone_action_request(&base, &invalid_req).is_err());
+
+        // Sanitized OTP toast IPC (app name only, never raw digits).
+        write_otp_toast_ipc(&base, "Banca Intesa", 1_700_000_515).expect("write otp_toast.json");
+        let toast = take_otp_toast_ipc(&base).expect("take otp_toast.json");
+        assert_eq!(toast.app_name, "Banca Intesa");
+        assert_eq!(toast.timestamp_unix, 1_700_000_515);
+        assert!(take_otp_toast_ipc(&base).is_none());
+
+        // Session cleanup removes phone_state, phone_action, otp_toast.
+        write_phone_state_ipc(&base, &state).expect("reseed phone_state");
+        write_phone_action_request(&base, &req).expect("reseed phone_action");
+        write_otp_toast_ipc(&base, "SMS", 1_700_000_520).expect("reseed otp_toast");
+        clear_pending_session_ipc_files(&base);
+        assert!(!base.join(PHONE_STATE_FILENAME).exists());
+        assert!(!base.join(PHONE_ACTION_FILENAME).exists());
+        assert!(!base.join(OTP_TOAST_FILENAME).exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn explorer_action_ipc_validates_paths_and_roundtrips() {
+        let ipc_dir = std::env::temp_dir().join(format!(
+            "velox-explorer-ipc-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ipc_dir);
+        std::fs::create_dir_all(&ipc_dir).expect("create temp ipc dir");
+
+        // Sample user files must reside outside `AppData` because `validate_safe_drop_paths`
+        // strictly blocks `AppData` paths as sensitive credential/profile locations.
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .to_path_buf();
+        let sample_root = workspace_root
+            .join("target")
+            .join(format!("velox-explorer-sample-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sample_root);
+        std::fs::create_dir_all(&sample_root).expect("create sample root");
+        let sample_file = sample_root.join("report.pdf");
+        std::fs::write(&sample_file, b"hello velox").expect("write sample file");
+        let sample_dir = sample_root.join("photos");
+        std::fs::create_dir_all(&sample_dir).expect("create sample dir");
+
+        // Regular file works for both SendFile and QrShare.
+        write_explorer_action_in_dir(
+            &ipc_dir,
+            ExplorerActionKind::QrShare,
+            &sample_file.to_string_lossy(),
+        )
+        .expect("write qr_share explorer action");
+        assert!(poll_explorer_action_event());
+        let taken = take_explorer_action_in_dir(&ipc_dir).expect("take qr_share explorer action");
+        assert_eq!(taken.kind, ExplorerActionKind::QrShare);
+        assert!(taken.path.ends_with("report.pdf"));
+        assert!(take_explorer_action_in_dir(&ipc_dir).is_none());
+
+        // Directory is accepted for SendFile, rejected for QrShare.
+        assert!(
+            write_explorer_action_in_dir(
+                &ipc_dir,
+                ExplorerActionKind::QrShare,
+                &sample_dir.to_string_lossy()
+            )
+            .is_err()
+        );
+        write_explorer_action_in_dir(
+            &ipc_dir,
+            ExplorerActionKind::SendFile,
+            &sample_dir.to_string_lossy(),
+        )
+        .expect("write send_file folder action");
+        let taken_dir = take_explorer_action_in_dir(&ipc_dir).expect("take folder send_file");
+        assert_eq!(taken_dir.kind, ExplorerActionKind::SendFile);
+
+        // Traversal / UNC / empty / sensitive AppData paths must be rejected fail-closed.
+        let sensitive_appdata_file = ipc_dir.join("secret.txt");
+        std::fs::write(&sensitive_appdata_file, b"nope").expect("write temp sensitive file");
+        assert!(
+            write_explorer_action_in_dir(
+                &ipc_dir,
+                ExplorerActionKind::SendFile,
+                &sensitive_appdata_file.to_string_lossy()
+            )
+            .is_err()
+        );
+        assert!(write_explorer_action_in_dir(&ipc_dir, ExplorerActionKind::SendFile, "").is_err());
+        assert!(
+            write_explorer_action_in_dir(
+                &ipc_dir,
+                ExplorerActionKind::SendFile,
+                r"..\..\etc\passwd"
+            )
+            .is_err()
+        );
+        assert!(
+            write_explorer_action_in_dir(
+                &ipc_dir,
+                ExplorerActionKind::SendFile,
+                r"\\evil-server\share\payload.exe"
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&ipc_dir);
+        let _ = std::fs::remove_dir_all(&sample_root);
+    }
+
+    #[test]
+    fn phone_data_v2_ipc_roundtrip_thumbs_and_cleanup() {
+        let base = std::env::temp_dir().join(format!(
+            "velox-phone-data-ipc-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp dir");
+
+        // 1. Bounded JPEG thumbnail cache accepts valid JPEG SOI and rejects non-JPEG/oversized.
+        let sample_jpg = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0xFF, 0xD9];
+        assert!(write_phone_thumb_safe(&base, "../evil", b"not-jpeg").is_err());
+        let thumb_name =
+            write_phone_thumb_safe(&base, "photo-1", &sample_jpg).expect("write valid thumb");
+        assert!(thumb_name.starts_with("thumb_") && thumb_name.ends_with(".jpg"));
+        assert!(base.join(PHONE_THUMBS_DIRNAME).join(&thumb_name).is_file());
+
+        // 2. PhoneDataStateIpc roundtrip preserves SMS, Photos, Contacts, and status.
+        let state = PhoneDataStateIpc {
+            client_id: 9,
+            device_name: "Pixel 9".to_owned(),
+            sms_threads: vec![velox_core::protocol::AetherSmsThread {
+                thread_id: "t-1".to_owned(),
+                address: "+393331234567".to_owned(),
+                contact_name: Some("Marco".to_owned()),
+                snippet: "Ci vediamo alle 20".to_owned(),
+                unread_count: 1,
+                timestamp_unix: 1_700_000_500,
+                messages: vec![velox_core::protocol::AetherSmsMessage {
+                    id: "m-1".to_owned(),
+                    address: "+393331234567".to_owned(),
+                    contact_name: Some("Marco".to_owned()),
+                    body: "Ci vediamo alle 20\nOK!".to_owned(),
+                    incoming: true,
+                    timestamp_unix: 1_700_000_500,
+                }],
+            }],
+            sms_permission_missing: false,
+            photos: vec![PhonePhotoItemIpc {
+                photo_id: "photo-1".to_owned(),
+                file_name: "IMG_001.jpg".to_owned(),
+                album: "Camera".to_owned(),
+                width: 4032,
+                height: 3024,
+                size_bytes: 2_400_000,
+                timestamp_unix: 1_700_000_501,
+                thumb_file: Some(thumb_name.clone()),
+            }],
+            photos_total_count: 120,
+            photos_permission_missing: false,
+            contacts: vec![velox_core::protocol::AetherContactEntry {
+                contact_id: "c-1".to_owned(),
+                display_name: "Marco Rossi".to_owned(),
+                phone_number: "+39 333 123 4567".to_owned(),
+            }],
+            contacts_permission_missing: false,
+            last_sms_result: Some((true, "Inviato".to_owned())),
+            last_photo_status: Some((true, "Foto acquisita".to_owned())),
+            last_saved_photo_path: Some(r"C:\Users\Test\Downloads\Velox\Photos\IMG_001.jpg".to_owned()),
+            saved_photo_ids: vec!["photo-1".to_owned()],
+            updated_unix: 1_700_000_502,
+        };
+        write_phone_data_state_ipc(&base, &state).expect("write phone_data_state.json");
+        let loaded = read_phone_data_state_ipc(&base).expect("read phone_data_state.json");
+        assert_eq!(loaded, state);
+
+        // 3. PhoneDataV2 request roundtrip + poll event + single-use consume.
+        let req = IpcPhoneDataRequest {
+            target_client_id: Some(9),
+            data: velox_core::protocol::AetherPhoneData {
+                schema_version: velox_core::AETHER_CONTROL_SCHEMA_VERSION,
+                request_id: "req-42".to_owned(),
+                payload: velox_core::protocol::AetherPhoneDataPayload::SendSms {
+                    address: "+393331234567".to_owned(),
+                    body: "Arrivo subito".to_owned(),
+                },
+                timestamp_unix: 1_700_000_503,
+            },
+        };
+        write_phone_data_request(&base, &req).expect("write phone_data_req.json");
+        assert!(poll_phone_data_req_event());
+        let taken = take_phone_data_request(&base).expect("take phone_data_req.json");
+        assert_eq!(taken, req);
+        assert!(take_phone_data_request(&base).is_none());
+
+        // 4. clear_pending_session_ipc_files removes state, req, and cached thumbs cleanly.
+        write_phone_data_request(&base, &req).expect("reseed req");
+        clear_pending_session_ipc_files(&base);
+        assert!(!base.join(PHONE_DATA_STATE_FILENAME).exists());
+        assert!(!base.join(PHONE_DATA_REQ_FILENAME).exists());
+        assert!(!base.join(PHONE_THUMBS_DIRNAME).join(&thumb_name).exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn portable_safe_fallback_dir_never_uses_current_dir_and_is_reparse_safe() {
+        let fallback = portable_safe_fallback_dir();
+        let cwd_bad = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(PORTABLE_DATA_DIRNAME);
+        assert_ne!(fallback, cwd_bad);
+        assert!(
+            fallback
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("Velox-Portable")),
+            "expected Velox-Portable safe fallback, got {}",
+            fallback.display()
+        );
+        assert!(velox_core::file_sync::ensure_no_reparse_in_path_chain(&fallback).is_ok());
+    }
+
+    #[test]
+    fn should_host_at_pre_login_enforces_accepting_autostart_and_unattended_grants() {
+        let base = std::env::temp_dir().join(format!(
+            "velox_pre_login_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&base).expect("create temp dir");
+        let settings_path = base.join(velox_core::settings::SETTINGS_FILENAME);
+        let friends_path = base.join(crate::FRIENDS_FILENAME);
+
+        // 1. Paused (`host_accepting_connections = false`) ALWAYS denies pre-login hosting.
+        let mut s = velox_core::settings::VeloxSettings {
+            auto_start_windows: true,
+            host_accepting_connections: false,
+            ..Default::default()
+        };
+        s.save_atomic(&settings_path).expect("save settings");
+        assert!(!should_host_at_pre_login(&base));
+
+        // 2. `auto_start_windows = true && host_accepting_connections = true` enables pre-login hosting.
+        s.host_accepting_connections = true;
+        s.save_atomic(&settings_path).expect("save settings");
+        assert!(should_host_at_pre_login(&base));
+
+        // 3. `auto_start_windows = false` with no unattended inbound grant denies pre-login hosting.
+        s.auto_start_windows = false;
+        s.save_atomic(&settings_path).expect("save settings");
+        let mut store = velox_core::friends::FriendsStore::default();
+        let outbound_unattended = velox_core::friends::FriendEntry {
+            velox_id: "VLX-1111-2222".to_owned(),
+            user_tag: None,
+            name: "Other PC".to_owned(),
+            cert_sha256: "0".repeat(64),
+            friend_secret: "ABCD-EFGH-IJKL-MNOP".to_owned(),
+            access: velox_core::friends::FriendAccess::Unattended,
+            os: "windows".to_owned(),
+            port: 47984,
+            lan_ip: None,
+            public_endpoint: None,
+            tailscale_ip: None,
+            signaling_server: None,
+            mac_address: None,
+            inbox_pubkey: None,
+        };
+        store.upsert(outbound_unattended).expect("upsert outbound");
+        store.save(&friends_path).expect("save friends");
+        assert!(!should_host_at_pre_login(&base));
+
+        // 4. Adding an inbound `INV-*` Unattended grant enables pre-login hosting after WoL boot.
+        let inbound_unattended = velox_core::friends::FriendEntry {
+            velox_id: "INV-ABCD12345".to_owned(),
+            user_tag: None,
+            name: "My Phone".to_owned(),
+            cert_sha256: "1".repeat(64),
+            friend_secret: "QRST-UVWX-2345-6789".to_owned(),
+            access: velox_core::friends::FriendAccess::Unattended,
+            os: "invite".to_owned(),
+            port: 47984,
+            lan_ip: None,
+            public_endpoint: None,
+            tailscale_ip: None,
+            signaling_server: None,
+            mac_address: None,
+            inbox_pubkey: None,
+        };
+        store.upsert(inbound_unattended).expect("upsert inbound");
+        store.save(&friends_path).expect("save friends");
+        assert!(should_host_at_pre_login(&base));
+
+        // 5. Turning `host_accepting_connections` off still blocks even with inbound unattended grant.
+        s.host_accepting_connections = false;
+        s.save_atomic(&settings_path).expect("save settings");
+        assert!(!should_host_at_pre_login(&base));
 
         let _ = std::fs::remove_dir_all(&base);
     }

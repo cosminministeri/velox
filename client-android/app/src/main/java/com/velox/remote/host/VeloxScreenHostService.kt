@@ -1285,6 +1285,7 @@ class VeloxScreenHostService : Service() {
                 ownerToken = ownerToken,
                 myCertSha256 = certSha256,
                 myInboxPrivkeyB64 = inboxKeypair.privateKeyB64,
+                context = appCtx,
             )
 
             if (poll != null) {

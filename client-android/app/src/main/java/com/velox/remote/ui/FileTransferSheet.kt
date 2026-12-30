@@ -89,8 +89,8 @@ import com.velox.remote.ui.theme.VeloxColors
 import com.velox.remote.ui.theme.VeloxCtaGradient
 import java.util.Locale
 
-private val SheetBg = VeloxColors.GlassBase.copy(alpha = 0.96f)
-private val SheetCardBg = VeloxColors.GlassBase.copy(alpha = 0.80f)
+private val SheetBg: Color get() = VeloxColors.GlassBase.copy(alpha = 0.96f)
+private val SheetCardBg: Color get() = VeloxColors.GlassBase.copy(alpha = 0.80f)
 
 /**
  * Aether Glass modal sheet for bidirectional Ag-Sync file & project transfers

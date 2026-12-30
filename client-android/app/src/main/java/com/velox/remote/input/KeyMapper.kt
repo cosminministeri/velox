@@ -32,6 +32,12 @@ object KeyMapper {
     val X = PcKey(0x2Du, extended = false)
     val Z = PcKey(0x2Cu, extended = false)
     val A = PcKey(0x1Eu, extended = false)
+    val D = PcKey(0x20u, extended = false)
+    val F = PcKey(0x21u, extended = false)
+    val S = PcKey(0x1Fu, extended = false)
+    val T = PcKey(0x14u, extended = false)
+    val W = PcKey(0x11u, extended = false)
+    val F5 = PcKey(0x3Fu, extended = false)
     val SPACE = PcKey(0x39u, extended = false)
     val HOME = PcKey(0x47u, extended = true)
     val END = PcKey(0x4Fu, extended = true)
@@ -99,6 +105,24 @@ object KeyMapper {
             keyScanCode = key.scanCode,
             keyExt = key.extended,
         )
+    }
+
+    fun sendCombo3(
+        session: VeloxClientHandleInterface,
+        modifier1: PcKey,
+        modifier2: PcKey,
+        key: PcKey,
+    ) {
+        try {
+            session.sendKey(modifier1.scanCode, modifier1.extended, true)
+            session.sendKey(modifier2.scanCode, modifier2.extended, true)
+            session.sendKey(key.scanCode, key.extended, true)
+            session.sendKey(key.scanCode, key.extended, false)
+            session.sendKey(modifier2.scanCode, modifier2.extended, false)
+            session.sendKey(modifier1.scanCode, modifier1.extended, false)
+        } catch (_: IllegalStateException) {
+            // Session handle was closed concurrently.
+        }
     }
 
     /**

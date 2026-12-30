@@ -1,7 +1,7 @@
-//! Native Win32 + Direct2D Fluent Glass floating session indicator badge displayed on the
+//! Native Win32 + Direct2D Aether Glass floating session indicator badge displayed on the
 //! controlled PC whenever a remote peer is actively controlling or observing this machine.
 //!
-//! - Anti-aliased translucent **Fluent Glass** rendering via `WS_EX_LAYERED` +
+//! - Anti-aliased translucent **Aether Glass** rendering via `WS_EX_LAYERED` +
 //!   `UpdateLayeredWindow(ULW_ALPHA, AC_SRC_ALPHA)` over a premultiplied 32bpp DIB section
 //!   (`D2D1_ALPHA_MODE_PREMULTIPLIED` + `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`) with a soft
 //!   external drop shadow (`SHADOW_PAD_DIP`) and zero jagged GDI regions.
@@ -10,7 +10,7 @@
 //! - Smooth 60 FPS `150ms` ease-out micro-animations for hover elevation/veil and card
 //!   expand/collapse, strictly **Quiet-When-Idle** (`SetTimer` runs ONLY while transitioning
 //!   and is immediately stopped via `KillTimer` on settle, hide, or destroy → 0% CPU at rest).
-//! - Clicking the pill expands a Fluent Glass details card showing **Dispositivo**, **IP**,
+//! - Clicking the pill expands an Aether Glass details card showing **Dispositivo**, **IP**,
 //!   **Posizione**, **Modalità**, and 1-click **Kick ospite** / **Kick & Blocca (5m)** actions.
 
 use std::sync::Arc;
@@ -114,11 +114,11 @@ pub const BADGE_CARD_H: f32 = 204.0;
 pub const SHADOW_PAD_DIP: f32 = 8.0;
 /// Visual top offset of the visible glass surface from the top edge of the primary monitor (DIP).
 pub const BADGE_TOP_MARGIN_DIP: f32 = 10.0;
-/// Duration of Fluent hover and expand/collapse ease-out transitions in milliseconds.
+/// Duration of Aether Glass hover and expand/collapse ease-out transitions in milliseconds.
 pub const BADGE_ANIM_DURATION_MS: f32 = 150.0;
 
 const PILL_CORNER_RADIUS_DIP: f32 = 16.5;
-const CARD_CORNER_RADIUS_DIP: f32 = 14.0;
+const CARD_CORNER_RADIUS_DIP: f32 = 18.0;
 const ANIM_SETTLE_EPSILON: f32 = 1e-4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -173,7 +173,7 @@ pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * u
 }
 
-/// Visible Fluent Glass surface dimensions `(width, height)` in DIPs at animation factor `expand_t`.
+/// Visible Aether Glass surface dimensions `(width, height)` in DIPs at animation factor `expand_t`.
 pub fn badge_surface_size_dip(expand_t: f32) -> (f32, f32) {
     let t = expand_t.clamp(0.0, 1.0);
     (
@@ -355,7 +355,7 @@ impl EaseChannel {
     }
 }
 
-/// Pure-Rust micro-animation controller driving Fluent Glass hover and expand/collapse transitions.
+/// Pure-Rust micro-animation controller driving Aether Glass hover and expand/collapse transitions.
 ///
 /// Designed for **Quiet-When-Idle** Win32 timers: `is_animating()` returns `false` the instant
 /// both channels reach their targets so `KillTimer` executes immediately (0% CPU at rest).
@@ -552,39 +552,38 @@ mod platform {
         }
     }
 
-    // Windows 11 Fluent Glass palette (`rgba(12, 18, 32, 0.84)` translucent surface + frosted
-    // white veil `0.06 -> 0.10` + crisp `0.16` 1px glass border + `0.24` specular top-highlight)
+    // Aether Glass palette (`rgba(21, 21, 24, 0.90)` translucent graphite surface + elevated
+    // inner detail box `rgba(235, 242, 255, 0.065)` + `1px` `rgba(255, 255, 255, 0.12)` rim
+    // + top specular highlight `rgba(255, 255, 255, 0.18)` + `#32D74B` / `#6EB5FF` / `#FF453A`).
     const C_TRANSPARENT: D2D1_COLOR_F = rgba(0, 0, 0, 0.0);
-    const C_GLASS_BASE: D2D1_COLOR_F = rgba(12, 18, 32, 0.84);
-    const C_GLASS_TOP: D2D1_COLOR_F = rgba(15, 22, 39, 0.86);
-    const C_GLASS_BOT: D2D1_COLOR_F = rgba(10, 15, 28, 0.84);
-    const C_WELL_BG: D2D1_COLOR_F = rgba(6, 10, 20, 0.44);
+    const C_GLASS_BASE: D2D1_COLOR_F = rgba(21, 21, 24, 0.90);
+    const C_GLASS_TOP: D2D1_COLOR_F = rgba(28, 29, 34, 0.92);
+    const C_GLASS_BOT: D2D1_COLOR_F = rgba(19, 19, 22, 0.90);
+    const C_WELL_BG: D2D1_COLOR_F = rgba(235, 242, 255, 0.065);
     const C_WELL_BORDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.10);
-    const C_DIVIDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.11);
+    const C_DIVIDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.10);
     const C_ROW_DIVIDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.06);
-    const C_CLOSE_HOVER_BG: D2D1_COLOR_F = rgba(255, 255, 255, 0.11);
+    const C_CLOSE_HOVER_BG: D2D1_COLOR_F = rgba(235, 242, 255, 0.11);
     const C_CLOSE_HOVER_BORDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.18);
 
-    const C_CYAN: D2D1_COLOR_F = rgb(0x22, 0xD3, 0xEE);
-    const C_CYAN_BRIGHT: D2D1_COLOR_F = rgb(0x67, 0xE8, 0xF9);
-    const C_EMERALD: D2D1_COLOR_F = rgb(0x34, 0xD3, 0x99);
-    const C_AMBER: D2D1_COLOR_F = rgb(0xFB, 0xBF, 0x24);
+    const C_ACCENT_SKY: D2D1_COLOR_F = rgb(0x6E, 0xB5, 0xFF);
+    const C_GREEN: D2D1_COLOR_F = rgb(0x32, 0xD7, 0x4B);
 
-    const C_ROSE_TEXT: D2D1_COLOR_F = rgb(0xFD, 0xA4, 0xAF);
-    const C_ROSE_GLASS_BG: D2D1_COLOR_F = rgba(244, 63, 94, 0.17);
-    const C_ROSE_GLASS_HOV: D2D1_COLOR_F = rgba(244, 63, 94, 0.30);
-    const C_ROSE_GLASS_BORDER: D2D1_COLOR_F = rgba(251, 113, 133, 0.38);
-    const C_ROSE_GLASS_BORDER_HOV: D2D1_COLOR_F = rgba(251, 113, 133, 0.72);
+    const C_DANGER_TEXT: D2D1_COLOR_F = rgb(0xFF, 0x82, 0x7A);
+    const C_DANGER_GLASS_BG: D2D1_COLOR_F = rgba(255, 69, 58, 0.18);
+    const C_DANGER_GLASS_HOV: D2D1_COLOR_F = rgba(255, 69, 58, 0.30);
+    const C_DANGER_GLASS_BORDER: D2D1_COLOR_F = rgba(255, 69, 58, 0.45);
+    const C_DANGER_GLASS_BORDER_HOV: D2D1_COLOR_F = rgba(255, 69, 58, 0.78);
 
-    const C_CRIMSON_TOP: D2D1_COLOR_F = rgba(204, 34, 44, 0.90);
-    const C_CRIMSON_BOT: D2D1_COLOR_F = rgba(162, 22, 32, 0.92);
-    const C_CRIMSON_HOV_TOP: D2D1_COLOR_F = rgba(226, 42, 52, 0.95);
-    const C_CRIMSON_HOV_BOT: D2D1_COLOR_F = rgba(185, 28, 38, 0.96);
-    const C_CRIMSON_BORDER: D2D1_COLOR_F = rgba(252, 165, 165, 0.56);
-    const C_CRIMSON_BORDER_HOV: D2D1_COLOR_F = rgba(254, 202, 202, 0.80);
+    const C_DANGER_SOLID_TOP: D2D1_COLOR_F = rgba(255, 69, 58, 0.92);
+    const C_DANGER_SOLID_BOT: D2D1_COLOR_F = rgba(220, 53, 43, 0.94);
+    const C_DANGER_SOLID_HOV_TOP: D2D1_COLOR_F = rgba(255, 94, 84, 0.96);
+    const C_DANGER_SOLID_HOV_BOT: D2D1_COLOR_F = rgba(235, 58, 48, 0.96);
+    const C_DANGER_SOLID_BORDER: D2D1_COLOR_F = rgba(255, 130, 122, 0.55);
+    const C_DANGER_SOLID_BORDER_HOV: D2D1_COLOR_F = rgba(255, 168, 162, 0.80);
 
-    const C_TEXT_PRIMARY: D2D1_COLOR_F = rgb(0xF8, 0xFA, 0xFC);
-    const C_TEXT_MUTED: D2D1_COLOR_F = rgb(0x94, 0xA3, 0xB8);
+    const C_TEXT_PRIMARY: D2D1_COLOR_F = rgb(0xF5, 0xF5, 0xF7);
+    const C_TEXT_MUTED: D2D1_COLOR_F = rgb(0x98, 0x98, 0x9D);
 
     unsafe fn create_dc_rt(factory: &ID2D1Factory, dpi: u32) -> Option<ID2D1DCRenderTarget> {
         let dpi_f = (dpi.clamp(96, 384)) as f32;
@@ -1007,7 +1006,7 @@ mod platform {
             );
             let chevron_color = lerp_color(
                 C_TEXT_MUTED,
-                if info.view_only { C_AMBER } else { C_CYAN_BRIGHT },
+                C_ACCENT_SKY,
                 0.45 + 0.55 * hover_t,
             );
             self.draw_text(
@@ -1017,7 +1016,7 @@ mod platform {
                 with_alpha_mul(chevron_color, alpha),
             );
 
-            // Crisp inline 1-click `Kick` pill button
+            // Crisp inline 1-click `Kick` pill button (`#FF453A` Aether soft glass)
             let kick_rc = D2D_RECT_F {
                 left: RECT_PILL_KICK.x,
                 top: RECT_PILL_KICK.y,
@@ -1029,35 +1028,26 @@ mod platform {
                 radiusX: 12.0,
                 radiusY: 12.0,
             };
-            if hover_kick {
-                if let Some(grad) = vertical_gradient(
-                    &self.rt,
-                    kick_rc,
-                    with_alpha_mul(C_CRIMSON_HOV_TOP, alpha),
-                    with_alpha_mul(C_CRIMSON_HOV_BOT, alpha),
-                ) {
-                    self.rt.FillRoundedRectangle(&pill_kick_rr, &grad);
+            self.brush.SetColor(&with_alpha_mul(
+                if hover_kick {
+                    C_DANGER_GLASS_HOV
                 } else {
-                    self.brush
-                        .SetColor(&with_alpha_mul(C_CRIMSON_HOV_TOP, alpha));
-                    self.rt.FillRoundedRectangle(&pill_kick_rr, &self.brush);
-                }
-            } else {
-                self.brush
-                    .SetColor(&with_alpha_mul(C_ROSE_GLASS_BG, alpha));
-                self.rt.FillRoundedRectangle(&pill_kick_rr, &self.brush);
-            }
+                    C_DANGER_GLASS_BG
+                },
+                alpha,
+            ));
+            self.rt.FillRoundedRectangle(&pill_kick_rr, &self.brush);
             self.draw_top_rim(
                 RECT_PILL_KICK.x + 8.0,
                 RECT_PILL_KICK.x + RECT_PILL_KICK.w - 8.0,
                 RECT_PILL_KICK.y + 1.0,
-                (if hover_kick { 0.26 } else { 0.14 }) * alpha,
+                (if hover_kick { 0.24 } else { 0.14 }) * alpha,
             );
             self.brush.SetColor(&with_alpha_mul(
                 if hover_kick {
-                    C_CRIMSON_BORDER_HOV
+                    C_DANGER_GLASS_BORDER_HOV
                 } else {
-                    C_ROSE_GLASS_BORDER
+                    C_DANGER_GLASS_BORDER
                 },
                 alpha,
             ));
@@ -1071,7 +1061,7 @@ mod platform {
                     if hover_kick {
                         C_TEXT_PRIMARY
                     } else {
-                        C_ROSE_TEXT
+                        C_DANGER_TEXT
                     },
                     alpha,
                 ),
@@ -1089,7 +1079,7 @@ mod platform {
             let hover_kick = args.hover_kick;
             let hover_kick_block = args.hover_kick_block;
             let hover_close = args.hover_close;
-            // Soft tinted Fluent Glass header sheen
+            // Subtle tinted Aether Glass header sheen
             let hdr_sheen = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: 1.5,
@@ -1097,8 +1087,8 @@ mod platform {
                     right: BADGE_CARD_W - 1.5,
                     bottom: 41.0,
                 },
-                radiusX: 13.0,
-                radiusY: 13.0,
+                radiusX: 16.5,
+                radiusY: 16.5,
             };
             self.brush.SetColor(&D2D1_COLOR_F {
                 a: 0.055 * alpha,
@@ -1117,7 +1107,7 @@ mod platform {
                 header_title,
                 &self.fmt_header,
                 BadgeRect::new(33.0, 10.5, 260.0, 22.0),
-                with_alpha_mul(if info.view_only { C_AMBER } else { C_CYAN_BRIGHT }, alpha),
+                with_alpha_mul(if info.view_only { C_ACCENT_SKY } else { C_GREEN }, alpha),
             );
             if hover_close {
                 let close_rr = D2D1_ROUNDED_RECT {
@@ -1127,8 +1117,8 @@ mod platform {
                         right: RECT_CARD_CLOSE.x + RECT_CARD_CLOSE.w,
                         bottom: RECT_CARD_CLOSE.y + RECT_CARD_CLOSE.h,
                     },
-                    radiusX: 7.0,
-                    radiusY: 7.0,
+                    radiusX: 12.0,
+                    radiusY: 12.0,
                 };
                 self.brush
                     .SetColor(&with_alpha_mul(C_CLOSE_HOVER_BG, alpha));
@@ -1165,7 +1155,7 @@ mod platform {
                 None,
             );
 
-            // Recessed Fluent Glass details well (`Dispositivo`, `IP`, `Posizione`, `Modalità`)
+            // Elevated Aether Glass details well (`Dispositivo`, `IP`, `Posizione`, `Modalità`)
             let well_rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: 14.0,
@@ -1173,8 +1163,8 @@ mod platform {
                     right: BADGE_CARD_W - 14.0,
                     bottom: 149.0,
                 },
-                radiusX: 10.0,
-                radiusY: 10.0,
+                radiusX: 12.0,
+                radiusY: 12.0,
             };
             self.brush.SetColor(&with_alpha_mul(C_WELL_BG, alpha));
             self.rt.FillRoundedRectangle(&well_rr, &self.brush);
@@ -1187,12 +1177,12 @@ mod platform {
             } else {
                 tr("Controllo completo")
             };
-            let mode_color = if info.view_only { C_AMBER } else { C_EMERALD };
+            let mode_color = if info.view_only { C_ACCENT_SKY } else { C_GREEN };
             let device_val = info.device_display();
 
             let rows: [(&str, &str, bool, D2D1_COLOR_F); 4] = [
                 (tr("Dispositivo"), device_val.as_str(), false, C_TEXT_PRIMARY),
-                ("IP", info.client_ip.as_str(), true, C_CYAN_BRIGHT),
+                ("IP", info.client_ip.as_str(), true, C_ACCENT_SKY),
                 (tr("Posizione"), info.location.as_str(), false, C_TEXT_PRIMARY),
                 (tr("Modalità"), mode_text, false, mode_color),
             ];
@@ -1229,7 +1219,7 @@ mod platform {
                 );
             }
 
-            // Action 1: Kick ospite (immediate disconnect)
+            // Action 1: Kick ospite (immediate disconnect, `#FF453A` Aether soft glass pill)
             let kick_rc = D2D_RECT_F {
                 left: RECT_CARD_KICK.x,
                 top: RECT_CARD_KICK.y,
@@ -1238,29 +1228,29 @@ mod platform {
             };
             let kick_rr = D2D1_ROUNDED_RECT {
                 rect: kick_rc,
-                radiusX: 9.0,
-                radiusY: 9.0,
+                radiusX: RECT_CARD_KICK.h * 0.5,
+                radiusY: RECT_CARD_KICK.h * 0.5,
             };
             self.brush.SetColor(&with_alpha_mul(
                 if hover_kick {
-                    C_ROSE_GLASS_HOV
+                    C_DANGER_GLASS_HOV
                 } else {
-                    C_ROSE_GLASS_BG
+                    C_DANGER_GLASS_BG
                 },
                 alpha,
             ));
             self.rt.FillRoundedRectangle(&kick_rr, &self.brush);
             self.draw_top_rim(
-                RECT_CARD_KICK.x + 8.0,
-                RECT_CARD_KICK.x + RECT_CARD_KICK.w - 8.0,
+                RECT_CARD_KICK.x + 15.0,
+                RECT_CARD_KICK.x + RECT_CARD_KICK.w - 15.0,
                 RECT_CARD_KICK.y + 1.0,
                 (if hover_kick { 0.22 } else { 0.14 }) * alpha,
             );
             self.brush.SetColor(&with_alpha_mul(
                 if hover_kick {
-                    C_ROSE_GLASS_BORDER_HOV
+                    C_DANGER_GLASS_BORDER_HOV
                 } else {
-                    C_ROSE_GLASS_BORDER
+                    C_DANGER_GLASS_BORDER
                 },
                 alpha,
             ));
@@ -1274,13 +1264,13 @@ mod platform {
                     if hover_kick {
                         C_TEXT_PRIMARY
                     } else {
-                        C_ROSE_TEXT
+                        C_DANGER_TEXT
                     },
                     alpha,
                 ),
             );
 
-            // Action 2: Kick & Blocca (5m) (disconnect + 5-minute IP block)
+            // Action 2: Kick & Blocca (5m) (disconnect + 5-minute IP block, solid `#FF453A` pill)
             let block_rc = D2D_RECT_F {
                 left: RECT_CARD_KICK_BLOCK.x,
                 top: RECT_CARD_KICK_BLOCK.y,
@@ -1289,18 +1279,18 @@ mod platform {
             };
             let block_rr = D2D1_ROUNDED_RECT {
                 rect: block_rc,
-                radiusX: 9.0,
-                radiusY: 9.0,
+                radiusX: RECT_CARD_KICK_BLOCK.h * 0.5,
+                radiusY: RECT_CARD_KICK_BLOCK.h * 0.5,
             };
             let (b_top, b_bot) = if hover_kick_block {
                 (
-                    with_alpha_mul(C_CRIMSON_HOV_TOP, alpha),
-                    with_alpha_mul(C_CRIMSON_HOV_BOT, alpha),
+                    with_alpha_mul(C_DANGER_SOLID_HOV_TOP, alpha),
+                    with_alpha_mul(C_DANGER_SOLID_HOV_BOT, alpha),
                 )
             } else {
                 (
-                    with_alpha_mul(C_CRIMSON_TOP, alpha),
-                    with_alpha_mul(C_CRIMSON_BOT, alpha),
+                    with_alpha_mul(C_DANGER_SOLID_TOP, alpha),
+                    with_alpha_mul(C_DANGER_SOLID_BOT, alpha),
                 )
             };
             if let Some(grad) = vertical_gradient(&self.rt, block_rc, b_top, b_bot) {
@@ -1310,16 +1300,16 @@ mod platform {
                 self.rt.FillRoundedRectangle(&block_rr, &self.brush);
             }
             self.draw_top_rim(
-                RECT_CARD_KICK_BLOCK.x + 8.0,
-                RECT_CARD_KICK_BLOCK.x + RECT_CARD_KICK_BLOCK.w - 8.0,
+                RECT_CARD_KICK_BLOCK.x + 15.0,
+                RECT_CARD_KICK_BLOCK.x + RECT_CARD_KICK_BLOCK.w - 15.0,
                 RECT_CARD_KICK_BLOCK.y + 1.0,
                 (if hover_kick_block { 0.30 } else { 0.22 }) * alpha,
             );
             self.brush.SetColor(&with_alpha_mul(
                 if hover_kick_block {
-                    C_CRIMSON_BORDER_HOV
+                    C_DANGER_SOLID_BORDER_HOV
                 } else {
-                    C_CRIMSON_BORDER
+                    C_DANGER_SOLID_BORDER
                 },
                 alpha,
             ));
@@ -1349,12 +1339,12 @@ mod platform {
             let corner_r = lerp_f32(PILL_CORNER_RADIUS_DIP, CARD_CORNER_RADIUS_DIP, args.expand_t);
             let hover_t = args.hover_t.clamp(0.0, 1.0);
             let expand_t = args.expand_t.clamp(0.0, 1.0);
-            let accent = if args.info.view_only { C_AMBER } else { C_CYAN };
             let dot_color = if args.info.view_only {
-                C_AMBER
+                C_ACCENT_SKY
             } else {
-                C_EMERALD
+                C_GREEN
             };
+            let accent = dot_color;
 
             let dpi_f = (dpi.clamp(96, 384)) as f32;
 
@@ -1372,10 +1362,10 @@ mod platform {
                 self.rt.Clear(Some(&C_TRANSPARENT));
                 self.rt.SetTransform(&SHADOW_TRANSLATE_MATRIX);
 
-                // 1. Soft external Fluent drop shadow
+                // 1. Soft external Aether drop shadow
                 self.draw_soft_shadow(surf_w, surf_h, corner_r, hover_t);
 
-                // 2. Translucent Fluent Glass body (`rgba(12, 18, 32, 0.84)`)
+                // 2. Translucent Aether Glass body (`rgba(21, 21, 24, 0.90)`)
                 let outer_rc = D2D_RECT_F {
                     left: 0.5,
                     top: 0.5,
@@ -1395,18 +1385,18 @@ mod platform {
                     self.rt.FillRoundedRectangle(&outer_rr, &self.brush);
                 }
 
-                // 3. Frosted luminosity veil (`rgba(255, 255, 255, 0.06)` -> `0.10` on hover)
-                let veil_top_a = lerp_f32(0.06, 0.10, hover_t);
-                let veil_bot_a = veil_top_a * 0.45;
+                // 3. Subtle cool Aether luminosity veil (`rgba(235, 242, 255, 0.045)` -> `0.085` on hover)
+                let veil_top_a = lerp_f32(0.045, 0.085, hover_t);
+                let veil_bot_a = veil_top_a * 0.40;
                 if let Some(veil) = vertical_gradient(
                     &self.rt,
                     outer_rc,
-                    rgba(255, 255, 255, veil_top_a),
-                    rgba(255, 255, 255, veil_bot_a),
+                    rgba(235, 242, 255, veil_top_a),
+                    rgba(235, 242, 255, veil_bot_a),
                 ) {
                     self.rt.FillRoundedRectangle(&outer_rr, &veil);
                 } else {
-                    self.brush.SetColor(&rgba(255, 255, 255, veil_top_a));
+                    self.brush.SetColor(&rgba(235, 242, 255, veil_top_a));
                     self.rt.FillRoundedRectangle(&outer_rr, &self.brush);
                 }
 
@@ -1432,17 +1422,17 @@ mod platform {
 
                 self.rt.PopAxisAlignedClip();
 
-                // 5. Luminous top-highlight (`rgba(255, 255, 255, 0.24)` -> `0.32` on hover)
+                // 5. Crisp top specular highlight (`rgba(255, 255, 255, 0.18)` -> `0.26` on hover)
                 let rim_inset = corner_r.min(surf_w * 0.35);
                 self.draw_top_rim(
                     rim_inset,
                     surf_w - rim_inset,
                     1.25,
-                    lerp_f32(0.24, 0.32, hover_t),
+                    lerp_f32(0.18, 0.26, hover_t),
                 );
 
-                // 6. Crisp 1px Fluent Glass border (`rgba(255, 255, 255, 0.16)` -> `0.24` on hover)
-                let border_a = lerp_f32(0.16, 0.24, hover_t);
+                // 6. Crisp 1px Aether Glass hairline rim (`rgba(255, 255, 255, 0.12)` -> `0.20` on hover)
+                let border_a = lerp_f32(0.12, 0.20, hover_t);
                 self.brush.SetColor(&rgba(255, 255, 255, border_a));
                 self.rt
                     .DrawRoundedRectangle(&outer_rr, &self.brush, 1.0, None);
@@ -1493,7 +1483,7 @@ mod platform {
         on_disconnect: BadgeDisconnectCallback,
     }
 
-    /// Floating topmost non-activating Fluent Glass session indicator badge for the controlled PC.
+    /// Floating topmost non-activating Aether Glass session indicator badge for the controlled PC.
     pub struct HostSessionBadgeWindow {
         hwnd: HWND,
     }

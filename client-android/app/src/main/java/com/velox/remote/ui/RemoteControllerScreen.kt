@@ -15,8 +15,10 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -44,6 +46,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -54,6 +57,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -75,6 +80,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -101,6 +107,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.velox.remote.bridge.ActiveClientSession
 import com.velox.remote.bridge.ClipboardSync
 import com.velox.remote.bridge.HostMediaState
+import com.velox.remote.bridge.VeloxPrefs
 import com.velox.remote.ffi.FfiAetherRemoteInputMode
 import com.velox.remote.ffi.FfiGamepadRumble
 import com.velox.remote.ffi.FfiGamepadState
@@ -108,6 +115,7 @@ import com.velox.remote.ffi.FfiMouseButton
 import com.velox.remote.ffi.FfiRemoteMediaAction
 import com.velox.remote.ffi.FfiRemotePowerAction
 import com.velox.remote.ffi.GamepadRumbleCallback
+import com.velox.remote.i18n.I18n
 import com.velox.remote.i18n.tr
 import com.velox.remote.i18n.trf
 import com.velox.remote.input.GamepadController
@@ -147,6 +155,74 @@ private val XBOX_RED = Color(0xFFEF4444)
 private val XBOX_BLUE = Color(0xFF3B82F6)
 private val XBOX_YELLOW = Color(0xFFEAB308)
 
+private enum class RemoteControllerTab {
+    TOUCHPAD,
+    REMOTE_MEDIA,
+    GAMEPAD,
+    DECK,
+}
+
+private data class DeckActionPreset(
+    val id: String,
+    val defaultLabelIt: String,
+    val defaultLabelEn: String,
+    val shortcutHint: String,
+    val glyph: String,
+    val requiresTwoTapConfirm: Boolean = false,
+    val isDanger: Boolean = false,
+) {
+    fun localizedLabel(): String = if (I18n.isEnglish) defaultLabelEn else defaultLabelIt
+}
+
+private val DECK_PRESET_CATALOG: List<DeckActionPreset> = listOf(
+    DeckActionPreset("copy", "Copia", "Copy", "Ctrl+C", "⧉"),
+    DeckActionPreset("paste", "Incolla", "Paste", "Ctrl+V", "📋"),
+    DeckActionPreset("undo", "Annulla", "Undo", "Ctrl+Z", "↶"),
+    DeckActionPreset("screenshot", "Screenshot", "Screenshot", "Win+Shift+S", "✂"),
+    DeckActionPreset("desktop", "Desktop", "Desktop", "Win+D", "▣"),
+    DeckActionPreset("task_mgr", "Task Mgr", "Task Mgr", "Ctrl+Shift+Esc", "⚙"),
+    DeckActionPreset("alt_tab", "Alt+Tab", "Alt+Tab", "Alt+Tab", "⇄"),
+    DeckActionPreset("new_tab", "Nuova Tab", "New Tab", "Ctrl+T", "+"),
+    DeckActionPreset("play_pause", "Play / Pausa", "Play / Pause", "Media", "⏯"),
+    DeckActionPreset("mute_pc", "Muto PC", "Mute PC", "Volume", "🔇"),
+    DeckActionPreset("lock_pc", "Blocca PC", "Lock PC", "Lock", "🔒"),
+    DeckActionPreset(
+        id = "sleep_pc",
+        defaultLabelIt = "Sospendi PC",
+        defaultLabelEn = "Sleep PC",
+        shortcutHint = "Sleep",
+        glyph = "☾",
+        requiresTwoTapConfirm = true,
+        isDanger = true,
+    ),
+    DeckActionPreset("cut", "Taglia", "Cut", "Ctrl+X", "✂"),
+    DeckActionPreset("select_all", "Seleziona tutto", "Select All", "Ctrl+A", "☑"),
+    DeckActionPreset("save", "Salva", "Save", "Ctrl+S", "💾"),
+    DeckActionPreset("find", "Cerca", "Find", "Ctrl+F", "⌕"),
+    DeckActionPreset("close_tab", "Chiudi Tab", "Close Tab", "Ctrl+W", "✕"),
+    DeckActionPreset("refresh", "Aggiorna", "Refresh", "F5", "↻"),
+    DeckActionPreset("media_prev", "Precedente", "Previous", "Media", "⏮"),
+    DeckActionPreset("media_next", "Successiva", "Next", "Media", "⏭"),
+)
+
+private val DEFAULT_DECK_SLOT_ACTION_IDS: List<String> = listOf(
+    "copy",
+    "paste",
+    "undo",
+    "screenshot",
+    "desktop",
+    "task_mgr",
+    "alt_tab",
+    "new_tab",
+    "play_pause",
+    "mute_pc",
+    "lock_pc",
+    "sleep_pc",
+)
+
+private fun findDeckPreset(actionId: String): DeckActionPreset =
+    DECK_PRESET_CATALOG.firstOrNull { it.id == actionId } ?: DECK_PRESET_CATALOG.first()
+
 /**
  * Video-less Aether / Fluent Glass remote controller screen (`0% GPU` on PC):
  * - **Touchpad**: multi-touch trackpad (1-finger move/tap, 2-finger scroll/right-click) + SX/DX + IME/Esc/Win/Appunti
@@ -170,11 +246,16 @@ fun RemoteControllerScreen(
     val haptic = LocalHapticFeedback.current
 
     val activeMode by session.remoteInputMode.collectAsState()
-    val effectiveTab = when (activeMode) {
-        FfiAetherRemoteInputMode.TOUCHPAD_ONLY -> FfiAetherRemoteInputMode.TOUCHPAD_ONLY
-        FfiAetherRemoteInputMode.REMOTE_MEDIA -> FfiAetherRemoteInputMode.REMOTE_MEDIA
-        FfiAetherRemoteInputMode.GAMEPAD_ONLY -> FfiAetherRemoteInputMode.GAMEPAD_ONLY
-        FfiAetherRemoteInputMode.FULL_STREAM -> FfiAetherRemoteInputMode.TOUCHPAD_ONLY
+    var deckSelected by remember(session) { mutableStateOf(false) }
+    val effectiveTab = if (deckSelected) {
+        RemoteControllerTab.DECK
+    } else {
+        when (activeMode) {
+            FfiAetherRemoteInputMode.TOUCHPAD_ONLY -> RemoteControllerTab.TOUCHPAD
+            FfiAetherRemoteInputMode.REMOTE_MEDIA -> RemoteControllerTab.REMOTE_MEDIA
+            FfiAetherRemoteInputMode.GAMEPAD_ONLY -> RemoteControllerTab.GAMEPAD
+            FfiAetherRemoteInputMode.FULL_STREAM -> RemoteControllerTab.TOUCHPAD
+        }
     }
     val hostMediaState by session.hostMediaState.collectAsState()
     val currentRttMs by session.currentRttMs.collectAsState()
@@ -383,15 +464,40 @@ fun RemoteControllerScreen(
                 onSelectTab = { nextTab ->
                     if (nextTab != effectiveTab) {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        if (nextTab == FfiAetherRemoteInputMode.GAMEPAD_ONLY) {
+                        if (nextTab == RemoteControllerTab.GAMEPAD || nextTab == RemoteControllerTab.DECK) {
                             showImeBar = false
                         }
-                        session.setRemoteInputMode(nextTab)
+                        when (nextTab) {
+                            RemoteControllerTab.TOUCHPAD -> {
+                                deckSelected = false
+                                session.setRemoteInputMode(FfiAetherRemoteInputMode.TOUCHPAD_ONLY)
+                            }
+
+                            RemoteControllerTab.REMOTE_MEDIA -> {
+                                deckSelected = false
+                                session.setRemoteInputMode(FfiAetherRemoteInputMode.REMOTE_MEDIA)
+                            }
+
+                            RemoteControllerTab.GAMEPAD -> {
+                                deckSelected = false
+                                session.setRemoteInputMode(FfiAetherRemoteInputMode.GAMEPAD_ONLY)
+                            }
+
+                            RemoteControllerTab.DECK -> {
+                                deckSelected = true
+                                if (activeMode == FfiAetherRemoteInputMode.GAMEPAD_ONLY ||
+                                    activeMode == FfiAetherRemoteInputMode.FULL_STREAM
+                                ) {
+                                    session.setRemoteInputMode(FfiAetherRemoteInputMode.REMOTE_MEDIA)
+                                }
+                            }
+                        }
                     }
                 },
                 onSwitchToFullStream = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     showImeBar = false
+                    deckSelected = false
                     onSwitchToFullStream()
                 },
                 onDisconnectClick = { showDisconnectConfirm = true },
@@ -403,7 +509,7 @@ fun RemoteControllerScreen(
                     .fillMaxWidth(),
             ) {
                 when (effectiveTab) {
-                    FfiAetherRemoteInputMode.TOUCHPAD_ONLY -> {
+                    RemoteControllerTab.TOUCHPAD -> {
                         TouchpadControllerTab(
                             session = session,
                             imeOpen = showImeBar,
@@ -412,7 +518,7 @@ fun RemoteControllerScreen(
                         )
                     }
 
-                    FfiAetherRemoteInputMode.REMOTE_MEDIA -> {
+                    RemoteControllerTab.REMOTE_MEDIA -> {
                         MediaRemoteControllerTab(
                             session = session,
                             hostMediaState = hostMediaState,
@@ -421,14 +527,19 @@ fun RemoteControllerScreen(
                         )
                     }
 
-                    FfiAetherRemoteInputMode.GAMEPAD_ONLY -> {
+                    RemoteControllerTab.GAMEPAD -> {
                         VirtualGamepadControllerTab(
                             session = session,
                             lifecycleOwner = lifecycleOwner,
                         )
                     }
 
-                    FfiAetherRemoteInputMode.FULL_STREAM -> Unit
+                    RemoteControllerTab.DECK -> {
+                        DeckControllerTab(
+                            session = session,
+                            hostMediaState = hostMediaState,
+                        )
+                    }
                 }
             }
         }
@@ -583,9 +694,9 @@ fun RemoteControllerScreen(
 
 @Composable
 private fun RemoteControllerTopBar(
-    activeTab: FfiAetherRemoteInputMode,
+    activeTab: RemoteControllerTab,
     rttMs: Int,
-    onSelectTab: (FfiAetherRemoteInputMode) -> Unit,
+    onSelectTab: (RemoteControllerTab) -> Unit,
     onSwitchToFullStream: () -> Unit,
     onDisconnectClick: () -> Unit,
 ) {
@@ -607,18 +718,23 @@ private fun RemoteControllerTopBar(
         ) {
             ModeSwitcherPill(
                 label = tr("Touchpad"),
-                selected = activeTab == FfiAetherRemoteInputMode.TOUCHPAD_ONLY,
-                onClick = { onSelectTab(FfiAetherRemoteInputMode.TOUCHPAD_ONLY) },
+                selected = activeTab == RemoteControllerTab.TOUCHPAD,
+                onClick = { onSelectTab(RemoteControllerTab.TOUCHPAD) },
             )
             ModeSwitcherPill(
                 label = tr("Telecomando"),
-                selected = activeTab == FfiAetherRemoteInputMode.REMOTE_MEDIA,
-                onClick = { onSelectTab(FfiAetherRemoteInputMode.REMOTE_MEDIA) },
+                selected = activeTab == RemoteControllerTab.REMOTE_MEDIA,
+                onClick = { onSelectTab(RemoteControllerTab.REMOTE_MEDIA) },
             )
             ModeSwitcherPill(
                 label = tr("Gamepad"),
-                selected = activeTab == FfiAetherRemoteInputMode.GAMEPAD_ONLY,
-                onClick = { onSelectTab(FfiAetherRemoteInputMode.GAMEPAD_ONLY) },
+                selected = activeTab == RemoteControllerTab.GAMEPAD,
+                onClick = { onSelectTab(RemoteControllerTab.GAMEPAD) },
+            )
+            ModeSwitcherPill(
+                label = tr("Deck"),
+                selected = activeTab == RemoteControllerTab.DECK,
+                onClick = { onSelectTab(RemoteControllerTab.DECK) },
             )
 
             Spacer(modifier = Modifier.width(2.dp))
@@ -1799,11 +1915,704 @@ private fun VirtualGamepadControllerTab(
     }
 }
 
+private fun executeDeckPreset(
+    presetId: String,
+    session: ActiveClientSession,
+    hostMediaState: HostMediaState,
+) {
+    when (presetId) {
+        "copy" -> KeyMapper.sendCombo(session.handle, KeyMapper.LCTRL, KeyMapper.C)
+        "paste" -> KeyMapper.sendCombo(session.handle, KeyMapper.LCTRL, KeyMapper.V)
+        "undo" -> KeyMapper.sendCombo(session.handle, KeyMapper.LCTRL, KeyMapper.Z)
+        "screenshot" -> KeyMapper.sendCombo3(
+            session.handle,
+            KeyMapper.LWIN,
+            KeyMapper.LSHIFT,
+            KeyMapper.S,
+        )
+
+        "desktop" -> KeyMapper.sendCombo(session.handle, KeyMapper.LWIN, KeyMapper.D)
+        "task_mgr" -> KeyMapper.sendCombo3(
+            session.handle,
+            KeyMapper.LCTRL,
+            KeyMapper.LSHIFT,
+            KeyMapper.ESC,
+        )
+
+        "alt_tab" -> KeyMapper.sendCombo(session.handle, KeyMapper.LALT, KeyMapper.TAB)
+        "new_tab" -> KeyMapper.sendCombo(session.handle, KeyMapper.LCTRL, KeyMapper.T)
+        "play_pause" -> session.sendMediaControlV2(
+            command = FfiRemoteMediaAction.PLAY_PAUSE,
+            volumePercent = null,
+            muted = null,
+        )
+
+        "mute_pc" -> session.sendMediaControlV2(
+            command = null,
+            volumePercent = null,
+            muted = !hostMediaState.muted,
+        )
+
+        "lock_pc" -> session.sendPowerAction(FfiRemotePowerAction.LOCK)
+        "sleep_pc" -> session.sendPowerAction(FfiRemotePowerAction.SLEEP)
+        "cut" -> KeyMapper.sendCombo(session.handle, KeyMapper.LCTRL, KeyMapper.X)
+        "select_all" -> KeyMapper.sendCombo(session.handle, KeyMapper.LCTRL, KeyMapper.A)
+        "save" -> KeyMapper.sendCombo(session.handle, KeyMapper.LCTRL, KeyMapper.S)
+        "find" -> KeyMapper.sendCombo(session.handle, KeyMapper.LCTRL, KeyMapper.F)
+        "close_tab" -> KeyMapper.sendCombo(session.handle, KeyMapper.LCTRL, KeyMapper.W)
+        "refresh" -> KeyMapper.sendTap(session.handle, KeyMapper.F5)
+        "media_prev" -> session.sendMediaControlV2(
+            command = FfiRemoteMediaAction.PREV_TRACK,
+            volumePercent = null,
+            muted = null,
+        )
+
+        "media_next" -> session.sendMediaControlV2(
+            command = FfiRemoteMediaAction.NEXT_TRACK,
+            volumePercent = null,
+            muted = null,
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun DeckControllerTab(
+    session: ActiveClientSession,
+    hostMediaState: HostMediaState,
+) {
+    val context = LocalContext.current
+    val view = LocalView.current
+    var overrides by remember(context) { mutableStateOf(VeloxPrefs.getDeckTileOverrides(context)) }
+    var armedSlotIndex by remember { mutableStateOf<Int?>(null) }
+    var editingSlotIndex by remember { mutableStateOf<Int?>(null) }
+
+    LaunchedEffect(armedSlotIndex) {
+        if (armedSlotIndex != null) {
+            delay(POWER_CONFIRM_TIMEOUT_MS)
+            armedSlotIndex = null
+        }
+    }
+
+    BackHandler(enabled = editingSlotIndex != null) {
+        editingSlotIndex = null
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val isLandscape = maxWidth > maxHeight
+            val cols = if (isLandscape) 4 else 3
+            val rows = if (isLandscape) 3 else 4
+
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = tr("Tieni premuto un tasto per personalizzarlo"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = VeloxColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (overrides.isNotEmpty()) {
+                        Surface(
+                            onClick = {
+                                VeloxPrefs.resetDeckTileOverrides(context)
+                                overrides = emptyMap()
+                                armedSlotIndex = null
+                                session.showNotice(tr("Deck ripristinato ai valori predefiniti"))
+                            },
+                            shape = AetherPillShape,
+                            color = VeloxColors.GlassBase.copy(alpha = 0.78f),
+                            border = BorderStroke(1.dp, GlassCardBorderBrush),
+                        ) {
+                            Text(
+                                text = tr("Ripristina"),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = VeloxColors.TextSecondary,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    for (r in 0 until rows) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            for (c in 0 until cols) {
+                                val slotIndex = r * cols + c
+                                val overrideEntry = overrides[slotIndex]
+                                val actionId = overrideEntry?.first
+                                    ?: DEFAULT_DECK_SLOT_ACTION_IDS[slotIndex]
+                                val preset = findDeckPreset(actionId)
+                                val displayLabel = overrideEntry?.second?.takeIf { it.isNotBlank() }
+                                    ?: preset.localizedLabel()
+                                val isArmed = armedSlotIndex == slotIndex
+                                val isMutedActive = preset.id == "mute_pc" && hostMediaState.muted
+
+                                Surface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .clip(AetherCardShape)
+                                        .combinedClickable(
+                                            onClick = {
+                                                view.performHapticFeedback(
+                                                    HapticFeedbackConstants.KEYBOARD_TAP,
+                                                )
+                                                if (preset.requiresTwoTapConfirm) {
+                                                    if (isArmed) {
+                                                        armedSlotIndex = null
+                                                        executeDeckPreset(
+                                                            preset.id,
+                                                            session,
+                                                            hostMediaState,
+                                                        )
+                                                        session.showNotice(
+                                                            trf("Eseguito: %s", displayLabel),
+                                                        )
+                                                    } else {
+                                                        armedSlotIndex = slotIndex
+                                                        session.showNotice(
+                                                            trf(
+                                                                "Tocca di nuovo %s per confermare",
+                                                                displayLabel,
+                                                            ),
+                                                        )
+                                                    }
+                                                } else {
+                                                    armedSlotIndex = null
+                                                    executeDeckPreset(
+                                                        preset.id,
+                                                        session,
+                                                        hostMediaState,
+                                                    )
+                                                    if (preset.id == "lock_pc") {
+                                                        session.showNotice(
+                                                            trf("Eseguito: %s", displayLabel),
+                                                        )
+                                                    }
+                                                }
+                                            },
+                                            onLongClick = {
+                                                view.performHapticFeedback(
+                                                    HapticFeedbackConstants.LONG_PRESS,
+                                                )
+                                                armedSlotIndex = null
+                                                editingSlotIndex = slotIndex
+                                            },
+                                        ),
+                                    shape = AetherCardShape,
+                                    color = when {
+                                        isArmed -> VeloxColors.RoseContainer.copy(alpha = 0.90f)
+                                        isMutedActive -> VeloxColors.AmberContainer.copy(alpha = 0.85f)
+                                        else -> VeloxColors.GlassBase.copy(alpha = 0.82f)
+                                    },
+                                    border = BorderStroke(
+                                        width = if (isArmed || isMutedActive) 1.4.dp else 1.dp,
+                                        brush = when {
+                                            isArmed -> Brush.linearGradient(
+                                                listOf(VeloxColors.Rose, VeloxColors.RoseBorder),
+                                            )
+                                            isMutedActive -> Brush.linearGradient(
+                                                listOf(VeloxColors.Amber, VeloxColors.AmberBorder),
+                                            )
+                                            else -> GlassCardBorderBrush
+                                        },
+                                    ),
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(FluentGlassElevatedFillBrush)
+                                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.Center,
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                    ) {
+                                        Text(
+                                            text = preset.glyph,
+                                            style = MaterialTheme.typography.titleMedium.copy(
+                                                fontWeight = FontWeight.Bold,
+                                            ),
+                                            color = when {
+                                                isArmed -> VeloxColors.RoseOnContainer
+                                                preset.isDanger -> VeloxColors.Amber
+                                                else -> VeloxColors.Cyan
+                                            },
+                                            maxLines = 1,
+                                        )
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = if (isArmed) tr("Conferma?") else displayLabel,
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            color = if (isArmed) {
+                                                VeloxColors.RoseOnContainer
+                                            } else {
+                                                VeloxColors.TextPrimary
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center,
+                                        )
+                                        Text(
+                                            text = preset.shortcutHint,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontSize = 10.sp,
+                                            ),
+                                            color = VeloxColors.TextSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val editSlot = editingSlotIndex
+        if (editSlot != null) {
+            val currentOverride = overrides[editSlot]
+            val currentActionId = currentOverride?.first ?: DEFAULT_DECK_SLOT_ACTION_IDS[editSlot]
+            val currentPreset = findDeckPreset(currentActionId)
+            val initialLabel = currentOverride?.second?.takeIf { it.isNotBlank() }
+                ?: currentPreset.localizedLabel()
+
+            DeckTileEditorOverlay(
+                slotNumber = editSlot + 1,
+                initialActionId = currentActionId,
+                initialLabel = initialLabel,
+                onSave = { selectedActionId, customLabel ->
+                    overrides = VeloxPrefs.saveDeckTileOverride(
+                        context = context,
+                        slotIndex = editSlot,
+                        actionId = selectedActionId,
+                        customLabel = customLabel,
+                    )
+                    editingSlotIndex = null
+                },
+                onDismiss = { editingSlotIndex = null },
+            )
+        }
+    }
+}
+
+@Composable
+private fun DeckTileEditorOverlay(
+    slotNumber: Int,
+    initialActionId: String,
+    initialLabel: String,
+    onSave: (actionId: String, customLabel: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var selectedActionId by remember(slotNumber, initialActionId) {
+        mutableStateOf(initialActionId)
+    }
+    var labelText by remember(slotNumber, initialLabel) { mutableStateOf(initialLabel) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.62f))
+            .padding(14.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 420.dp),
+            shape = AetherCardShape,
+            color = VeloxColors.GlassBase.copy(alpha = 0.96f),
+            border = BorderStroke(1.dp, GlassCardBorderActiveBrush),
+            shadowElevation = 14.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(FluentGlassElevatedFillBrush)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = trf("Personalizza tasto Deck #%d", slotNumber),
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = VeloxColors.TextPrimary,
+                )
+
+                OutlinedTextField(
+                    value = labelText,
+                    onValueChange = { labelText = it.take(24) },
+                    singleLine = true,
+                    label = { Text(tr("Etichetta tasto")) },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = VeloxColors.TextPrimary,
+                        unfocusedTextColor = VeloxColors.TextPrimary,
+                        focusedBorderColor = VeloxColors.Cyan,
+                        unfocusedBorderColor = VeloxColors.GlassBorderTop,
+                        focusedLabelColor = VeloxColors.Cyan,
+                        unfocusedLabelColor = VeloxColors.TextSecondary,
+                    ),
+                )
+
+                Text(
+                    text = tr("Azione predefinita"),
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = VeloxColors.TextSecondary,
+                )
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 210.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    DECK_PRESET_CATALOG.chunked(2).forEach { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            pair.forEach { preset ->
+                                val isSelected = preset.id == selectedActionId
+                                Surface(
+                                    onClick = {
+                                        val prevDefault = findDeckPreset(selectedActionId).localizedLabel()
+                                        selectedActionId = preset.id
+                                        if (labelText.isBlank() || labelText == prevDefault) {
+                                            labelText = preset.localizedLabel()
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 44.dp),
+                                    shape = AetherPillShape,
+                                    color = if (isSelected) {
+                                        AetherActivePillFill
+                                    } else {
+                                        VeloxColors.GlassBase.copy(alpha = 0.72f)
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isSelected) {
+                                            AetherActivePillBorder
+                                        } else {
+                                            VeloxColors.GlassBorderMid
+                                        },
+                                    ),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = preset.glyph,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = VeloxColors.Cyan,
+                                        )
+                                        Text(
+                                            text = preset.localizedLabel(),
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = if (isSelected) {
+                                                    FontWeight.Bold
+                                                } else {
+                                                    FontWeight.Medium
+                                                },
+                                            ),
+                                            color = if (isSelected) {
+                                                VeloxColors.CyanOnContainer
+                                            } else {
+                                                VeloxColors.TextPrimary
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                            }
+                            if (pair.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 46.dp),
+                        shape = AetherPillShape,
+                        border = BorderStroke(1.dp, GlassCardBorderBrush),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = VeloxColors.GlassBase.copy(alpha = 0.70f),
+                            contentColor = VeloxColors.TextPrimary,
+                        ),
+                    ) {
+                        Text(tr("Annulla"), maxLines = 1)
+                    }
+                    Button(
+                        onClick = {
+                            val chosenPreset = findDeckPreset(selectedActionId)
+                            val finalLabel = labelText.trim().ifEmpty {
+                                chosenPreset.localizedLabel()
+                            }
+                            onSave(selectedActionId, finalLabel)
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 46.dp),
+                        shape = AetherPillShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VeloxColors.Cyan,
+                            contentColor = VeloxColors.CyanDeep,
+                        ),
+                    ) {
+                        Text(tr("Salva"), maxLines = 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Semi-transparent Aether Glass Xbox 360 virtual controller overlaid directly over the live PC
+ * video stream on [StreamScreen]. Reuses the exact `0x47` `sendGamepadState` channel and guarantees
+ * neutral reset on toggle OFF, `ON_PAUSE`, `ON_STOP`, or dispose.
+ */
+@Composable
+internal fun StreamGamepadOverlay(
+    session: ActiveClientSession,
+    lifecycleOwner: androidx.lifecycle.LifecycleOwner,
+    modifier: Modifier = Modifier,
+) {
+    val stateHolder = remember(session) { VirtualGamepadStateHolder(session) }
+
+    DisposableEffect(stateHolder, lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                stateHolder.resetToNeutral()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            stateHolder.resetToNeutral()
+        }
+    }
+
+    val safeInsets = WindowInsets.displayCutout
+        .union(WindowInsets.safeDrawing)
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxSize()
+            .windowInsetsPadding(safeInsets)
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+    ) {
+        val isCompactWidth = maxWidth < 460.dp
+        val stickSize = if (isCompactWidth) 96.dp else 112.dp
+        val faceBtnSize = if (isCompactWidth) 42.dp else 46.dp
+
+        // Top-left shoulder corner: LT + LB
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(top = 34.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            GamepadTriggerButton(
+                label = "LT",
+                onPressedChange = { stateHolder.setTrigger(isLeft = true, pressed = it) },
+                modifier = Modifier.width(56.dp),
+                overlayAlpha = 0.56f,
+            )
+            GamepadBitButton(
+                label = "LB",
+                bit = GamepadController.XINPUT_LEFT_SHOULDER,
+                stateHolder = stateHolder,
+                modifier = Modifier.width(56.dp),
+                overlayAlpha = 0.56f,
+            )
+        }
+
+        // Top-right shoulder corner: RB + RT
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 34.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            GamepadBitButton(
+                label = "RB",
+                bit = GamepadController.XINPUT_RIGHT_SHOULDER,
+                stateHolder = stateHolder,
+                modifier = Modifier.width(56.dp),
+                overlayAlpha = 0.56f,
+            )
+            GamepadTriggerButton(
+                label = "RT",
+                onPressedChange = { stateHolder.setTrigger(isLeft = false, pressed = it) },
+                modifier = Modifier.width(56.dp),
+                overlayAlpha = 0.56f,
+            )
+        }
+
+        // Bottom-left cluster: Left Analog Stick + D-Pad
+        if (isCompactWidth) {
+            Column(
+                modifier = Modifier.align(Alignment.BottomStart),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalAlignment = Alignment.Start,
+            ) {
+                GamepadDpadCluster(
+                    stateHolder = stateHolder,
+                    buttonSize = 38.dp,
+                    overlayAlpha = 0.56f,
+                )
+                AnalogThumbStick(
+                    label = "LS",
+                    size = stickSize,
+                    onStickChanged = { x, y ->
+                        stateHolder.setStick(isLeft = true, xNorm = x, yNormScreen = y)
+                    },
+                    overlayAlpha = 0.56f,
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier.align(Alignment.BottomStart),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                AnalogThumbStick(
+                    label = "LS",
+                    size = stickSize,
+                    onStickChanged = { x, y ->
+                        stateHolder.setStick(isLeft = true, xNorm = x, yNormScreen = y)
+                    },
+                    overlayAlpha = 0.56f,
+                )
+                GamepadDpadCluster(
+                    stateHolder = stateHolder,
+                    buttonSize = 40.dp,
+                    overlayAlpha = 0.56f,
+                )
+            }
+        }
+
+        // Bottom-center: compact Back / Start pills
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            GamepadBitButton(
+                label = tr("Back"),
+                bit = GamepadController.XINPUT_BACK,
+                stateHolder = stateHolder,
+                compact = true,
+                modifier = Modifier.width(64.dp),
+                overlayAlpha = 0.54f,
+            )
+            GamepadBitButton(
+                label = tr("Start"),
+                bit = GamepadController.XINPUT_START,
+                stateHolder = stateHolder,
+                compact = true,
+                modifier = Modifier.width(64.dp),
+                overlayAlpha = 0.54f,
+            )
+        }
+
+        // Bottom-right cluster: Right Analog Stick + ABXY
+        if (isCompactWidth) {
+            Column(
+                modifier = Modifier.align(Alignment.BottomEnd),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalAlignment = Alignment.End,
+            ) {
+                GamepadAbxyCluster(
+                    stateHolder = stateHolder,
+                    buttonSize = faceBtnSize,
+                    overlayAlpha = 0.56f,
+                )
+                AnalogThumbStick(
+                    label = "RS",
+                    size = stickSize,
+                    onStickChanged = { x, y ->
+                        stateHolder.setStick(isLeft = false, xNorm = x, yNormScreen = y)
+                    },
+                    overlayAlpha = 0.56f,
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier.align(Alignment.BottomEnd),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                AnalogThumbStick(
+                    label = "RS",
+                    size = stickSize,
+                    onStickChanged = { x, y ->
+                        stateHolder.setStick(isLeft = false, xNorm = x, yNormScreen = y)
+                    },
+                    overlayAlpha = 0.56f,
+                )
+                GamepadAbxyCluster(
+                    stateHolder = stateHolder,
+                    buttonSize = faceBtnSize,
+                    overlayAlpha = 0.56f,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun AnalogThumbStick(
     label: String,
     size: Dp,
     onStickChanged: (xNorm: Float, yNormScreen: Float) -> Unit,
+    overlayAlpha: Float = 0.84f,
 ) {
     val view = LocalView.current
     val density = LocalDensity.current
@@ -1823,7 +2632,7 @@ private fun AnalogThumbStick(
         modifier = Modifier
             .size(size)
             .clip(CircleShape)
-            .background(VeloxColors.GlassBase.copy(alpha = 0.84f))
+            .background(VeloxColors.GlassBase.copy(alpha = overlayAlpha))
             .border(
                 width = if (active) 1.5.dp else 1.dp,
                 brush = if (active) GlassCardBorderActiveBrush else GlassCardBorderBrush,
@@ -1914,8 +2723,12 @@ private fun AnalogThumbStick(
 }
 
 @Composable
-private fun GamepadDpadCluster(stateHolder: VirtualGamepadStateHolder) {
-    val btnSize = 44.dp
+private fun GamepadDpadCluster(
+    stateHolder: VirtualGamepadStateHolder,
+    buttonSize: Dp = 44.dp,
+    overlayAlpha: Float = 0.84f,
+) {
+    val btnSize = buttonSize
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1926,6 +2739,7 @@ private fun GamepadDpadCluster(stateHolder: VirtualGamepadStateHolder) {
             stateHolder = stateHolder,
             compact = true,
             modifier = Modifier.size(btnSize),
+            overlayAlpha = overlayAlpha,
         )
         Row(
             horizontalArrangement = Arrangement.spacedBy(btnSize - 4.dp),
@@ -1937,6 +2751,7 @@ private fun GamepadDpadCluster(stateHolder: VirtualGamepadStateHolder) {
                 stateHolder = stateHolder,
                 compact = true,
                 modifier = Modifier.size(btnSize),
+                overlayAlpha = overlayAlpha,
             )
             GamepadBitButton(
                 label = "▶",
@@ -1944,6 +2759,7 @@ private fun GamepadDpadCluster(stateHolder: VirtualGamepadStateHolder) {
                 stateHolder = stateHolder,
                 compact = true,
                 modifier = Modifier.size(btnSize),
+                overlayAlpha = overlayAlpha,
             )
         }
         GamepadBitButton(
@@ -1952,6 +2768,7 @@ private fun GamepadDpadCluster(stateHolder: VirtualGamepadStateHolder) {
             stateHolder = stateHolder,
             compact = true,
             modifier = Modifier.size(btnSize),
+            overlayAlpha = overlayAlpha,
         )
     }
 }
@@ -1960,6 +2777,7 @@ private fun GamepadDpadCluster(stateHolder: VirtualGamepadStateHolder) {
 private fun GamepadAbxyCluster(
     stateHolder: VirtualGamepadStateHolder,
     buttonSize: Dp,
+    overlayAlpha: Float = 0.84f,
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1971,6 +2789,7 @@ private fun GamepadAbxyCluster(
             bit = GamepadController.XINPUT_Y,
             stateHolder = stateHolder,
             size = buttonSize,
+            overlayAlpha = overlayAlpha,
         )
         Row(
             horizontalArrangement = Arrangement.spacedBy(buttonSize - 6.dp),
@@ -1982,6 +2801,7 @@ private fun GamepadAbxyCluster(
                 bit = GamepadController.XINPUT_X,
                 stateHolder = stateHolder,
                 size = buttonSize,
+                overlayAlpha = overlayAlpha,
             )
             XboxFaceButton(
                 letter = "B",
@@ -1989,6 +2809,7 @@ private fun GamepadAbxyCluster(
                 bit = GamepadController.XINPUT_B,
                 stateHolder = stateHolder,
                 size = buttonSize,
+                overlayAlpha = overlayAlpha,
             )
         }
         XboxFaceButton(
@@ -1997,6 +2818,7 @@ private fun GamepadAbxyCluster(
             bit = GamepadController.XINPUT_A,
             stateHolder = stateHolder,
             size = buttonSize,
+            overlayAlpha = overlayAlpha,
         )
     }
 }
@@ -2008,6 +2830,7 @@ private fun XboxFaceButton(
     bit: Int,
     stateHolder: VirtualGamepadStateHolder,
     size: Dp,
+    overlayAlpha: Float = 0.84f,
 ) {
     val view = LocalView.current
     var pressed by remember { mutableStateOf(false) }
@@ -2021,8 +2844,28 @@ private fun XboxFaceButton(
         }
     }
 
+    val isBrightAccent = accent == XBOX_YELLOW || accent == XBOX_GREEN
+    val idleAlpha = (0.22f * (overlayAlpha / 0.84f)).coerceIn(0.14f, 0.30f)
+    val idleFill = if (overlayAlpha < 0.75f) {
+        val overlayBase = VeloxColors.GlassBase.copy(
+            alpha = (overlayAlpha + 0.16f).coerceAtMost(0.88f),
+        )
+        accent.copy(alpha = idleAlpha).compositeOver(overlayBase)
+    } else {
+        accent.copy(alpha = idleAlpha)
+    }
+    val pressedFill = if (isBrightAccent) {
+        accent.copy(alpha = 0.94f)
+    } else {
+        accent.copy(alpha = 0.84f).compositeOver(Color(0xFF0B0E14))
+    }
+    val labelColor = if (pressed) {
+        if (isBrightAccent) Color(0xFF0B0E14) else Color.White
+    } else {
+        VeloxColors.TextPrimary
+    }
     val bg by animateColorAsState(
-        targetValue = if (pressed) accent.copy(alpha = 0.90f) else accent.copy(alpha = 0.22f),
+        targetValue = if (pressed) pressedFill else idleFill,
         animationSpec = tween(70),
         label = "xbox_face_$letter",
     )
@@ -2047,13 +2890,22 @@ private fun XboxFaceButton(
             },
         shape = CircleShape,
         color = bg,
-        border = BorderStroke(1.5.dp, accent.copy(alpha = if (pressed) 1f else 0.72f)),
+        border = BorderStroke(
+            1.5.dp,
+            accent.copy(
+                alpha = when {
+                    pressed -> 1f
+                    overlayAlpha < 0.75f -> 0.86f
+                    else -> 0.72f
+                },
+            ),
+        ),
     ) {
         Box(contentAlignment = Alignment.Center) {
             Text(
                 text = letter,
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
-                color = if (pressed) VeloxColors.CyanDeep else VeloxColors.TextPrimary,
+                color = labelColor,
             )
         }
     }
@@ -2066,6 +2918,7 @@ private fun GamepadBitButton(
     stateHolder: VirtualGamepadStateHolder,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
+    overlayAlpha: Float = 0.84f,
 ) {
     val view = LocalView.current
     var pressed by remember { mutableStateOf(false) }
@@ -2080,7 +2933,7 @@ private fun GamepadBitButton(
     }
 
     val bg by animateColorAsState(
-        targetValue = if (pressed) VeloxColors.CyanContainer else VeloxColors.GlassBase.copy(alpha = 0.84f),
+        targetValue = if (pressed) VeloxColors.CyanContainer else VeloxColors.GlassBase.copy(alpha = overlayAlpha),
         animationSpec = tween(70),
         label = "gp_btn_$label",
     )
@@ -2130,6 +2983,7 @@ private fun GamepadTriggerButton(
     label: String,
     onPressedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    overlayAlpha: Float = 0.84f,
 ) {
     val view = LocalView.current
     var pressed by remember { mutableStateOf(false) }
@@ -2145,7 +2999,7 @@ private fun GamepadTriggerButton(
     }
 
     val bg by animateColorAsState(
-        targetValue = if (pressed) VeloxColors.Cyan.copy(alpha = 0.28f) else VeloxColors.GlassBase.copy(alpha = 0.84f),
+        targetValue = if (pressed) VeloxColors.Cyan.copy(alpha = 0.28f) else VeloxColors.GlassBase.copy(alpha = overlayAlpha),
         animationSpec = tween(70),
         label = "gp_trig_$label",
     )

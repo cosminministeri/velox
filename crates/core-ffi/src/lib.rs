@@ -44,14 +44,16 @@ use velox_core::nat::{
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler};
 use velox_core::protocol::{
-    validate_safe_http_url, AetherClipboardPayload, AetherDeviceTelemetry,
-    AetherFileTransferAction, AetherFileTransferControl, AetherMediaControl,
-    AetherMediaPlaybackState, AetherNetworkKind, AetherNotificationAction,
-    AetherNotificationBridge, AetherRemoteInputControl, AetherRemoteInputMode,
-    AetherRezumeHandoff, AetherRezumeKind, AndroidAction, ChromaMode, ClipboardPayload, CodecId,
-    ControlMessage, CursorShapeData, DeviceCapabilities, GamepadState, InputEvent, MediaKind,
-    MouseButton, PlatformKind, RemoteMediaAction, RemotePowerAction, SystemCommand, TouchPhase,
-    AETHER_CONTROL_SCHEMA_VERSION, HOST_VOLUME_KEEP_LEVEL,
+    validate_safe_http_url, AetherCallState, AetherClipboardPayload, AetherContactEntry,
+    AetherDeviceTelemetry, AetherDropKind, AetherDropMessage, AetherFileTransferAction,
+    AetherFileTransferControl, AetherMediaControl, AetherMediaPlaybackState, AetherNetworkKind,
+    AetherNotificationAction, AetherNotificationBridge, AetherPhoneAction, AetherPhoneControl,
+    AetherPhoneData, AetherPhoneDataPayload, AetherPhotoItem, AetherRemoteCaptureMode,
+    AetherRemoteInputControl, AetherRemoteInputMode, AetherRezumeHandoff, AetherRezumeKind,
+    AetherRingerMode, AetherSmsMessage, AetherSmsThread, AndroidAction, ChromaMode,
+    ClipboardPayload, CodecId, ControlMessage, CursorShapeData, DeviceCapabilities, GamepadState,
+    InputEvent, MediaKind, MouseButton, PlatformKind, RemoteMediaAction, RemotePowerAction,
+    SystemCommand, TouchPhase, AETHER_CONTROL_SCHEMA_VERSION, HOST_VOLUME_KEEP_LEVEL,
 };
 use velox_core::qr::parse_velox_qr_uri;
 use velox_core::security::{
@@ -63,7 +65,9 @@ use velox_core::transport::{
     ClientEvent, FriendRequestDecision, HostAuthDecision, HostEvent, HostSessionConfig,
     OutgoingFriendRequest, QuicClientSession, QuicHostServer, RELAY_TOKEN_LEN,
 };
-use velox_core::wol::{normalize_mac_address, send_wake_on_lan};
+use velox_core::wol::{
+    normalize_mac_address, send_wake_on_lan, send_wake_on_lan_on_interfaces, WolLanInterface,
+};
 use velox_core::{CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD, PROTOCOL_VERSION};
 use velox_signaling::client::{lookup_peer_by_tag, punch_and_lookup_by_tag_on_socket};
 use velox_signaling::protocol::validate_user_tag as validate_signaling_user_tag;
@@ -98,6 +102,14 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+#[derive(Clone)]
+struct HostWolInfoPayload {
+    mac_address: String,
+    lan_ip: Option<String>,
+}
+
+type HostWolInfoSlot = Arc<Mutex<CallbackSlot<HostWolInfoPayload, dyn HostWolInfoCallback>>>;
+
 enum ClientCallbackMsg {
     VideoFrame(FfiVideoFrame),
     AudioOpus(Vec<u8>),
@@ -123,6 +135,13 @@ enum ClientCallbackMsg {
     RemoteInputV2(FfiAetherRemoteInputControl),
     RezumeV2(FfiAetherRezumeHandoff),
     NotificationV2(FfiAetherNotificationBridge),
+    DropV2(FfiAetherDropMessage),
+    PhoneControlV2(FfiAetherPhoneControl),
+    PhoneDataV2(FfiAetherPhoneData),
+    HostWolInfo {
+        mac_address: String,
+        lan_ip: Option<String>,
+    },
     Disconnected(String),
 }
 
@@ -1054,6 +1073,708 @@ impl From<FfiAetherNotificationBridge> for AetherNotificationBridge {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAetherDropKind {
+    Text,
+    Link,
+    FileNotice,
+    ImageNotice,
+}
+
+impl From<AetherDropKind> for FfiAetherDropKind {
+    fn from(value: AetherDropKind) -> Self {
+        match value {
+            AetherDropKind::Text => Self::Text,
+            AetherDropKind::Link => Self::Link,
+            AetherDropKind::FileNotice => Self::FileNotice,
+            AetherDropKind::ImageNotice => Self::ImageNotice,
+        }
+    }
+}
+
+impl From<FfiAetherDropKind> for AetherDropKind {
+    fn from(value: FfiAetherDropKind) -> Self {
+        match value {
+            FfiAetherDropKind::Text => Self::Text,
+            FfiAetherDropKind::Link => Self::Link,
+            FfiAetherDropKind::FileNotice => Self::FileNotice,
+            FfiAetherDropKind::ImageNotice => Self::ImageNotice,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAetherDropMessage {
+    pub schema_version: u8,
+    pub message_id: String,
+    pub sender_device: String,
+    pub target_device: Option<String>,
+    pub kind: FfiAetherDropKind,
+    pub text: String,
+    pub file_name: Option<String>,
+    pub file_size: Option<u64>,
+    pub sha256_hex: Option<String>,
+    pub timestamp_unix: u64,
+}
+
+impl From<AetherDropMessage> for FfiAetherDropMessage {
+    fn from(value: AetherDropMessage) -> Self {
+        Self {
+            schema_version: value.schema_version,
+            message_id: value.message_id,
+            sender_device: value.sender_device,
+            target_device: value.target_device,
+            kind: value.kind.into(),
+            text: value.text,
+            file_name: value.file_name,
+            file_size: value.file_size,
+            sha256_hex: value.sha256_hex,
+            timestamp_unix: value.timestamp_unix,
+        }
+    }
+}
+
+impl From<FfiAetherDropMessage> for AetherDropMessage {
+    fn from(value: FfiAetherDropMessage) -> Self {
+        Self {
+            schema_version: value.schema_version,
+            message_id: value.message_id,
+            sender_device: value.sender_device,
+            target_device: value.target_device,
+            kind: value.kind.into(),
+            text: value.text,
+            file_name: value.file_name,
+            file_size: value.file_size,
+            sha256_hex: value.sha256_hex,
+            timestamp_unix: value.timestamp_unix,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAetherRingerMode {
+    Normal,
+    Vibrate,
+    Silent,
+}
+
+impl From<AetherRingerMode> for FfiAetherRingerMode {
+    fn from(value: AetherRingerMode) -> Self {
+        match value {
+            AetherRingerMode::Normal => Self::Normal,
+            AetherRingerMode::Vibrate => Self::Vibrate,
+            AetherRingerMode::Silent => Self::Silent,
+        }
+    }
+}
+
+impl From<FfiAetherRingerMode> for AetherRingerMode {
+    fn from(value: FfiAetherRingerMode) -> Self {
+        match value {
+            FfiAetherRingerMode::Normal => Self::Normal,
+            FfiAetherRingerMode::Vibrate => Self::Vibrate,
+            FfiAetherRingerMode::Silent => Self::Silent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAetherCallState {
+    Idle,
+    Ringing,
+    Offhook,
+}
+
+impl From<AetherCallState> for FfiAetherCallState {
+    fn from(value: AetherCallState) -> Self {
+        match value {
+            AetherCallState::Idle => Self::Idle,
+            AetherCallState::Ringing => Self::Ringing,
+            AetherCallState::Offhook => Self::Offhook,
+        }
+    }
+}
+
+impl From<FfiAetherCallState> for AetherCallState {
+    fn from(value: FfiAetherCallState) -> Self {
+        match value {
+            FfiAetherCallState::Idle => Self::Idle,
+            FfiAetherCallState::Ringing => Self::Ringing,
+            FfiAetherCallState::Offhook => Self::Offhook,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAetherPhoneActionKind {
+    RequestState,
+    RingPhone,
+    StopRing,
+    SetDnd,
+    SetTorch,
+    SetRingerMode,
+    SetMediaVolume,
+    FollowDndSync,
+    StateReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAetherPhoneControl {
+    pub schema_version: u8,
+    pub action_kind: FfiAetherPhoneActionKind,
+    pub enabled: bool,
+    pub ringer_mode: FfiAetherRingerMode,
+    pub media_volume_pct: u8,
+    pub call_state: FfiAetherCallState,
+    pub caller_label: Option<String>,
+    pub dnd_enabled: bool,
+    pub torch_on: bool,
+    pub battery_pct: Option<u8>,
+    pub charging: bool,
+    pub storage_used_gb: Option<u16>,
+    pub storage_total_gb: Option<u16>,
+    pub network_label: Option<String>,
+    pub timestamp_unix: u64,
+}
+
+impl From<AetherPhoneControl> for FfiAetherPhoneControl {
+    fn from(value: AetherPhoneControl) -> Self {
+        let mut out = Self {
+            schema_version: value.schema_version,
+            action_kind: FfiAetherPhoneActionKind::RequestState,
+            enabled: false,
+            ringer_mode: FfiAetherRingerMode::Normal,
+            media_volume_pct: 0,
+            call_state: FfiAetherCallState::Idle,
+            caller_label: None,
+            dnd_enabled: false,
+            torch_on: false,
+            battery_pct: None,
+            charging: false,
+            storage_used_gb: None,
+            storage_total_gb: None,
+            network_label: None,
+            timestamp_unix: value.timestamp_unix,
+        };
+        match value.action {
+            AetherPhoneAction::RequestState => {
+                out.action_kind = FfiAetherPhoneActionKind::RequestState;
+            }
+            AetherPhoneAction::RingPhone => {
+                out.action_kind = FfiAetherPhoneActionKind::RingPhone;
+            }
+            AetherPhoneAction::StopRing => {
+                out.action_kind = FfiAetherPhoneActionKind::StopRing;
+            }
+            AetherPhoneAction::SetDnd { enabled } => {
+                out.action_kind = FfiAetherPhoneActionKind::SetDnd;
+                out.enabled = enabled;
+            }
+            AetherPhoneAction::SetTorch { enabled } => {
+                out.action_kind = FfiAetherPhoneActionKind::SetTorch;
+                out.enabled = enabled;
+            }
+            AetherPhoneAction::SetRingerMode { mode } => {
+                out.action_kind = FfiAetherPhoneActionKind::SetRingerMode;
+                out.ringer_mode = mode.into();
+            }
+            AetherPhoneAction::SetMediaVolume { level_pct } => {
+                out.action_kind = FfiAetherPhoneActionKind::SetMediaVolume;
+                out.media_volume_pct = level_pct;
+            }
+            AetherPhoneAction::FollowDndSync { enabled } => {
+                out.action_kind = FfiAetherPhoneActionKind::FollowDndSync;
+                out.enabled = enabled;
+            }
+            AetherPhoneAction::StateReport {
+                dnd_enabled,
+                torch_on,
+                ringer_mode,
+                media_volume_pct,
+                call_state,
+                caller_label,
+                battery_pct,
+                charging,
+                storage_used_gb,
+                storage_total_gb,
+                network_label,
+            } => {
+                out.action_kind = FfiAetherPhoneActionKind::StateReport;
+                out.dnd_enabled = dnd_enabled;
+                out.torch_on = torch_on;
+                out.ringer_mode = ringer_mode.into();
+                out.media_volume_pct = media_volume_pct;
+                out.call_state = call_state.into();
+                out.caller_label = caller_label;
+                out.battery_pct = battery_pct;
+                out.charging = charging;
+                out.storage_used_gb = storage_used_gb;
+                out.storage_total_gb = storage_total_gb;
+                out.network_label = network_label;
+            }
+        }
+        out
+    }
+}
+
+impl From<FfiAetherPhoneControl> for AetherPhoneControl {
+    fn from(value: FfiAetherPhoneControl) -> Self {
+        let action = match value.action_kind {
+            FfiAetherPhoneActionKind::RequestState => AetherPhoneAction::RequestState,
+            FfiAetherPhoneActionKind::RingPhone => AetherPhoneAction::RingPhone,
+            FfiAetherPhoneActionKind::StopRing => AetherPhoneAction::StopRing,
+            FfiAetherPhoneActionKind::SetDnd => AetherPhoneAction::SetDnd {
+                enabled: value.enabled,
+            },
+            FfiAetherPhoneActionKind::SetTorch => AetherPhoneAction::SetTorch {
+                enabled: value.enabled,
+            },
+            FfiAetherPhoneActionKind::SetRingerMode => AetherPhoneAction::SetRingerMode {
+                mode: value.ringer_mode.into(),
+            },
+            FfiAetherPhoneActionKind::SetMediaVolume => AetherPhoneAction::SetMediaVolume {
+                level_pct: value.media_volume_pct,
+            },
+            FfiAetherPhoneActionKind::FollowDndSync => AetherPhoneAction::FollowDndSync {
+                enabled: value.enabled,
+            },
+            FfiAetherPhoneActionKind::StateReport => AetherPhoneAction::StateReport {
+                dnd_enabled: value.dnd_enabled,
+                torch_on: value.torch_on,
+                ringer_mode: value.ringer_mode.into(),
+                media_volume_pct: value.media_volume_pct,
+                call_state: value.call_state.into(),
+                caller_label: value.caller_label,
+                battery_pct: value.battery_pct,
+                charging: value.charging,
+                storage_used_gb: value.storage_used_gb,
+                storage_total_gb: value.storage_total_gb,
+                network_label: value.network_label,
+            },
+        };
+        Self {
+            schema_version: value.schema_version,
+            action,
+            timestamp_unix: value.timestamp_unix,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAetherSmsMessage {
+    pub id: String,
+    pub address: String,
+    pub contact_name: Option<String>,
+    pub body: String,
+    pub incoming: bool,
+    pub timestamp_unix: u64,
+}
+
+impl From<AetherSmsMessage> for FfiAetherSmsMessage {
+    fn from(value: AetherSmsMessage) -> Self {
+        Self {
+            id: value.id,
+            address: value.address,
+            contact_name: value.contact_name,
+            body: value.body,
+            incoming: value.incoming,
+            timestamp_unix: value.timestamp_unix,
+        }
+    }
+}
+
+impl From<FfiAetherSmsMessage> for AetherSmsMessage {
+    fn from(value: FfiAetherSmsMessage) -> Self {
+        Self {
+            id: value.id,
+            address: value.address,
+            contact_name: value.contact_name,
+            body: value.body,
+            incoming: value.incoming,
+            timestamp_unix: value.timestamp_unix,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAetherSmsThread {
+    pub thread_id: String,
+    pub address: String,
+    pub contact_name: Option<String>,
+    pub snippet: String,
+    pub unread_count: u16,
+    pub timestamp_unix: u64,
+    pub messages: Vec<FfiAetherSmsMessage>,
+}
+
+impl From<AetherSmsThread> for FfiAetherSmsThread {
+    fn from(value: AetherSmsThread) -> Self {
+        Self {
+            thread_id: value.thread_id,
+            address: value.address,
+            contact_name: value.contact_name,
+            snippet: value.snippet,
+            unread_count: value.unread_count,
+            timestamp_unix: value.timestamp_unix,
+            messages: value.messages.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<FfiAetherSmsThread> for AetherSmsThread {
+    fn from(value: FfiAetherSmsThread) -> Self {
+        Self {
+            thread_id: value.thread_id,
+            address: value.address,
+            contact_name: value.contact_name,
+            snippet: value.snippet,
+            unread_count: value.unread_count,
+            timestamp_unix: value.timestamp_unix,
+            messages: value.messages.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAetherPhotoItem {
+    pub photo_id: String,
+    pub file_name: String,
+    pub album: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+    pub timestamp_unix: u64,
+    pub thumb_jpeg: Vec<u8>,
+}
+
+impl From<AetherPhotoItem> for FfiAetherPhotoItem {
+    fn from(value: AetherPhotoItem) -> Self {
+        Self {
+            photo_id: value.photo_id,
+            file_name: value.file_name,
+            album: value.album,
+            width: value.width,
+            height: value.height,
+            size_bytes: value.size_bytes,
+            timestamp_unix: value.timestamp_unix,
+            thumb_jpeg: value.thumb_jpeg,
+        }
+    }
+}
+
+impl From<FfiAetherPhotoItem> for AetherPhotoItem {
+    fn from(value: FfiAetherPhotoItem) -> Self {
+        Self {
+            photo_id: value.photo_id,
+            file_name: value.file_name,
+            album: value.album,
+            width: value.width,
+            height: value.height,
+            size_bytes: value.size_bytes,
+            timestamp_unix: value.timestamp_unix,
+            thumb_jpeg: value.thumb_jpeg,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAetherContactEntry {
+    pub contact_id: String,
+    pub display_name: String,
+    pub phone_number: String,
+}
+
+impl From<AetherContactEntry> for FfiAetherContactEntry {
+    fn from(value: AetherContactEntry) -> Self {
+        Self {
+            contact_id: value.contact_id,
+            display_name: value.display_name,
+            phone_number: value.phone_number,
+        }
+    }
+}
+
+impl From<FfiAetherContactEntry> for AetherContactEntry {
+    fn from(value: FfiAetherContactEntry) -> Self {
+        Self {
+            contact_id: value.contact_id,
+            display_name: value.display_name,
+            phone_number: value.phone_number,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAetherRemoteCaptureMode {
+    Photo,
+    DocumentScan,
+}
+
+impl From<AetherRemoteCaptureMode> for FfiAetherRemoteCaptureMode {
+    fn from(value: AetherRemoteCaptureMode) -> Self {
+        match value {
+            AetherRemoteCaptureMode::Photo => Self::Photo,
+            AetherRemoteCaptureMode::DocumentScan => Self::DocumentScan,
+        }
+    }
+}
+
+impl From<FfiAetherRemoteCaptureMode> for AetherRemoteCaptureMode {
+    fn from(value: FfiAetherRemoteCaptureMode) -> Self {
+        match value {
+            FfiAetherRemoteCaptureMode::Photo => Self::Photo,
+            FfiAetherRemoteCaptureMode::DocumentScan => Self::DocumentScan,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAetherPhoneDataKind {
+    RequestSmsThreads,
+    SmsThreadsResponse,
+    SendSms,
+    SendSmsResult,
+    RequestPhotoList,
+    PhotoListResponse,
+    RequestPhotoFull,
+    PhotoFullChunk,
+    RequestContacts,
+    ContactsResponse,
+    DialPhone,
+    TakeRemotePhoto,
+    RemotePhotoStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAetherPhoneData {
+    pub schema_version: u8,
+    pub request_id: String,
+    pub kind: FfiAetherPhoneDataKind,
+    pub limit: u8,
+    pub offset: u32,
+    pub total_count: u32,
+    pub ok: bool,
+    pub permission_missing: bool,
+    pub detail: String,
+    pub address: String,
+    pub body: String,
+    pub album: Option<String>,
+    pub photo_id: String,
+    pub file_name: String,
+    pub total_size: u64,
+    pub chunk_offset: u64,
+    pub chunk_data: Vec<u8>,
+    pub eof: bool,
+    pub sha256_hex: Option<String>,
+    pub query: String,
+    pub phone_number: String,
+    pub capture_mode: FfiAetherRemoteCaptureMode,
+    pub threads: Vec<FfiAetherSmsThread>,
+    pub items: Vec<FfiAetherPhotoItem>,
+    pub contacts: Vec<FfiAetherContactEntry>,
+    pub timestamp_unix: u64,
+}
+
+impl From<AetherPhoneData> for FfiAetherPhoneData {
+    fn from(value: AetherPhoneData) -> Self {
+        let mut out = Self {
+            schema_version: value.schema_version,
+            request_id: value.request_id,
+            kind: FfiAetherPhoneDataKind::RequestSmsThreads,
+            limit: 0,
+            offset: 0,
+            total_count: 0,
+            ok: false,
+            permission_missing: false,
+            detail: String::new(),
+            address: String::new(),
+            body: String::new(),
+            album: None,
+            photo_id: String::new(),
+            file_name: String::new(),
+            total_size: 0,
+            chunk_offset: 0,
+            chunk_data: Vec::new(),
+            eof: false,
+            sha256_hex: None,
+            query: String::new(),
+            phone_number: String::new(),
+            capture_mode: FfiAetherRemoteCaptureMode::Photo,
+            threads: Vec::new(),
+            items: Vec::new(),
+            contacts: Vec::new(),
+            timestamp_unix: value.timestamp_unix,
+        };
+        match value.payload {
+            AetherPhoneDataPayload::RequestSmsThreads { limit } => {
+                out.kind = FfiAetherPhoneDataKind::RequestSmsThreads;
+                out.limit = limit;
+            }
+            AetherPhoneDataPayload::SmsThreadsResponse {
+                threads,
+                permission_missing,
+            } => {
+                out.kind = FfiAetherPhoneDataKind::SmsThreadsResponse;
+                out.threads = threads.into_iter().map(Into::into).collect();
+                out.permission_missing = permission_missing;
+            }
+            AetherPhoneDataPayload::SendSms { address, body } => {
+                out.kind = FfiAetherPhoneDataKind::SendSms;
+                out.address = address;
+                out.body = body;
+            }
+            AetherPhoneDataPayload::SendSmsResult { ok, detail } => {
+                out.kind = FfiAetherPhoneDataKind::SendSmsResult;
+                out.ok = ok;
+                out.detail = detail;
+            }
+            AetherPhoneDataPayload::RequestPhotoList {
+                album,
+                offset,
+                limit,
+            } => {
+                out.kind = FfiAetherPhoneDataKind::RequestPhotoList;
+                out.album = album;
+                out.offset = offset;
+                out.limit = limit;
+            }
+            AetherPhoneDataPayload::PhotoListResponse {
+                items,
+                total_count,
+                permission_missing,
+            } => {
+                out.kind = FfiAetherPhoneDataKind::PhotoListResponse;
+                out.items = items.into_iter().map(Into::into).collect();
+                out.total_count = total_count;
+                out.permission_missing = permission_missing;
+            }
+            AetherPhoneDataPayload::RequestPhotoFull { photo_id } => {
+                out.kind = FfiAetherPhoneDataKind::RequestPhotoFull;
+                out.photo_id = photo_id;
+            }
+            AetherPhoneDataPayload::PhotoFullChunk {
+                photo_id,
+                file_name,
+                total_size,
+                offset,
+                data,
+                eof,
+                sha256_hex,
+            } => {
+                out.kind = FfiAetherPhoneDataKind::PhotoFullChunk;
+                out.photo_id = photo_id;
+                out.file_name = file_name;
+                out.total_size = total_size;
+                out.chunk_offset = offset;
+                out.chunk_data = data;
+                out.eof = eof;
+                out.sha256_hex = sha256_hex;
+            }
+            AetherPhoneDataPayload::RequestContacts { query, limit } => {
+                out.kind = FfiAetherPhoneDataKind::RequestContacts;
+                out.query = query;
+                out.limit = limit;
+            }
+            AetherPhoneDataPayload::ContactsResponse {
+                contacts,
+                permission_missing,
+            } => {
+                out.kind = FfiAetherPhoneDataKind::ContactsResponse;
+                out.contacts = contacts.into_iter().map(Into::into).collect();
+                out.permission_missing = permission_missing;
+            }
+            AetherPhoneDataPayload::DialPhone { phone_number } => {
+                out.kind = FfiAetherPhoneDataKind::DialPhone;
+                out.phone_number = phone_number;
+            }
+            AetherPhoneDataPayload::TakeRemotePhoto { mode } => {
+                out.kind = FfiAetherPhoneDataKind::TakeRemotePhoto;
+                out.capture_mode = mode.into();
+            }
+            AetherPhoneDataPayload::RemotePhotoStatus { ok, detail } => {
+                out.kind = FfiAetherPhoneDataKind::RemotePhotoStatus;
+                out.ok = ok;
+                out.detail = detail;
+            }
+        }
+        out
+    }
+}
+
+impl From<FfiAetherPhoneData> for AetherPhoneData {
+    fn from(value: FfiAetherPhoneData) -> Self {
+        let payload = match value.kind {
+            FfiAetherPhoneDataKind::RequestSmsThreads => {
+                AetherPhoneDataPayload::RequestSmsThreads { limit: value.limit }
+            }
+            FfiAetherPhoneDataKind::SmsThreadsResponse => {
+                AetherPhoneDataPayload::SmsThreadsResponse {
+                    threads: value.threads.into_iter().map(Into::into).collect(),
+                    permission_missing: value.permission_missing,
+                }
+            }
+            FfiAetherPhoneDataKind::SendSms => AetherPhoneDataPayload::SendSms {
+                address: value.address,
+                body: value.body,
+            },
+            FfiAetherPhoneDataKind::SendSmsResult => AetherPhoneDataPayload::SendSmsResult {
+                ok: value.ok,
+                detail: value.detail,
+            },
+            FfiAetherPhoneDataKind::RequestPhotoList => AetherPhoneDataPayload::RequestPhotoList {
+                album: value.album,
+                offset: value.offset,
+                limit: value.limit,
+            },
+            FfiAetherPhoneDataKind::PhotoListResponse => {
+                AetherPhoneDataPayload::PhotoListResponse {
+                    items: value.items.into_iter().map(Into::into).collect(),
+                    total_count: value.total_count,
+                    permission_missing: value.permission_missing,
+                }
+            }
+            FfiAetherPhoneDataKind::RequestPhotoFull => AetherPhoneDataPayload::RequestPhotoFull {
+                photo_id: value.photo_id,
+            },
+            FfiAetherPhoneDataKind::PhotoFullChunk => AetherPhoneDataPayload::PhotoFullChunk {
+                photo_id: value.photo_id,
+                file_name: value.file_name,
+                total_size: value.total_size,
+                offset: value.chunk_offset,
+                data: value.chunk_data,
+                eof: value.eof,
+                sha256_hex: value.sha256_hex,
+            },
+            FfiAetherPhoneDataKind::RequestContacts => AetherPhoneDataPayload::RequestContacts {
+                query: value.query,
+                limit: value.limit,
+            },
+            FfiAetherPhoneDataKind::ContactsResponse => AetherPhoneDataPayload::ContactsResponse {
+                contacts: value.contacts.into_iter().map(Into::into).collect(),
+                permission_missing: value.permission_missing,
+            },
+            FfiAetherPhoneDataKind::DialPhone => AetherPhoneDataPayload::DialPhone {
+                phone_number: value.phone_number,
+            },
+            FfiAetherPhoneDataKind::TakeRemotePhoto => AetherPhoneDataPayload::TakeRemotePhoto {
+                mode: value.capture_mode.into(),
+            },
+            FfiAetherPhoneDataKind::RemotePhotoStatus => {
+                AetherPhoneDataPayload::RemotePhotoStatus {
+                    ok: value.ok,
+                    detail: value.detail,
+                }
+            }
+        };
+        Self {
+            schema_version: value.schema_version,
+            request_id: value.request_id,
+            payload,
+            timestamp_unix: value.timestamp_unix,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiInboxKeypair {
     pub private_key_b64: String,
@@ -1087,6 +1808,7 @@ pub struct FfiExtendedPairingUri {
     pub public_endpoint: Option<String>,
     pub velox_id: Option<String>,
     pub user_tag: Option<String>,
+    pub mac_address: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -1098,6 +1820,7 @@ pub struct FfiQrPairTarget {
     pub tailscale_ip: Option<String>,
     pub port: u16,
     pub user_tag: Option<String>,
+    pub mac_address: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -1108,6 +1831,13 @@ pub struct FfiMdnsPeer {
     pub velox_id: Option<String>,
     pub user_tag: Option<String>,
     pub os: String,
+    pub mac_address: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWolLanInterface {
+    pub local_ip: String,
+    pub subnet_broadcast: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -1124,6 +1854,7 @@ pub struct FfiFriendInfo {
     pub public_endpoint: Option<String>,
     pub tailscale_ip: Option<String>,
     pub signaling_server: Option<String>,
+    pub mac_address: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -1412,6 +2143,36 @@ pub trait NotificationV2Callback: Send + Sync {
     fn on_notification_v2(&self, notification: FfiAetherNotificationBridge);
 }
 
+/// Optional callback interface for receiving Aether v2 cross-device Drop messages (`DropV2`)
+/// without modifying [`ClientSessionCallback`].
+#[uniffi::export(callback_interface)]
+pub trait DropV2Callback: Send + Sync {
+    fn on_drop_v2(&self, message: FfiAetherDropMessage);
+}
+
+/// Optional callback interface for receiving Aether v2 bidirectional phone quick-control & state
+/// commands (`PhoneControlV2`) without modifying [`ClientSessionCallback`].
+#[uniffi::export(callback_interface)]
+pub trait PhoneControlV2Callback: Send + Sync {
+    fn on_phone_control_v2(&self, control: FfiAetherPhoneControl);
+}
+
+/// Optional callback interface for receiving Aether v2 bidirectional phone data RPC & streaming
+/// messages (`PhoneDataV2`: SMS, Photos, Contacts, Dialer, Remote Camera) without modifying
+/// [`ClientSessionCallback`].
+#[uniffi::export(callback_interface)]
+pub trait PhoneDataV2Callback: Send + Sync {
+    fn on_phone_data_v2(&self, data: FfiAetherPhoneData);
+}
+
+/// Optional callback interface for receiving host Wake-on-LAN identity (`HostWolInfo`, tag `36`)
+/// pushed automatically by a connected Velox host after handshake so clients auto-learn the
+/// host's LAN MAC address over any connection path (LAN, Tailscale, IPv6, Cloud Punch, Relay).
+#[uniffi::export(callback_interface)]
+pub trait HostWolInfoCallback: Send + Sync {
+    fn on_host_wol_info(&self, mac_address: String, lan_ip: Option<String>);
+}
+
 #[uniffi::export(callback_interface)]
 pub trait ClientSessionCallback: Send + Sync {
     fn on_video_frame(&self, frame: FfiVideoFrame);
@@ -1600,6 +2361,11 @@ pub struct VeloxClientHandle {
     rezume_v2_slot: Arc<Mutex<CallbackSlot<FfiAetherRezumeHandoff, dyn RezumeV2Callback>>>,
     notification_v2_slot:
         Arc<Mutex<CallbackSlot<FfiAetherNotificationBridge, dyn NotificationV2Callback>>>,
+    drop_v2_slot: Arc<Mutex<CallbackSlot<FfiAetherDropMessage, dyn DropV2Callback>>>,
+    phone_control_v2_slot:
+        Arc<Mutex<CallbackSlot<FfiAetherPhoneControl, dyn PhoneControlV2Callback>>>,
+    phone_data_v2_slot: Arc<Mutex<CallbackSlot<FfiAetherPhoneData, dyn PhoneDataV2Callback>>>,
+    host_wol_info_slot: HostWolInfoSlot,
     disconnected: Arc<AtomicBool>,
     cb_tx: SyncSender<ClientCallbackMsg>,
 }
@@ -1752,6 +2518,14 @@ fn finish_client_session(
     let notification_v2_slot: Arc<
         Mutex<CallbackSlot<FfiAetherNotificationBridge, dyn NotificationV2Callback>>,
     > = Arc::new(Mutex::new(CallbackSlot::new()));
+    let drop_v2_slot: Arc<Mutex<CallbackSlot<FfiAetherDropMessage, dyn DropV2Callback>>> =
+        Arc::new(Mutex::new(CallbackSlot::new()));
+    let phone_control_v2_slot: Arc<
+        Mutex<CallbackSlot<FfiAetherPhoneControl, dyn PhoneControlV2Callback>>,
+    > = Arc::new(Mutex::new(CallbackSlot::new()));
+    let phone_data_v2_slot: Arc<Mutex<CallbackSlot<FfiAetherPhoneData, dyn PhoneDataV2Callback>>> =
+        Arc::new(Mutex::new(CallbackSlot::new()));
+    let host_wol_info_slot: HostWolInfoSlot = Arc::new(Mutex::new(CallbackSlot::new()));
     let disconnected = Arc::new(AtomicBool::new(false));
     let rumble_cb_thread = Arc::clone(&rumble_callback);
     let latest_rumble_evt = Arc::clone(&latest_rumble);
@@ -1773,6 +2547,14 @@ fn finish_client_session(
     let rezume_v2_evt = Arc::clone(&rezume_v2_slot);
     let notification_v2_cb_thread = Arc::clone(&notification_v2_slot);
     let notification_v2_evt = Arc::clone(&notification_v2_slot);
+    let drop_v2_cb_thread = Arc::clone(&drop_v2_slot);
+    let drop_v2_evt = Arc::clone(&drop_v2_slot);
+    let phone_control_v2_cb_thread = Arc::clone(&phone_control_v2_slot);
+    let phone_control_v2_evt = Arc::clone(&phone_control_v2_slot);
+    let phone_data_v2_cb_thread = Arc::clone(&phone_data_v2_slot);
+    let phone_data_v2_evt = Arc::clone(&phone_data_v2_slot);
+    let host_wol_info_cb_thread = Arc::clone(&host_wol_info_slot);
+    let host_wol_info_evt = Arc::clone(&host_wol_info_slot);
     let disconnected_cb = Arc::clone(&disconnected);
     let disconnected_evt = Arc::clone(&disconnected);
     let displays_rx = Arc::clone(&displays);
@@ -1892,6 +2674,45 @@ fn finish_client_session(
                             ncb.on_notification_v2(notification);
                         }
                     }
+                    ClientCallbackMsg::DropV2(message) => {
+                        let maybe_cb = drop_v2_cb_thread
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.callback.clone());
+                        if let Some(dcb) = maybe_cb {
+                            dcb.on_drop_v2(message);
+                        }
+                    }
+                    ClientCallbackMsg::PhoneControlV2(control) => {
+                        let maybe_cb = phone_control_v2_cb_thread
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.callback.clone());
+                        if let Some(pcb) = maybe_cb {
+                            pcb.on_phone_control_v2(control);
+                        }
+                    }
+                    ClientCallbackMsg::PhoneDataV2(data) => {
+                        let maybe_cb = phone_data_v2_cb_thread
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.callback.clone());
+                        if let Some(pdb) = maybe_cb {
+                            pdb.on_phone_data_v2(data);
+                        }
+                    }
+                    ClientCallbackMsg::HostWolInfo {
+                        mac_address,
+                        lan_ip,
+                    } => {
+                        let maybe_cb = host_wol_info_cb_thread
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.callback.clone());
+                        if let Some(wcb) = maybe_cb {
+                            wcb.on_host_wol_info(mac_address, lan_ip);
+                        }
+                    }
                     ClientCallbackMsg::Disconnected(reason) => {
                         disconnected_cb.store(true, Ordering::SeqCst);
                         if let Ok(mut g) = clipboard_v2_cb_thread.lock() {
@@ -1913,6 +2734,18 @@ fn finish_client_session(
                             g.clear();
                         }
                         if let Ok(mut g) = notification_v2_cb_thread.lock() {
+                            g.clear();
+                        }
+                        if let Ok(mut g) = drop_v2_cb_thread.lock() {
+                            g.clear();
+                        }
+                        if let Ok(mut g) = phone_control_v2_cb_thread.lock() {
+                            g.clear();
+                        }
+                        if let Ok(mut g) = phone_data_v2_cb_thread.lock() {
+                            g.clear();
+                        }
+                        if let Ok(mut g) = host_wol_info_cb_thread.lock() {
                             g.clear();
                         }
                         cb.on_disconnected(reason);
@@ -2228,6 +3061,76 @@ fn finish_client_session(
                         );
                     }
                 }
+                ClientEvent::DropV2(message) => {
+                    let ffi_drop = FfiAetherDropMessage::from(message);
+                    let should_dispatch = if let Ok(mut guard) = drop_v2_evt.lock() {
+                        guard.latest = Some(ffi_drop.clone());
+                        let has_cb = guard.callback.is_some();
+                        guard.unseen = !has_cb;
+                        has_cb
+                    } else {
+                        false
+                    };
+                    if should_dispatch {
+                        send_reliable_client_cb(&cb_tx, ClientCallbackMsg::DropV2(ffi_drop));
+                    }
+                }
+                ClientEvent::PhoneControlV2(control) => {
+                    let ffi_control = FfiAetherPhoneControl::from(control);
+                    let should_dispatch = if let Ok(mut guard) = phone_control_v2_evt.lock() {
+                        guard.latest = Some(ffi_control.clone());
+                        let has_cb = guard.callback.is_some();
+                        guard.unseen = !has_cb;
+                        has_cb
+                    } else {
+                        false
+                    };
+                    if should_dispatch {
+                        send_reliable_client_cb(
+                            &cb_tx,
+                            ClientCallbackMsg::PhoneControlV2(ffi_control),
+                        );
+                    }
+                }
+                ClientEvent::PhoneDataV2(data) => {
+                    let ffi_data = FfiAetherPhoneData::from(data);
+                    let should_dispatch = if let Ok(mut guard) = phone_data_v2_evt.lock() {
+                        guard.latest = Some(ffi_data.clone());
+                        let has_cb = guard.callback.is_some();
+                        guard.unseen = !has_cb;
+                        has_cb
+                    } else {
+                        false
+                    };
+                    if should_dispatch {
+                        send_reliable_client_cb(&cb_tx, ClientCallbackMsg::PhoneDataV2(ffi_data));
+                    }
+                }
+                ClientEvent::HostWolInfo {
+                    mac_address,
+                    lan_ip,
+                } => {
+                    let should_dispatch = if let Ok(mut guard) = host_wol_info_evt.lock() {
+                        guard.latest = Some(HostWolInfoPayload {
+                            mac_address: mac_address.clone(),
+                            lan_ip: lan_ip.clone(),
+                        });
+                        let has_cb = guard.callback.is_some();
+                        guard.unseen = !has_cb;
+                        has_cb
+                    } else {
+                        false
+                    };
+                    if should_dispatch {
+                        send_reliable_client_cb(
+                            &cb_tx,
+                            ClientCallbackMsg::HostWolInfo {
+                                mac_address,
+                                lan_ip,
+                            },
+                        );
+                    }
+                }
                 ClientEvent::Disconnected { reason } => {
                     disconnected_evt.store(true, Ordering::SeqCst);
                     send_reliable_client_cb(&cb_tx, ClientCallbackMsg::Disconnected(reason));
@@ -2259,6 +3162,10 @@ fn finish_client_session(
         remote_input_v2_slot,
         rezume_v2_slot,
         notification_v2_slot,
+        drop_v2_slot,
+        phone_control_v2_slot,
+        phone_data_v2_slot,
+        host_wol_info_slot,
         disconnected,
         cb_tx: cb_tx_handle,
     }))
@@ -3491,6 +4398,189 @@ impl VeloxClientHandle {
         }
     }
 
+    pub fn set_drop_v2_callback(&self, cb: Option<Box<dyn DropV2Callback>>) {
+        let replay = if let Ok(mut guard) = self.drop_v2_slot.lock() {
+            if self.disconnected.load(Ordering::Acquire) {
+                guard.clear();
+                None
+            } else {
+                let has_cb = cb.is_some();
+                guard.callback = cb.map(Arc::from);
+                if has_cb && guard.unseen {
+                    guard.unseen = false;
+                    guard.latest.clone()
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(cached) = replay {
+            send_to_client_cb_blocking_fallback(&self.cb_tx, ClientCallbackMsg::DropV2(cached));
+        }
+    }
+
+    pub fn send_drop_v2(&self, message: FfiAetherDropMessage) -> Result<(), FfiError> {
+        let core_msg: AetherDropMessage = message.into();
+        core_msg.validate().map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })?;
+        if self.disconnected.load(Ordering::Acquire) {
+            return Err(FfiError::ConnectionFailed {
+                detail: "session is disconnected".to_owned(),
+            });
+        }
+        let rt = shared_runtime()?;
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), self.session.send_drop_v2(core_msg))
+                .await
+        })
+        .map_err(|_| FfiError::ConnectionFailed {
+            detail: "send_drop_v2 timed out".to_owned(),
+        })?
+        .map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })
+    }
+
+    pub fn set_phone_control_v2_callback(&self, cb: Option<Box<dyn PhoneControlV2Callback>>) {
+        let replay = if let Ok(mut guard) = self.phone_control_v2_slot.lock() {
+            if self.disconnected.load(Ordering::Acquire) {
+                guard.clear();
+                None
+            } else {
+                let has_cb = cb.is_some();
+                guard.callback = cb.map(Arc::from);
+                if has_cb && guard.unseen {
+                    guard.unseen = false;
+                    guard.latest.clone()
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(cached) = replay {
+            send_to_client_cb_blocking_fallback(
+                &self.cb_tx,
+                ClientCallbackMsg::PhoneControlV2(cached),
+            );
+        }
+    }
+
+    pub fn send_phone_control_v2(&self, control: FfiAetherPhoneControl) -> Result<(), FfiError> {
+        let core_control: AetherPhoneControl = control.into();
+        core_control
+            .validate()
+            .map_err(|e| FfiError::ConnectionFailed {
+                detail: e.to_string(),
+            })?;
+        if self.disconnected.load(Ordering::Acquire) {
+            return Err(FfiError::ConnectionFailed {
+                detail: "session is disconnected".to_owned(),
+            });
+        }
+        let rt = shared_runtime()?;
+        rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                self.session.send_phone_control_v2(core_control),
+            )
+            .await
+        })
+        .map_err(|_| FfiError::ConnectionFailed {
+            detail: "send_phone_control_v2 timed out".to_owned(),
+        })?
+        .map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })
+    }
+
+    pub fn set_phone_data_v2_callback(&self, cb: Option<Box<dyn PhoneDataV2Callback>>) {
+        let replay = if let Ok(mut guard) = self.phone_data_v2_slot.lock() {
+            if self.disconnected.load(Ordering::Acquire) {
+                guard.clear();
+                None
+            } else {
+                let has_cb = cb.is_some();
+                guard.callback = cb.map(Arc::from);
+                if has_cb && guard.unseen {
+                    guard.unseen = false;
+                    guard.latest.clone()
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(cached) = replay {
+            send_to_client_cb_blocking_fallback(
+                &self.cb_tx,
+                ClientCallbackMsg::PhoneDataV2(cached),
+            );
+        }
+    }
+
+    pub fn set_host_wol_info_callback(&self, cb: Option<Box<dyn HostWolInfoCallback>>) {
+        let replay = if let Ok(mut guard) = self.host_wol_info_slot.lock() {
+            if self.disconnected.load(Ordering::Acquire) {
+                guard.clear();
+                None
+            } else {
+                let has_cb = cb.is_some();
+                guard.callback = cb.map(Arc::from);
+                if has_cb && guard.unseen {
+                    guard.unseen = false;
+                    guard.latest.clone()
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(cached) = replay {
+            send_to_client_cb_blocking_fallback(
+                &self.cb_tx,
+                ClientCallbackMsg::HostWolInfo {
+                    mac_address: cached.mac_address,
+                    lan_ip: cached.lan_ip,
+                },
+            );
+        }
+    }
+
+    pub fn send_phone_data_v2(&self, data: FfiAetherPhoneData) -> Result<(), FfiError> {
+        let core_data: AetherPhoneData = data.into();
+        core_data
+            .validate()
+            .map_err(|e| FfiError::ConnectionFailed {
+                detail: e.to_string(),
+            })?;
+        if self.disconnected.load(Ordering::Acquire) {
+            return Err(FfiError::ConnectionFailed {
+                detail: "session is disconnected".to_owned(),
+            });
+        }
+        let rt = shared_runtime()?;
+        rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                self.session.send_phone_data_v2(core_data),
+            )
+            .await
+        })
+        .map_err(|_| FfiError::ConnectionFailed {
+            detail: "send_phone_data_v2 timed out".to_owned(),
+        })?
+        .map_err(|e| FfiError::ConnectionFailed {
+            detail: e.to_string(),
+        })
+    }
+
     pub fn send_rezume_v2(&self, handoff: FfiAetherRezumeHandoff) -> Result<(), FfiError> {
         let core_handoff: AetherRezumeHandoff = handoff.into();
         core_handoff.validate().map_err(|e| FfiError::ConnectionFailed {
@@ -3734,6 +4824,18 @@ impl VeloxClientHandle {
             guard.clear();
         }
         if let Ok(mut guard) = self.notification_v2_slot.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.drop_v2_slot.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.phone_control_v2_slot.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.phone_data_v2_slot.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.host_wol_info_slot.lock() {
             guard.clear();
         }
         self.session.disconnect("client disconnected");
@@ -4137,7 +5239,10 @@ impl VeloxPhoneHostHandle {
                     | HostEvent::RemoteInputV2 { .. }
                     | HostEvent::KvmV2 { .. }
                     | HostEvent::RezumeV2 { .. }
-                    | HostEvent::NotificationV2 { .. } => {}
+                    | HostEvent::NotificationV2 { .. }
+                    | HostEvent::DropV2 { .. }
+                    | HostEvent::PhoneControlV2 { .. }
+                    | HostEvent::PhoneDataV2 { .. } => {}
                 }
             }
         });
@@ -4635,6 +5740,7 @@ pub fn parse_extended_pairing_uri_ffi(uri: String) -> Result<FfiExtendedPairingU
         public_endpoint: parsed.public_endpoint,
         velox_id: parsed.velox_id,
         user_tag: parsed.user_tag,
+        mac_address: parsed.mac_address,
     })
 }
 
@@ -4651,6 +5757,7 @@ pub fn parse_velox_qr_uri_ffi(uri: String) -> Result<FfiQrPairTarget, FfiError> 
         tailscale_ip: parsed.tailscale_ip,
         port: parsed.port,
         user_tag: parsed.user_tag,
+        mac_address: parsed.mac_address,
     })
 }
 
@@ -4669,6 +5776,7 @@ pub fn parse_mdns_announcement_ffi(bytes: Vec<u8>) -> Option<FfiMdnsPeer> {
             velox_id: rec.velox_id,
             user_tag: rec.user_tag,
             os: rec.os,
+            mac_address: rec.mac_address,
         }),
         MdnsPacket::Query => None,
     }
@@ -4690,6 +5798,49 @@ pub fn send_wake_on_lan_ffi(
     lan_ip_hint: Option<String>,
 ) -> Result<(), FfiError> {
     send_wake_on_lan(&mac, lan_ip_hint.as_deref()).map_err(|detail| FfiError::HostError { detail })
+}
+
+fn parse_wol_ip_hint_ffi(raw: &str) -> Option<Ipv4Addr> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
+        Some(ip)
+    } else if let Ok(sock) = trimmed.parse::<std::net::SocketAddrV4>() {
+        Some(*sock.ip())
+    } else {
+        None
+    }
+}
+
+#[uniffi::export]
+pub fn send_wake_on_lan_on_interfaces_ffi(
+    mac: String,
+    directed_broadcast_ip: Option<String>,
+    ifaces: Vec<FfiWolLanInterface>,
+) -> Result<u32, FfiError> {
+    let ip_hint = directed_broadcast_ip
+        .as_deref()
+        .and_then(parse_wol_ip_hint_ffi);
+    let parsed_ifaces: Vec<WolLanInterface> = ifaces
+        .into_iter()
+        .take(32)
+        .filter_map(|iface| {
+            let local_ip = iface.local_ip.trim().parse::<Ipv4Addr>().ok()?;
+            let subnet_broadcast = iface.subnet_broadcast.trim().parse::<Ipv4Addr>().ok()?;
+            Some(WolLanInterface {
+                local_ip,
+                subnet_broadcast,
+            })
+        })
+        .collect();
+    let sent = send_wake_on_lan_on_interfaces(&mac, ip_hint, &parsed_ifaces)
+        .map_err(|detail| FfiError::HostError { detail })?;
+    Ok(u32::try_from(sent).unwrap_or(u32::MAX))
 }
 
 #[uniffi::export]
@@ -4793,7 +5944,10 @@ pub fn encode_friend_code_ffi(info: FfiFriendInfo) -> Result<String, FfiError> {
         public_endpoint: info.public_endpoint,
         tailscale_ip: info.tailscale_ip,
         signaling_server: info.signaling_server,
-        mac_address: None,
+        mac_address: info
+            .mac_address
+            .as_deref()
+            .and_then(normalize_mac_address),
         inbox_pubkey: None,
     };
     encode_friend_code(&entry).map_err(|e| FfiError::InvalidPairingUri {
@@ -4819,6 +5973,7 @@ pub fn decode_friend_code_ffi(uri: String) -> Result<FfiFriendInfo, FfiError> {
         public_endpoint: entry.public_endpoint,
         tailscale_ip: entry.tailscale_ip,
         signaling_server: entry.signaling_server,
+        mac_address: entry.mac_address,
     })
 }
 
@@ -4887,6 +6042,7 @@ fn outcome_from_friend_reply(
         public_endpoint,
         tailscale_ip,
         signaling_server,
+        mac_address: None,
     };
     FfiFriendRequestOutcome {
         accepted: true,
@@ -5595,6 +6751,7 @@ mod tests {
             public_endpoint: Some("203.0.113.5:51234".to_owned()),
             tailscale_ip: None,
             signaling_server: Some("sig.velox.example:47985".to_owned()),
+            mac_address: Some("D8:BB:C1:12:34:56".to_owned()),
         };
         let uri = encode_friend_code_ffi(info.clone()).expect("encode ffi friend");
         let decoded = decode_friend_code_ffi(uri).expect("decode ffi friend");
@@ -5607,6 +6764,7 @@ mod tests {
         assert_eq!(decoded.lan_ip, info.lan_ip);
         assert_eq!(decoded.public_endpoint, info.public_endpoint);
         assert_eq!(decoded.signaling_server, info.signaling_server);
+        assert_eq!(decoded.mac_address, info.mac_address);
 
         let mut bad_access = info;
         bad_access.access = "superuser".to_owned();
@@ -6363,6 +7521,7 @@ mod tests {
                 velox_id: Some("VLX-7F3A-9C1B".to_owned()),
                 user_tag: Some("Alice#12345".to_owned()),
                 os: "windows".to_owned(),
+                mac_address: Some("D8:BB:C1:12:34:56".to_owned()),
             },
         );
         let peer = parse_mdns_announcement_ffi(ann_bytes).expect("parse mdns announcement ffi");
@@ -6372,6 +7531,7 @@ mod tests {
         assert_eq!(peer.velox_id.as_deref(), Some("VLX-7F3A-9C1B"));
         assert_eq!(peer.user_tag.as_deref(), Some("Alice#12345"));
         assert_eq!(peer.os, "windows");
+        assert_eq!(peer.mac_address.as_deref(), Some("D8:BB:C1:12:34:56"));
 
         assert_eq!(
             sanitize_device_name_ffi("  PC\u{202E}   Fisso\x00Casa  ".to_owned()),
@@ -8196,6 +9356,911 @@ mod tests {
             .is_none());
         assert!(client.send_rezume_v2(phone_rez).is_err());
         assert!(client.send_notification_v2(phone_notif).is_err());
+
+        rt.block_on(async {
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn client_drop_v2_roundtrip_and_unseen_replay() {
+        for (ffi_k, core_k) in [
+            (FfiAetherDropKind::Text, AetherDropKind::Text),
+            (FfiAetherDropKind::Link, AetherDropKind::Link),
+            (FfiAetherDropKind::FileNotice, AetherDropKind::FileNotice),
+            (FfiAetherDropKind::ImageNotice, AetherDropKind::ImageNotice),
+        ] {
+            assert_eq!(AetherDropKind::from(ffi_k), core_k);
+            assert_eq!(FfiAetherDropKind::from(core_k), ffi_k);
+        }
+
+        let rt = shared_runtime().expect("shared runtime");
+        let (server, mut host_events, addr, cert, pin) = rt.block_on(async {
+            let identity =
+                HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+            let fp = identity.cert_sha256.clone();
+            let (server, host_events) = QuicHostServer::bind(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                identity,
+                HostSessionConfig {
+                    host_platform: PlatformKind::Windows,
+                    capabilities: DeviceCapabilities {
+                        supports_touch: false,
+                        supports_mouse_keyboard: true,
+                        supports_clipboard: true,
+                    },
+                    default_codec: CodecId::H264,
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    require_pairing_code: true,
+                },
+            )
+            .expect("bind host");
+            let addr = server.local_addr();
+            let pin = server.pairing_code().to_owned();
+            (server, host_events, addr, fp, pin)
+        });
+
+        struct NoopCb;
+        impl ClientSessionCallback for NoopCb {
+            fn on_video_frame(&self, _: FfiVideoFrame) {}
+            fn on_audio_pcm(&self, _: Vec<u8>, _: u32, _: u8) {}
+            fn on_clipboard(&self, _: String) {}
+            fn on_clipboard_image(&self, _: u32, _: u32, _: Vec<u8>) {}
+            fn on_file_received(&self, _: String, _: String, _: u32) {}
+            fn on_stats(&self, _: FfiSessionStats) {}
+            fn on_disconnected(&self, _: String) {}
+        }
+
+        let client = VeloxClientHandle::connect(
+            addr.ip().to_string(),
+            addr.port(),
+            Some(cert),
+            Some(pin),
+            "android-drop-test".to_owned(),
+            FfiCodec::H264,
+            FfiQualityProfile::Balanced,
+            Box::new(NoopCb),
+        )
+        .expect("connect");
+
+        let connected = rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::ClientConnected(_))) => return true,
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            false
+        });
+        assert!(connected, "host must observe ClientConnected");
+
+        // Invalid DropV2 payloads MUST be rejected locally before wire send.
+        assert!(client
+            .send_drop_v2(FfiAetherDropMessage {
+                schema_version: 0,
+                message_id: "drop-bad-ver".to_owned(),
+                sender_device: "Pixel".to_owned(),
+                target_device: None,
+                kind: FfiAetherDropKind::Text,
+                text: "ciao".to_owned(),
+                file_name: None,
+                file_size: None,
+                sha256_hex: None,
+                timestamp_unix: 1_735_000_000,
+            })
+            .is_err());
+        assert!(client
+            .send_drop_v2(FfiAetherDropMessage {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                message_id: "drop-bad-url".to_owned(),
+                sender_device: "Pixel".to_owned(),
+                target_device: None,
+                kind: FfiAetherDropKind::Link,
+                text: "javascript:alert(1)".to_owned(),
+                file_name: None,
+                file_size: None,
+                sha256_hex: None,
+                timestamp_unix: 1_735_000_000,
+            })
+            .is_err());
+        assert!(client
+            .send_drop_v2(FfiAetherDropMessage {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                message_id: "drop-bad-file".to_owned(),
+                sender_device: "Pixel".to_owned(),
+                target_device: None,
+                kind: FfiAetherDropKind::FileNotice,
+                text: "file".to_owned(),
+                file_name: Some("../secret.txt".to_owned()),
+                file_size: Some(42),
+                sha256_hex: None,
+                timestamp_unix: 1_735_000_000,
+            })
+            .is_err());
+
+        // Host sends DropV2 BEFORE client attaches callback -> unseen replay.
+        let host_drop = AetherDropMessage {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            message_id: "pc-drop-1".to_owned(),
+            sender_device: "Desktop-PC".to_owned(),
+            target_device: None,
+            kind: AetherDropKind::Link,
+            text: "https://velox.app/drop".to_owned(),
+            file_name: None,
+            file_size: None,
+            sha256_hex: None,
+            timestamp_unix: 1_735_000_300,
+        };
+        rt.block_on(async {
+            assert_eq!(
+                server.send_drop_v2(host_drop.clone()).await.expect("host send_drop_v2"),
+                1
+            );
+        });
+        std::thread::sleep(Duration::from_millis(80));
+
+        let drop_seen: Arc<Mutex<Vec<FfiAetherDropMessage>>> = Arc::new(Mutex::new(Vec::new()));
+        struct CaptureDrop(Arc<Mutex<Vec<FfiAetherDropMessage>>>);
+        impl DropV2Callback for CaptureDrop {
+            fn on_drop_v2(&self, message: FfiAetherDropMessage) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(message);
+                }
+            }
+        }
+        client.set_drop_v2_callback(Some(Box::new(CaptureDrop(Arc::clone(&drop_seen)))));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if drop_seen.lock().map(|g| !g.is_empty()).unwrap_or(false) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            drop_seen.lock().expect("drop lock").as_slice(),
+            &[FfiAetherDropMessage::from(host_drop)]
+        );
+
+        // Outbound Android -> Host DropV2.
+        let phone_drop = FfiAetherDropMessage {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            message_id: "phone-drop-2".to_owned(),
+            sender_device: "Pixel 9".to_owned(),
+            target_device: Some("Desktop-PC".to_owned()),
+            kind: FfiAetherDropKind::Text,
+            text: "Ciao dal telefono!".to_owned(),
+            file_name: None,
+            file_size: None,
+            sha256_hex: None,
+            timestamp_unix: 1_735_000_400,
+        };
+        client
+            .send_drop_v2(phone_drop.clone())
+            .expect("send_drop_v2");
+
+        let saw_drop = rt.block_on(async {
+            let h_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < h_deadline {
+                let rem = h_deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::DropV2 { message, .. })) => {
+                        if FfiAetherDropMessage::from(message) == phone_drop {
+                            return true;
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            false
+        });
+        assert!(saw_drop, "host must receive DropV2 from client");
+
+        client.disconnect();
+        assert!(client
+            .drop_v2_slot
+            .lock()
+            .expect("drop slot")
+            .callback
+            .is_none());
+        assert!(client.send_drop_v2(phone_drop).is_err());
+
+        rt.block_on(async {
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn client_phone_control_v2_roundtrip_and_unseen_replay() {
+        let rt = shared_runtime().expect("shared runtime");
+        let (server, mut host_events, addr, cert, pin) = rt.block_on(async {
+            let identity =
+                HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+            let fp = identity.cert_sha256.clone();
+            let (server, host_events) = QuicHostServer::bind(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                identity,
+                HostSessionConfig {
+                    host_platform: PlatformKind::Windows,
+                    capabilities: DeviceCapabilities {
+                        supports_touch: false,
+                        supports_mouse_keyboard: true,
+                        supports_clipboard: true,
+                    },
+                    default_codec: CodecId::H264,
+                    width: 1280,
+                    height: 720,
+                    fps: 60,
+                    require_pairing_code: true,
+                },
+            )
+            .expect("bind host");
+            let addr = server.local_addr();
+            let pin = server.pairing_code().to_owned();
+            (server, host_events, addr, fp, pin)
+        });
+
+        struct NoopCb;
+        impl ClientSessionCallback for NoopCb {
+            fn on_video_frame(&self, _: FfiVideoFrame) {}
+            fn on_audio_pcm(&self, _: Vec<u8>, _: u32, _: u8) {}
+            fn on_clipboard(&self, _: String) {}
+            fn on_clipboard_image(&self, _: u32, _: u32, _: Vec<u8>) {}
+            fn on_file_received(&self, _: String, _: String, _: u32) {}
+            fn on_stats(&self, _: FfiSessionStats) {}
+            fn on_disconnected(&self, _: String) {}
+        }
+
+        let client = VeloxClientHandle::connect(
+            addr.ip().to_string(),
+            addr.port(),
+            Some(cert),
+            Some(pin),
+            "AndroidPhoneControlTest".to_owned(),
+            FfiCodec::H264,
+            FfiQualityProfile::Balanced,
+            Box::new(NoopCb),
+        )
+        .expect("connect");
+
+        let connected = rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::ClientConnected { .. })) => return true,
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            false
+        });
+        assert!(connected, "host must observe ClientConnected");
+
+        // Invalid PhoneControlV2 payloads MUST be rejected locally before wire send.
+        assert!(client
+            .send_phone_control_v2(FfiAetherPhoneControl {
+                schema_version: 0,
+                action_kind: FfiAetherPhoneActionKind::RequestState,
+                enabled: false,
+                ringer_mode: FfiAetherRingerMode::Normal,
+                media_volume_pct: 50,
+                call_state: FfiAetherCallState::Idle,
+                caller_label: None,
+                dnd_enabled: false,
+                torch_on: false,
+                battery_pct: None,
+                charging: false,
+                storage_used_gb: None,
+                storage_total_gb: None,
+                network_label: None,
+                timestamp_unix: 1_735_000_000,
+            })
+            .is_err());
+        assert!(client
+            .send_phone_control_v2(FfiAetherPhoneControl {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                action_kind: FfiAetherPhoneActionKind::SetMediaVolume,
+                enabled: false,
+                ringer_mode: FfiAetherRingerMode::Normal,
+                media_volume_pct: 101,
+                call_state: FfiAetherCallState::Idle,
+                caller_label: None,
+                dnd_enabled: false,
+                torch_on: false,
+                battery_pct: None,
+                charging: false,
+                storage_used_gb: None,
+                storage_total_gb: None,
+                network_label: None,
+                timestamp_unix: 1_735_000_001,
+            })
+            .is_err());
+
+        // Host sends PhoneControlV2 BEFORE client attaches callback -> unseen replay.
+        let host_cmd = AetherPhoneControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            action: AetherPhoneAction::SetTorch { enabled: true },
+            timestamp_unix: 1_735_000_500,
+        };
+        rt.block_on(async {
+            assert_eq!(
+                server
+                    .send_phone_control_v2(host_cmd.clone())
+                    .await
+                    .expect("host send_phone_control_v2"),
+                1
+            );
+        });
+        std::thread::sleep(Duration::from_millis(80));
+
+        let seen: Arc<Mutex<Vec<FfiAetherPhoneControl>>> = Arc::new(Mutex::new(Vec::new()));
+        struct CapturePhoneControl(Arc<Mutex<Vec<FfiAetherPhoneControl>>>);
+        impl PhoneControlV2Callback for CapturePhoneControl {
+            fn on_phone_control_v2(&self, control: FfiAetherPhoneControl) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(control);
+                }
+            }
+        }
+        client.set_phone_control_v2_callback(Some(Box::new(CapturePhoneControl(Arc::clone(
+            &seen,
+        )))));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if seen.lock().map(|g| !g.is_empty()).unwrap_or(false) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            seen.lock().expect("seen lock").as_slice(),
+            &[FfiAetherPhoneControl::from(host_cmd)]
+        );
+
+        // Outbound Android -> Host StateReport roundtrip.
+        let phone_report = FfiAetherPhoneControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            action_kind: FfiAetherPhoneActionKind::StateReport,
+            enabled: false,
+            ringer_mode: FfiAetherRingerMode::Vibrate,
+            media_volume_pct: 64,
+            call_state: FfiAetherCallState::Idle,
+            caller_label: None,
+            dnd_enabled: true,
+            torch_on: true,
+            battery_pct: Some(82),
+            charging: true,
+            storage_used_gb: Some(74),
+            storage_total_gb: Some(256),
+            network_label: Some("Wi-Fi".to_owned()),
+            timestamp_unix: 1_735_000_505,
+        };
+        client
+            .send_phone_control_v2(phone_report.clone())
+            .expect("send_phone_control_v2");
+
+        let saw_report = rt.block_on(async {
+            let h_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < h_deadline {
+                let rem = h_deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::PhoneControlV2 { control, .. })) => {
+                        if FfiAetherPhoneControl::from(control) == phone_report {
+                            return true;
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            false
+        });
+        assert!(saw_report, "host must receive PhoneControlV2 StateReport");
+
+        client.disconnect();
+        assert!(client
+            .phone_control_v2_slot
+            .lock()
+            .expect("phone_control slot")
+            .callback
+            .is_none());
+        assert!(client.send_phone_control_v2(phone_report).is_err());
+
+        rt.block_on(async {
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn client_phone_data_v2_roundtrip_and_unseen_replay() {
+        // 1. Lossless bidirectional FFI <-> Core conversion across all 13 payload variants.
+        let variants = vec![
+            AetherPhoneDataPayload::RequestSmsThreads { limit: 20 },
+            AetherPhoneDataPayload::SmsThreadsResponse {
+                threads: vec![AetherSmsThread {
+                    thread_id: "t-1".to_owned(),
+                    address: "+393331112222".to_owned(),
+                    contact_name: Some("Luca".to_owned()),
+                    snippet: "Ciao!".to_owned(),
+                    unread_count: 2,
+                    timestamp_unix: 1_735_001_000,
+                    messages: vec![AetherSmsMessage {
+                        id: "m-1".to_owned(),
+                        address: "+393331112222".to_owned(),
+                        contact_name: Some("Luca".to_owned()),
+                        body: "Ciao!".to_owned(),
+                        incoming: true,
+                        timestamp_unix: 1_735_001_000,
+                    }],
+                }],
+                permission_missing: false,
+            },
+            AetherPhoneDataPayload::SendSms {
+                address: "+393331112222".to_owned(),
+                body: "Arrivo".to_owned(),
+            },
+            AetherPhoneDataPayload::SendSmsResult {
+                ok: true,
+                detail: "sent".to_owned(),
+            },
+            AetherPhoneDataPayload::RequestPhotoList {
+                album: Some("Camera".to_owned()),
+                offset: 12,
+                limit: 24,
+            },
+            AetherPhoneDataPayload::PhotoListResponse {
+                items: vec![AetherPhotoItem {
+                    photo_id: "42".to_owned(),
+                    file_name: "IMG_0042.jpg".to_owned(),
+                    album: "Camera".to_owned(),
+                    width: 4000,
+                    height: 3000,
+                    size_bytes: 1_234_567,
+                    timestamp_unix: 1_735_001_100,
+                    thumb_jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                }],
+                total_count: 150,
+                permission_missing: false,
+            },
+            AetherPhoneDataPayload::RequestPhotoFull {
+                photo_id: "42".to_owned(),
+            },
+            AetherPhoneDataPayload::PhotoFullChunk {
+                photo_id: "42".to_owned(),
+                file_name: "IMG_0042.jpg".to_owned(),
+                total_size: 4,
+                offset: 0,
+                data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                eof: true,
+                sha256_hex: Some(
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+                ),
+            },
+            AetherPhoneDataPayload::RequestContacts {
+                query: "Luc".to_owned(),
+                limit: 25,
+            },
+            AetherPhoneDataPayload::ContactsResponse {
+                contacts: vec![AetherContactEntry {
+                    contact_id: "c-7".to_owned(),
+                    display_name: "Luca Rossi".to_owned(),
+                    phone_number: "+39 333 111 2222".to_owned(),
+                }],
+                permission_missing: false,
+            },
+            AetherPhoneDataPayload::DialPhone {
+                phone_number: "+39 333 111 2222".to_owned(),
+            },
+            AetherPhoneDataPayload::TakeRemotePhoto {
+                mode: AetherRemoteCaptureMode::DocumentScan,
+            },
+            AetherPhoneDataPayload::RemotePhotoStatus {
+                ok: true,
+                detail: "captured".to_owned(),
+            },
+        ];
+        for (idx, payload) in variants.into_iter().enumerate() {
+            let core_msg = AetherPhoneData {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                request_id: format!("req-{idx}"),
+                payload,
+                timestamp_unix: 1_735_001_000 + idx as u64,
+            };
+            core_msg.validate().expect("sample core PhoneDataV2 valid");
+            let ffi = FfiAetherPhoneData::from(core_msg.clone());
+            let back = AetherPhoneData::from(ffi);
+            assert_eq!(back, core_msg, "lossless conversion for variant {idx}");
+        }
+
+        // 2. Live QUIC loopback: local validation + unseen replay + outbound roundtrip + disconnect cleanup.
+        let rt = shared_runtime().expect("shared runtime");
+        let (server, mut host_events, addr, cert, pin) = rt.block_on(async {
+            let identity =
+                HostIdentity::generate(&["velox.local", "127.0.0.1"]).expect("identity");
+            let fp = identity.cert_sha256.clone();
+            let (server, host_events) = QuicHostServer::bind(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                identity,
+                HostSessionConfig {
+                    host_platform: PlatformKind::Windows,
+                    capabilities: DeviceCapabilities {
+                        supports_touch: false,
+                        supports_mouse_keyboard: true,
+                        supports_clipboard: true,
+                    },
+                    default_codec: CodecId::H264,
+                    width: 1280,
+                    height: 720,
+                    fps: 60,
+                    require_pairing_code: true,
+                },
+            )
+            .expect("bind host");
+            let addr = server.local_addr();
+            let pin = server.pairing_code().to_owned();
+            (server, host_events, addr, fp, pin)
+        });
+
+        struct NoopCb;
+        impl ClientSessionCallback for NoopCb {
+            fn on_video_frame(&self, _: FfiVideoFrame) {}
+            fn on_audio_pcm(&self, _: Vec<u8>, _: u32, _: u8) {}
+            fn on_clipboard(&self, _: String) {}
+            fn on_clipboard_image(&self, _: u32, _: u32, _: Vec<u8>) {}
+            fn on_file_received(&self, _: String, _: String, _: u32) {}
+            fn on_stats(&self, _: FfiSessionStats) {}
+            fn on_disconnected(&self, _: String) {}
+        }
+
+        let client = VeloxClientHandle::connect(
+            addr.ip().to_string(),
+            addr.port(),
+            Some(cert),
+            Some(pin),
+            "AndroidPhoneDataTest".to_owned(),
+            FfiCodec::H264,
+            FfiQualityProfile::Balanced,
+            Box::new(NoopCb),
+        )
+        .expect("connect");
+
+        let connected = rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::ClientConnected { .. })) => return true,
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            false
+        });
+        assert!(connected, "host must observe ClientConnected");
+
+        // Invalid PhoneDataV2 payloads MUST be rejected locally before wire send.
+        let mut bad_schema = FfiAetherPhoneData::from(AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "req-bad-schema".to_owned(),
+            payload: AetherPhoneDataPayload::RequestSmsThreads { limit: 10 },
+            timestamp_unix: 1_735_002_000,
+        });
+        bad_schema.schema_version = 0;
+        assert!(client.send_phone_data_v2(bad_schema).is_err());
+
+        let mut bad_req_id = FfiAetherPhoneData::from(AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "req-ok".to_owned(),
+            payload: AetherPhoneDataPayload::RequestSmsThreads { limit: 10 },
+            timestamp_unix: 1_735_002_001,
+        });
+        bad_req_id.request_id.clear();
+        assert!(client.send_phone_data_v2(bad_req_id).is_err());
+
+        // Host sends PhoneDataV2 BEFORE client attaches callback -> unseen replay.
+        let host_req = AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "req-sms-1".to_owned(),
+            payload: AetherPhoneDataPayload::RequestSmsThreads { limit: 12 },
+            timestamp_unix: 1_735_002_010,
+        };
+        rt.block_on(async {
+            assert_eq!(
+                server
+                    .send_phone_data_v2(host_req.clone())
+                    .await
+                    .expect("host send_phone_data_v2"),
+                1
+            );
+        });
+        std::thread::sleep(Duration::from_millis(80));
+
+        let seen: Arc<Mutex<Vec<FfiAetherPhoneData>>> = Arc::new(Mutex::new(Vec::new()));
+        struct CapturePhoneData(Arc<Mutex<Vec<FfiAetherPhoneData>>>);
+        impl PhoneDataV2Callback for CapturePhoneData {
+            fn on_phone_data_v2(&self, data: FfiAetherPhoneData) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(data);
+                }
+            }
+        }
+        client.set_phone_data_v2_callback(Some(Box::new(CapturePhoneData(Arc::clone(&seen)))));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if seen.lock().map(|g| !g.is_empty()).unwrap_or(false) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            seen.lock().expect("seen lock").as_slice(),
+            &[FfiAetherPhoneData::from(host_req)]
+        );
+
+        // Outbound Android -> Host PhotoListResponse roundtrip.
+        let phone_resp = FfiAetherPhoneData::from(AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "req-photo-1".to_owned(),
+            payload: AetherPhoneDataPayload::PhotoListResponse {
+                items: vec![AetherPhotoItem {
+                    photo_id: "1001".to_owned(),
+                    file_name: "DCIM_1001.jpg".to_owned(),
+                    album: "Camera".to_owned(),
+                    width: 1920,
+                    height: 1080,
+                    size_bytes: 512_000,
+                    timestamp_unix: 1_735_002_020,
+                    thumb_jpeg: vec![0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xD9],
+                }],
+                total_count: 1,
+                permission_missing: false,
+            },
+            timestamp_unix: 1_735_002_021,
+        });
+        client
+            .send_phone_data_v2(phone_resp.clone())
+            .expect("send_phone_data_v2");
+
+        let saw_resp = rt.block_on(async {
+            let h_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < h_deadline {
+                let rem = h_deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::PhoneDataV2 { data, .. })) => {
+                        if FfiAetherPhoneData::from(data) == phone_resp {
+                            return true;
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            false
+        });
+        assert!(saw_resp, "host must receive PhoneDataV2 PhotoListResponse");
+
+        client.disconnect();
+        assert!(client
+            .phone_data_v2_slot
+            .lock()
+            .expect("phone_data slot")
+            .callback
+            .is_none());
+        assert!(client.send_phone_data_v2(phone_resp).is_err());
+
+        rt.block_on(async {
+            server.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn client_host_wol_info_callback_replay_and_wol_on_interfaces_ffi() {
+        // 1. Validate send_wake_on_lan_on_interfaces_ffi error & success paths.
+        assert!(send_wake_on_lan_on_interfaces_ffi(
+            "FF:FF:FF:FF:FF:FF".to_owned(),
+            Some("192.168.1.50".to_owned()),
+            vec![],
+        )
+        .is_err());
+        assert!(send_wake_on_lan_on_interfaces_ffi(
+            "not-a-mac".to_owned(),
+            None,
+            vec![FfiWolLanInterface {
+                local_ip: "192.168.1.20".to_owned(),
+                subnet_broadcast: "192.168.1.255".to_owned(),
+            }],
+        )
+        .is_err());
+
+        // Malformed interface strings must be ignored safely and fall back to default WoL send.
+        let sent = send_wake_on_lan_on_interfaces_ffi(
+            "D8-BB-C1-12-34-56".to_owned(),
+            Some("192.168.1.50:47984".to_owned()),
+            vec![FfiWolLanInterface {
+                local_ip: "bad-ip".to_owned(),
+                subnet_broadcast: "bad-bcast".to_owned(),
+            }],
+        )
+        .expect("send_wake_on_lan_on_interfaces_ffi fallback");
+        assert!(sent >= 1, "expected at least one WoL Magic Packet sent");
+
+        // 2. Validate mac_address propagation on QR and Extended Pairing URI FFI parsers.
+        let cert = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let vid = derive_velox_id(cert.to_owned());
+        let qr_uri = format!(
+            "velox://qr?id={vid}&name=StudioPC&cert={cert}&host=192.168.1.44&port=47984&mac=d8-bb-c1-12-34-56"
+        );
+        let qr = parse_velox_qr_uri_ffi(qr_uri).expect("parse qr with mac");
+        assert_eq!(qr.mac_address.as_deref(), Some("D8:BB:C1:12:34:56"));
+
+        let ext_uri = format!(
+            "velox://pair?host=192.168.1.44&port=47984&fp={cert}&code=ABCD-1234&lan=192.168.1.44&mac=d8:bb:c1:12:34:56"
+        );
+        let ext = parse_extended_pairing_uri_ffi(ext_uri).expect("parse ext pair with mac");
+        assert_eq!(ext.mac_address.as_deref(), Some("D8:BB:C1:12:34:56"));
+
+        // 3. Validate HostWolInfo unseen-replay, live delivery, and disconnect cleanup.
+        let rt = shared_runtime().expect("runtime");
+        let identity = HostIdentity::generate(&["localhost", "127.0.0.1"]).expect("identity");
+        let fp = identity.cert_sha256.clone();
+        let (server, mut host_events) = rt.block_on(async {
+            QuicHostServer::bind(
+                "127.0.0.1:0".parse().expect("addr"),
+                identity,
+                HostSessionConfig {
+                    host_platform: PlatformKind::Windows,
+                    capabilities: DeviceCapabilities {
+                        supports_touch: false,
+                        supports_mouse_keyboard: true,
+                        supports_clipboard: true,
+                    },
+                    default_codec: CodecId::H264,
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    require_pairing_code: true,
+                },
+            )
+            .expect("bind host")
+        });
+        let port = server.local_addr().port();
+        let pin = server.pairing_code().to_owned();
+
+        struct NoopClientCb;
+        impl ClientSessionCallback for NoopClientCb {
+            fn on_video_frame(&self, _frame: FfiVideoFrame) {}
+            fn on_audio_pcm(&self, _pcm_le_bytes: Vec<u8>, _sample_rate: u32, _channels: u8) {}
+            fn on_clipboard(&self, _text: String) {}
+            fn on_clipboard_image(&self, _width: u32, _height: u32, _png_bytes: Vec<u8>) {}
+            fn on_file_received(&self, _root_name: String, _saved_path: String, _files_count: u32) {}
+            fn on_stats(&self, _stats: FfiSessionStats) {}
+            fn on_disconnected(&self, _reason: String) {}
+        }
+
+        let client = VeloxClientHandle::connect(
+            "127.0.0.1".to_owned(),
+            port,
+            Some(fp),
+            Some(pin),
+            "Pixel-WoL-Test".to_owned(),
+            FfiCodec::H264,
+            FfiQualityProfile::Auto,
+            Box::new(NoopClientCb),
+        )
+        .expect("connect client");
+
+        let client_id = rt.block_on(async {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, host_events.recv()).await {
+                    Ok(Some(HostEvent::ClientConnected(_))) => {
+                        let clients = server.connected_clients_info().await;
+                        if let Some(c) = clients.iter().find(|c| c.client_name == "Pixel-WoL-Test") {
+                            return c.client_id;
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            panic!("host did not emit ClientConnected");
+        });
+
+        // Push HostWolInfo BEFORE Android registers HostWolInfoCallback to verify unseen replay.
+        let pushed = rt
+            .block_on(server.send_host_wol_info_to(
+                client_id,
+                "D8:BB:C1:12:34:56".to_owned(),
+                Some("192.168.1.44".to_owned()),
+            ))
+            .expect("send_host_wol_info_to");
+        assert_eq!(pushed, 1);
+
+        let slot_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < slot_deadline {
+            let ready = client
+                .host_wol_info_slot
+                .lock()
+                .expect("host_wol_info slot")
+                .latest
+                .is_some();
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        type CapturedWolEvents = Arc<Mutex<Vec<(String, Option<String>)>>>;
+        struct CaptureWolInfo(CapturedWolEvents);
+        impl HostWolInfoCallback for CaptureWolInfo {
+            fn on_host_wol_info(&self, mac_address: String, lan_ip: Option<String>) {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.push((mac_address, lan_ip));
+                }
+            }
+        }
+
+        let seen: CapturedWolEvents = Arc::new(Mutex::new(Vec::new()));
+        client.set_host_wol_info_callback(Some(Box::new(CaptureWolInfo(Arc::clone(&seen)))));
+
+        let replay_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < replay_deadline {
+            if !seen.lock().expect("seen").is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            seen.lock().expect("seen").as_slice(),
+            &[("D8:BB:C1:12:34:56".to_owned(), Some("192.168.1.44".to_owned()))]
+        );
+
+        // Live push after callback is already attached.
+        let pushed2 = rt
+            .block_on(server.send_host_wol_info_to(
+                client_id,
+                "02:1A:2B:3C:4D:5E".to_owned(),
+                None,
+            ))
+            .expect("send_host_wol_info_to 2");
+        assert_eq!(pushed2, 1);
+
+        let live_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < live_deadline {
+            if seen.lock().expect("seen").len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            seen.lock().expect("seen").last(),
+            Some(&("02:1A:2B:3C:4D:5E".to_owned(), None))
+        );
+
+        // Disconnect clears slot cleanly.
+        client.disconnect();
+        assert!(client
+            .host_wol_info_slot
+            .lock()
+            .expect("host_wol_info slot")
+            .callback
+            .is_none());
+        assert!(client
+            .host_wol_info_slot
+            .lock()
+            .expect("host_wol_info slot")
+            .latest
+            .is_none());
 
         rt.block_on(async {
             server.shutdown().await;

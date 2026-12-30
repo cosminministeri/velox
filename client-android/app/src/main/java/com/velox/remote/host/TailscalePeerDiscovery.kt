@@ -419,6 +419,7 @@ object TailscalePeerDiscovery {
                 val peerPort = parsed.port.toInt().takeIf { it in 1..65_535 } ?: DEFAULT_VELOX_PORT
                 val peerUserTag = VeloxPrefs.sanitizeUserTag(parsed.userTag)
                 val peerVeloxId = sanitizeVeloxId(parsed.veloxId)
+                val peerMacAddress = VeloxPrefs.normalizeMacAddress(parsed.macAddress)
 
                 found.add(
                     DiscoveredPeer(
@@ -431,6 +432,7 @@ object TailscalePeerDiscovery {
                         veloxActive = true,
                         userTag = peerUserTag,
                         veloxId = peerVeloxId,
+                        macAddress = peerMacAddress,
                         rttMs = measuredRttMs,
                     ),
                 )

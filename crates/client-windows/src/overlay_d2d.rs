@@ -1,4 +1,4 @@
-//! Lightweight native Direct2D + DirectWrite in-session Overlay Menu ("Fluent Glass"),
+//! Lightweight native Direct2D + DirectWrite in-session Overlay Menu ("Aether Glass"),
 //! discreet `V` badge, Reconnecting banner, Co-op Laser Pointer layer, and integrated
 //! `File & Progetti (Ag-Sync)` transfer & remote browser panel.
 //!
@@ -8,10 +8,11 @@
 //! - Zero WebView / Electron overhead and zero interference with DXGI `FLIP_DISCARD` rendering
 //! - Never steals keyboard focus from the viewer window (`WS_EX_NOACTIVATE` + `MA_NOACTIVATE`)
 //! - Stays properly anchored on top in both Windowed mode (default) and Borderless Fullscreen (`F11`)
-//! - Fluent Glass visual identity (`rgba(11, 17, 30, 0.84)` translucent glass, `0.06/0.10` veils,
-//!   `1px` `rgba(255, 255, 255, 0.14)` border, `rgba(255, 255, 255, 0.22)` top-highlight,
-//!   coherent soft drop shadow, `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`, and 150ms Quiet-When-Idle
-//!   ease-out micro-animations) matching the Windows 11 Velox Dashboard.
+//! - Aether Glass visual identity (`rgba(21, 21, 24, 0.90)` translucent graphite glass,
+//!   `rgba(235, 242, 255, 0.062/0.105)` veils, `1px` `rgba(255, 255, 255, 0.12)` hairline border,
+//!   `rgba(255, 255, 255, 0.18)` top specular rim, Aether Sky `#6EB5FF` accent, coherent soft drop
+//!   shadow, `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`, and 150ms Quiet-When-Idle ease-out
+//!   micro-animations) matching the Windows 11 Velox Dashboard and Android Aether Glass theme.
 
 use std::time::{Duration, Instant};
 
@@ -54,9 +55,9 @@ pub const BADGE_TOAST_WIDTH_DIP: f32 = 256.0;
 /// Total collapsed toast toolbar width (`V` + gap + toast pill) in DIPs (`296.0`).
 pub const BADGE_TOAST_TOTAL_WIDTH_DIP: f32 =
     BADGE_SIZE_DIP + BADGE_GAP_DIP + BADGE_TOAST_WIDTH_DIP;
-/// Floating Obsidian Glass reconnecting pill width in DIPs.
+/// Floating Aether Glass reconnecting pill width in DIPs.
 pub const BADGE_RECONNECT_WIDTH_DIP: f32 = 348.0;
-/// Floating Obsidian Glass reconnecting pill height in DIPs.
+/// Floating Aether Glass reconnecting pill height in DIPs.
 pub const BADGE_RECONNECT_HEIGHT_DIP: f32 = 38.0;
 /// Expanded Main Overlay Menu width in DIPs.
 pub const MENU_WIDTH_DIP: f32 = 304.0;
@@ -72,12 +73,12 @@ pub const CLIPBOARD_LIST_VISIBLE_ROWS: usize = 10;
 pub const LASER_PING_TTL: Duration = Duration::from_millis(1_800);
 /// Maximum concurrent active co-op laser pings retained in the overlay layer.
 pub const MAX_ACTIVE_LASER_PINGS: usize = 16;
-/// Duration of Fluent Glass micro-animations (panel reveal, smooth hover, toast & reconnect).
+/// Duration of Aether Glass micro-animations (panel reveal, smooth hover, toast & reconnect).
 pub const OVERLAY_ANIM_DURATION: Duration = Duration::from_millis(150);
 /// Vertical slide-in travel distance in DIPs for panel, banner, and toast entrances.
 pub const OVERLAY_SLIDE_IN_DIP: f32 = 6.0;
 
-/// Cubic ease-out curve (`0.0..=1.0 -> 0.0..=1.0`) for snappy Fluent Glass transitions.
+/// Cubic ease-out curve (`0.0..=1.0 -> 0.0..=1.0`) for snappy Aether Glass transitions.
 #[cfg_attr(not(windows), allow(dead_code))]
 #[inline]
 pub fn ease_out_cubic(t: f32) -> f32 {
@@ -1111,7 +1112,7 @@ pub fn compute_revealed_toolbar_layout(vm: &OverlayRenderVm) -> OverlayLayout {
 }
 
 /// Computes single-source-of-truth DIP dimensions and hit regions for:
-/// - Floating Obsidian Glass Reconnecting pill (`348×38` DIP) whenever auto-reconnect is active
+/// - Floating Aether Glass Reconnecting pill (`348×38` DIP) whenever auto-reconnect is active
 /// - Auto-Hide Aether Glass Floating Toolbar (top-center capsule when revealed, thin `48×5`
 ///   centered handle when hidden, `168×34` live progress pill during active transfers, or
 ///   `296×34` toast bar while a transient transfer toast is active)
@@ -1813,62 +1814,66 @@ mod win_impl {
         }
     }
 
-    // Windows 11 Fluent Glass palette:
-    // - Clean translucent surface `rgba(11, 17, 30, 0.84)` + luminous overhead sheen
-    // - Card/row veil `rgba(255, 255, 255, 0.06)` (rest) -> `rgba(255, 255, 255, 0.10)` (hover)
-    // - Crisp 1px glass border `rgba(255, 255, 255, 0.14)` + top-highlight `rgba(255, 255, 255, 0.22)`
-    // - High-contrast typography (WCAG AA+ even over pure-white desktop video).
+    // Aether Glass palette (100% parity with Velox Dashboard `ui_d2d.rs` & Android `VeloxTheme.kt`):
+    // - Translucent graphite surface `rgba(21, 21, 24, 0.90)` + elevated card veil
+    //   `rgba(235, 242, 255, 0.062)` (rest) -> `rgba(235, 242, 255, 0.105)` (hover)
+    // - Crisp 1px hairline border `rgba(255, 255, 255, 0.12)` + top specular rim `rgba(255, 255, 255, 0.18)`
+    // - Primary accent: Aether Sky `#6EB5FF` (active glass pill `0.22`, border `0.48`, solid CTA ink `#101114`)
+    // - Semantic Apple/Aether colors: online `#32D74B`, warning `#FF9F0A`, danger `#FF453A`, purple `#BF5AF2`
     const C_TRANSPARENT: D2D1_COLOR_F = rgba(0, 0, 0, 0.0);
     const C_AETHER_TOOLBAR_BG: D2D1_COLOR_F = rgba(21, 21, 24, 0.86);
-    const C_AETHER_TOOLBAR_RIM: D2D1_COLOR_F = rgba(255, 255, 255, 0.14);
+    const C_AETHER_TOOLBAR_RIM: D2D1_COLOR_F = rgba(255, 255, 255, 0.18);
     const C_AETHER_TOOLBAR_BORDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.12);
-    const C_AETHER_STATS_BG: D2D1_COLOR_F = rgba(255, 255, 255, 0.05);
-    const C_AETHER_STATS_BORDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.08);
+    const C_AETHER_STATS_BG: D2D1_COLOR_F = rgba(235, 242, 255, 0.062);
+    const C_AETHER_STATS_BORDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.10);
     const C_AETHER_HANDLE_REST: D2D1_COLOR_F = rgba(255, 255, 255, 0.28);
     const C_AETHER_HANDLE_HOVER: D2D1_COLOR_F = rgba(255, 255, 255, 0.62);
     const C_AETHER_HANDLE_SHADOW: D2D1_COLOR_F = rgba(0, 0, 0, 0.34);
-    const C_EMERALD_BG: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 0.18);
-    const C_EMERALD_BG_HOVER: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 0.28);
-    const C_EMERALD_BORDER: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 0.56);
-    const C_RED_LATENCY: D2D1_COLOR_F = rgba(0xFB, 0x71, 0x85, 1.0);
-    const C_GLASS_BASE: D2D1_COLOR_F = rgba(11, 17, 30, 0.84);
-    const C_PANEL_TOP: D2D1_COLOR_F = rgba(18, 27, 45, 0.86);
-    const C_PANEL_MID: D2D1_COLOR_F = rgba(13, 20, 35, 0.85);
-    const C_VEIL_REST: D2D1_COLOR_F = rgba(255, 255, 255, 0.06);
-    const C_VEIL_HOVER: D2D1_COLOR_F = rgba(255, 255, 255, 0.10);
-    const C_VEIL_PRESS: D2D1_COLOR_F = rgba(255, 255, 255, 0.14);
-    const C_VEIL_ACTIVE_REST: D2D1_COLOR_F = rgba(0x00, 0xD4, 0xFF, 0.11);
-    const C_VEIL_ACTIVE_HOVER: D2D1_COLOR_F = rgba(0x00, 0xD4, 0xFF, 0.19);
-    const C_GLASS_BORDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.14);
-    const C_GLASS_BORDER_SOFT: D2D1_COLOR_F = rgba(255, 255, 255, 0.10);
-    const C_GLASS_BORDER_HOVER: D2D1_COLOR_F = rgba(255, 255, 255, 0.24);
-    const C_TOP_HIGHLIGHT: D2D1_COLOR_F = rgba(255, 255, 255, 0.22);
-    const C_TOP_HIGHLIGHT_ACCENT: D2D1_COLOR_F = rgba(255, 255, 255, 0.30);
-    const C_INSET_BG: D2D1_COLOR_F = rgba(5, 9, 18, 0.44);
-    const C_CYAN_BORDER: D2D1_COLOR_F = rgba(0x00, 0xD4, 0xFF, 0.48);
-    const C_CYAN_BORDER_HOVER: D2D1_COLOR_F = rgba(0x00, 0xD4, 0xFF, 0.84);
-    const C_GRAD_CYAN: D2D1_COLOR_F = rgba(0x00, 0xD4, 0xFF, 1.0);
-    const C_GRAD_BLUE: D2D1_COLOR_F = rgba(0x25, 0x63, 0xEB, 1.0);
-    const C_ACTIVE_GRAD_START: D2D1_COLOR_F = rgba(0x03, 0x69, 0xA1, 0.92);
-    const C_ACTIVE_GRAD_END: D2D1_COLOR_F = rgba(0x25, 0x63, 0xEB, 0.92);
-    const C_ACTIVE_GRAD_HOVER_START: D2D1_COLOR_F = rgba(0x02, 0x84, 0xC7, 0.98);
-    const C_ACTIVE_GRAD_HOVER_END: D2D1_COLOR_F = rgba(0x1D, 0x4E, 0xD8, 0.98);
+
+    const C_GLASS_BASE: D2D1_COLOR_F = rgba(21, 21, 24, 0.90);
+    const C_PANEL_TOP: D2D1_COLOR_F = rgba(30, 31, 36, 0.92);
+    const C_PANEL_MID: D2D1_COLOR_F = rgba(24, 24, 28, 0.91);
+    const C_VEIL_REST: D2D1_COLOR_F = rgba(235, 242, 255, 0.062);
+    const C_VEIL_HOVER: D2D1_COLOR_F = rgba(235, 242, 255, 0.105);
+    const C_VEIL_PRESS: D2D1_COLOR_F = rgba(235, 242, 255, 0.145);
+    const C_VEIL_ACTIVE_REST: D2D1_COLOR_F = rgba(110, 181, 255, 0.22);
+    const C_VEIL_ACTIVE_HOVER: D2D1_COLOR_F = rgba(110, 181, 255, 0.30);
+    const C_GLASS_BORDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.12);
+    const C_GLASS_BORDER_SOFT: D2D1_COLOR_F = rgba(255, 255, 255, 0.08);
+    const C_GLASS_BORDER_HOVER: D2D1_COLOR_F = rgba(255, 255, 255, 0.20);
+    const C_TOP_HIGHLIGHT: D2D1_COLOR_F = rgba(255, 255, 255, 0.18);
+    const C_TOP_HIGHLIGHT_ACCENT: D2D1_COLOR_F = rgba(255, 255, 255, 0.28);
+    const C_INSET_BG: D2D1_COLOR_F = rgba(12, 12, 15, 0.50);
+
+    const C_ACCENT_SKY: D2D1_COLOR_F = rgba(0x6E, 0xB5, 0xFF, 1.0);
+    const C_ACCENT_SKY_HOVER: D2D1_COLOR_F = rgba(0x88, 0xC4, 0xFF, 1.0);
+    const C_ACCENT_BLUE: D2D1_COLOR_F = rgba(0x0A, 0x84, 0xFF, 1.0);
+    const C_ACCENT_INK: D2D1_COLOR_F = rgba(0x10, 0x11, 0x14, 1.0);
+    const C_ACCENT_BORDER: D2D1_COLOR_F = rgba(110, 181, 255, 0.48);
+    const C_ACCENT_BORDER_HOVER: D2D1_COLOR_F = rgba(110, 181, 255, 0.78);
     const C_TRACK_BG: D2D1_COLOR_F = rgba(255, 255, 255, 0.10);
-    const C_CYAN: D2D1_COLOR_F = rgba(0x22, 0xD3, 0xEE, 1.0);
     const C_WHITE: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 1.0);
-    const C_EMERALD: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 1.0);
-    const C_TOAST_OK_VEIL: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 0.14);
-    const C_TOAST_OK_HOVER_VEIL: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 0.22);
-    const C_TOAST_OK_BORDER: D2D1_COLOR_F = rgba(0x34, 0xD3, 0x99, 0.56);
-    const C_AMBER: D2D1_COLOR_F = rgba(0xFB, 0xBF, 0x24, 1.0);
-    const C_ROSE: D2D1_COLOR_F = rgba(0xFD, 0xA4, 0xAF, 1.0);
-    const C_ROSE_BG: D2D1_COLOR_F = rgba(0xFB, 0x71, 0x85, 0.14);
-    const C_ROSE_HOVER: D2D1_COLOR_F = rgba(0xFB, 0x71, 0x85, 0.24);
-    const C_ROSE_BORDER: D2D1_COLOR_F = rgba(0xFB, 0x71, 0x85, 0.42);
-    const C_ROSE_BORDER_HOVER: D2D1_COLOR_F = rgba(0xFB, 0x71, 0x85, 0.72);
-    const C_TEXT_PRIMARY: D2D1_COLOR_F = rgba(0xF8, 0xFA, 0xFC, 1.0);
-    const C_TEXT_SECONDARY: D2D1_COLOR_F = rgba(0xB8, 0xC7, 0xDC, 1.0);
-    const C_TEXT_MUTED: D2D1_COLOR_F = rgba(0x94, 0xA8, 0xC4, 1.0);
+
+    const C_GREEN: D2D1_COLOR_F = rgba(0x32, 0xD7, 0x4B, 1.0);
+    const C_GREEN_BG: D2D1_COLOR_F = rgba(0x32, 0xD7, 0x4B, 0.16);
+    const C_GREEN_BG_HOVER: D2D1_COLOR_F = rgba(0x32, 0xD7, 0x4B, 0.26);
+    const C_GREEN_BORDER: D2D1_COLOR_F = rgba(0x32, 0xD7, 0x4B, 0.48);
+    const C_AMBER: D2D1_COLOR_F = rgba(0xFF, 0x9F, 0x0A, 1.0);
+    const C_PURPLE: D2D1_COLOR_F = rgba(0xBF, 0x5A, 0xF2, 1.0);
+    const C_PURPLE_BG: D2D1_COLOR_F = rgba(0xBF, 0x5A, 0xF2, 0.18);
+    const C_PURPLE_BG_HOVER: D2D1_COLOR_F = rgba(0xBF, 0x5A, 0xF2, 0.28);
+    const C_PURPLE_BORDER: D2D1_COLOR_F = rgba(0xBF, 0x5A, 0xF2, 0.48);
+    const C_PURPLE_BORDER_HOVER: D2D1_COLOR_F = rgba(0xBF, 0x5A, 0xF2, 0.78);
+    const C_DANGER: D2D1_COLOR_F = rgba(0xFF, 0x45, 0x3A, 1.0);
+    const C_DANGER_TEXT: D2D1_COLOR_F = rgba(0xFF, 0x82, 0x7A, 1.0);
+    const C_DANGER_BG: D2D1_COLOR_F = rgba(0xFF, 0x45, 0x3A, 0.18);
+    const C_DANGER_HOVER: D2D1_COLOR_F = rgba(0xFF, 0x45, 0x3A, 0.30);
+    const C_DANGER_BORDER: D2D1_COLOR_F = rgba(0xFF, 0x45, 0x3A, 0.45);
+    const C_DANGER_BORDER_HOVER: D2D1_COLOR_F = rgba(0xFF, 0x45, 0x3A, 0.76);
+
+    const C_TEXT_PRIMARY: D2D1_COLOR_F = rgba(0xF5, 0xF5, 0xF7, 1.0);
+    const C_TEXT_SECONDARY: D2D1_COLOR_F = rgba(0xAE, 0xAE, 0xB4, 1.0);
+    const C_TEXT_MUTED: D2D1_COLOR_F = rgba(0x8E, 0x8E, 0x93, 1.0);
 
     fn to_wide_nul(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -2252,7 +2257,7 @@ mod win_impl {
                 );
                 if let Ok(br) = self
                     .rt
-                    .CreateSolidColorBrush(&rgba(2, 6, 16, alpha * alpha_scale), None)
+                    .CreateSolidColorBrush(&rgba(0, 0, 0, alpha * alpha_scale), None)
                 {
                     self.rt
                         .FillRoundedRectangle(&to_rounded(shadow_r, radius + spread), &br);
@@ -2278,7 +2283,7 @@ mod win_impl {
                 );
                 if let Ok(br) = self
                     .rt
-                    .CreateSolidColorBrush(&rgba(2, 6, 16, alpha * alpha_scale), None)
+                    .CreateSolidColorBrush(&rgba(0, 0, 0, alpha * alpha_scale), None)
                 {
                     self.rt
                         .FillRoundedRectangle(&to_rounded(shadow_r, radius + spread), &br);
@@ -2407,8 +2412,8 @@ mod win_impl {
                         x: cx + half,
                         y: cy + half,
                     },
-                    mul_alpha(C_GRAD_CYAN, alpha),
-                    mul_alpha(C_GRAD_BLUE, alpha),
+                    mul_alpha(C_ACCENT_SKY, alpha),
+                    mul_alpha(C_ACCENT_BLUE, alpha),
                 ) {
                     self.rt.DrawGeometry(&geo, &grad, 2.3, None);
                     return;
@@ -2790,45 +2795,38 @@ mod win_impl {
             }
         }
 
-        unsafe fn fill_cyan_blue_gradient_pill(
+        unsafe fn fill_aether_primary_pill(
             &self,
             rect: DipRect,
             radius: f32,
             hover_t: f32,
         ) {
             let rr = to_rounded(rect, radius);
-            let start = lerp_color(C_ACTIVE_GRAD_START, C_ACTIVE_GRAD_HOVER_START, hover_t);
-            let end = lerp_color(C_ACTIVE_GRAD_END, C_ACTIVE_GRAD_HOVER_END, hover_t);
-            if let Ok(grad) = self.make_linear_gradient(
-                D2D_POINT_2F {
-                    x: rect.x,
-                    y: rect.y,
-                },
-                D2D_POINT_2F {
-                    x: rect.x + rect.w,
-                    y: rect.y + rect.h,
-                },
-                start,
-                end,
-            ) {
-                self.rt.FillRoundedRectangle(&rr, &grad);
-            } else if let Ok(fb) = self.rt.CreateSolidColorBrush(&C_VEIL_ACTIVE_HOVER, None) {
+            let fill = lerp_color(C_ACCENT_SKY, C_ACCENT_SKY_HOVER, hover_t);
+            if let Ok(fb) = self.rt.CreateSolidColorBrush(&fill, None) {
                 self.rt.FillRoundedRectangle(&rr, &fb);
             }
             self.draw_top_rim(rect, radius, C_TOP_HIGHLIGHT_ACCENT);
-            if let Ok(border_grad) = self.make_linear_gradient(
-                D2D_POINT_2F {
-                    x: rect.x,
-                    y: rect.y,
-                },
-                D2D_POINT_2F {
-                    x: rect.x + rect.w,
-                    y: rect.y,
-                },
-                C_GRAD_CYAN,
-                C_GRAD_BLUE,
-            ) {
-                self.rt.DrawRoundedRectangle(&rr, &border_grad, 1.0, None);
+            if let Ok(sb) = self.rt.CreateSolidColorBrush(&C_ACCENT_SKY_HOVER, None) {
+                self.rt.DrawRoundedRectangle(&rr, &sb, 1.0, None);
+            }
+        }
+
+        unsafe fn fill_aether_active_glass_pill(
+            &self,
+            rect: DipRect,
+            radius: f32,
+            hover_t: f32,
+        ) {
+            let rr = to_rounded(rect, radius);
+            let fill = lerp_color(C_VEIL_ACTIVE_REST, C_VEIL_ACTIVE_HOVER, hover_t);
+            let border = lerp_color(C_ACCENT_BORDER, C_ACCENT_BORDER_HOVER, hover_t);
+            if let Ok(fb) = self.rt.CreateSolidColorBrush(&fill, None) {
+                self.rt.FillRoundedRectangle(&rr, &fb);
+            }
+            self.draw_top_rim(rect, radius, C_TOP_HIGHLIGHT);
+            if let Ok(sb) = self.rt.CreateSolidColorBrush(&border, None) {
+                self.rt.DrawRoundedRectangle(&rr, &sb, 1.0, None);
             }
         }
 
@@ -2841,8 +2839,9 @@ mod win_impl {
             pressed: Option<OverlayAction>,
         ) {
             let pill = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
-            self.draw_soft_shadow(pill, 11.0, 1.0);
-            let rr = to_rounded(pill, 11.0);
+            let cap_r = pill.h * 0.5;
+            self.draw_soft_shadow_pill(pill, cap_r, 1.0);
+            let rr = to_rounded(pill, cap_r);
             if let Ok(grad) = self.make_three_stop_vertical_gradient(
                 pill,
                 C_PANEL_TOP,
@@ -2856,28 +2855,17 @@ mod win_impl {
             if let Ok(veil_b) = self.rt.CreateSolidColorBrush(&C_VEIL_REST, None) {
                 self.rt.FillRoundedRectangle(&rr, &veil_b);
             }
-            self.draw_top_rim(pill, 11.0, C_TOP_HIGHLIGHT);
-            if let Ok(border_grad) = self.make_linear_gradient(
-                D2D_POINT_2F {
-                    x: pill.x,
-                    y: pill.y,
-                },
-                D2D_POINT_2F {
-                    x: pill.x + pill.w,
-                    y: pill.y,
-                },
-                rgba(0x00, 0xD4, 0xFF, 0.58),
-                rgba(0x25, 0x63, 0xEB, 0.48),
-            ) {
-                self.rt.DrawRoundedRectangle(&rr, &border_grad, 1.0, None);
+            self.draw_top_rim(pill, cap_r, C_TOP_HIGHLIGHT);
+            if let Ok(sb) = self.rt.CreateSolidColorBrush(&C_ACCENT_BORDER, None) {
+                self.rt.DrawRoundedRectangle(&rr, &sb, 1.0, None);
             }
 
-            // Glowing Fluent status beacon on the left
+            // Glowing Aether Sky status beacon on the left
             let dot_x = 18.0f32;
             let dot_y = layout.height_dip * 0.5;
             if let Ok(halo_b) = self
                 .rt
-                .CreateSolidColorBrush(&rgba(0x00, 0xD4, 0xFF, 0.22), None)
+                .CreateSolidColorBrush(&rgba(110, 181, 255, 0.24), None)
             {
                 self.rt.FillEllipse(
                     &D2D1_ELLIPSE {
@@ -2888,7 +2876,7 @@ mod win_impl {
                     &halo_b,
                 );
             }
-            if let Ok(dot_b) = self.rt.CreateSolidColorBrush(&C_GRAD_CYAN, None) {
+            if let Ok(dot_b) = self.rt.CreateSolidColorBrush(&C_ACCENT_SKY, None) {
                 self.rt.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: D2D_POINT_2F { x: dot_x, y: dot_y },
@@ -2929,18 +2917,19 @@ mod win_impl {
             for region in &layout.hits {
                 if region.action == OverlayAction::CancelReconnect {
                     let ht = effective_hover_t(anim, region.action, pressed);
+                    let r = region.rect.h * 0.5;
                     self.fill_and_stroke_rounded(
                         region.rect,
-                        6.5,
-                        lerp_color(C_VEIL_REST, C_ROSE_HOVER, ht),
-                        lerp_color(C_GLASS_BORDER, C_ROSE_BORDER_HOVER, ht),
+                        r,
+                        lerp_color(C_VEIL_REST, C_DANGER_HOVER, ht),
+                        lerp_color(C_GLASS_BORDER, C_DANGER_BORDER_HOVER, ht),
                         1.0,
                     );
                     self.draw_text(
                         "×",
                         &self.formats.pill,
                         region.rect,
-                        lerp_color(C_TEXT_PRIMARY, C_ROSE, ht),
+                        lerp_color(C_TEXT_PRIMARY, C_DANGER_TEXT, ht),
                     );
                 }
             }
@@ -2956,16 +2945,18 @@ mod win_impl {
             if vm.transfer.active {
                 let ht = effective_hover_t(anim, OverlayAction::OpenFilesView, pressed);
                 let badge = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
-                self.draw_glass_pill_surface(badge, 10.0, ht, C_CYAN_BORDER_HOVER, 1.0);
-                self.draw_velox_mark(15.0, layout.height_dip * 0.44, 6.5, true);
+                let cap_r = badge.h * 0.5;
+                self.draw_glass_pill_surface(badge, cap_r, ht, C_ACCENT_BORDER_HOVER, 1.0);
+                self.draw_velox_mark(18.0, layout.height_dip * 0.44, 6.2, true);
                 let label = vm.transfer.compact_badge_text();
                 self.draw_text(
                     &label,
                     &self.formats.small_left,
-                    DipRect::new(28.0, 2.0, layout.width_dip - 34.0, 22.0),
+                    DipRect::new(30.0, 2.0, layout.width_dip - 38.0, 22.0),
                     C_TEXT_PRIMARY,
                 );
-                let track = DipRect::new(7.0, layout.height_dip - 6.0, layout.width_dip - 14.0, 3.5);
+                let track =
+                    DipRect::new(14.0, layout.height_dip - 6.0, layout.width_dip - 28.0, 3.5);
                 self.fill_and_stroke_rounded(track, 1.75, C_TRACK_BG, C_TRANSPARENT, 0.0);
                 let frac = vm.transfer.progress_fraction();
                 if frac > 0.01 {
@@ -2979,12 +2970,18 @@ mod win_impl {
                             x: fill_r.x + fill_r.w,
                             y: fill_r.y,
                         },
-                        C_GRAD_CYAN,
-                        C_GRAD_BLUE,
+                        C_ACCENT_SKY,
+                        C_ACCENT_BLUE,
                     ) {
                         self.rt.FillRoundedRectangle(&to_rounded(fill_r, 1.75), &grad);
                     } else {
-                        self.fill_and_stroke_rounded(fill_r, 1.75, C_CYAN, C_TRANSPARENT, 0.0);
+                        self.fill_and_stroke_rounded(
+                            fill_r,
+                            1.75,
+                            C_ACCENT_SKY,
+                            C_TRANSPARENT,
+                            0.0,
+                        );
                     }
                 }
                 return;
@@ -2999,18 +2996,32 @@ mod win_impl {
                         region.rect.w - 1.0,
                         region.rect.h - 1.0,
                     );
+                    let pill_r = pill.h * 0.5;
                     match region.action {
                         OverlayAction::ToggleMenu => {
                             let laser_glow = vm.laser_mode_enabled;
                             if laser_glow {
-                                self.draw_soft_shadow_pill(pill, 10.0, 1.0);
-                                self.fill_cyan_blue_gradient_pill(pill, 10.0, ht);
+                                self.draw_soft_shadow_pill(pill, pill_r, 1.0);
+                                let rr = to_rounded(pill, pill_r);
+                                if let Ok(base_b) =
+                                    self.rt.CreateSolidColorBrush(&C_GLASS_BASE, None)
+                                {
+                                    self.rt.FillRoundedRectangle(&rr, &base_b);
+                                }
+                                self.fill_and_stroke_rounded(
+                                    pill,
+                                    pill_r,
+                                    lerp_color(C_PURPLE_BG, C_PURPLE_BG_HOVER, ht),
+                                    lerp_color(C_PURPLE_BORDER, C_PURPLE_BORDER_HOVER, ht),
+                                    1.0,
+                                );
+                                self.draw_top_rim(pill, pill_r, C_TOP_HIGHLIGHT);
                             } else {
                                 self.draw_glass_pill_surface(
                                     pill,
-                                    10.0,
+                                    pill_r,
                                     ht,
-                                    C_CYAN_BORDER_HOVER,
+                                    C_ACCENT_BORDER_HOVER,
                                     1.0,
                                 );
                             }
@@ -3027,28 +3038,29 @@ mod win_impl {
                                 let toast_dy = anim.toast_slide_y_dip();
                                 let anim_pill =
                                     DipRect::new(pill.x, pill.y + toast_dy, pill.w, pill.h);
+                                let toast_r = anim_pill.h * 0.5;
                                 let is_ok = (vm.transfer.finished && vm.transfer.success)
                                     || toast.starts_with('✓')
                                     || toast == tr("Appunto inviato al PC")
                                     || toast == tr("Link aperto sul PC");
-                                self.draw_soft_shadow_pill(anim_pill, 10.0, toast_alpha);
-                                let rr = to_rounded(anim_pill, 10.0);
+                                self.draw_soft_shadow_pill(anim_pill, toast_r, toast_alpha);
+                                let rr = to_rounded(anim_pill, toast_r);
                                 if let Ok(base_b) = self.rt.CreateSolidColorBrush(
-                                    &mul_alpha(C_AETHER_TOOLBAR_BG, toast_alpha),
+                                    &mul_alpha(C_GLASS_BASE, toast_alpha),
                                     None,
                                 ) {
                                     self.rt.FillRoundedRectangle(&rr, &base_b);
                                 }
                                 let (veil, border, fg) = if is_ok {
                                     (
-                                        lerp_color(C_TOAST_OK_VEIL, C_TOAST_OK_HOVER_VEIL, ht),
-                                        lerp_color(C_TOAST_OK_BORDER, C_EMERALD, ht),
-                                        C_EMERALD,
+                                        lerp_color(C_GREEN_BG, C_GREEN_BG_HOVER, ht),
+                                        lerp_color(C_GREEN_BORDER, C_GREEN, ht),
+                                        C_GREEN,
                                     )
                                 } else {
                                     (
                                         lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht),
-                                        lerp_color(C_GLASS_BORDER, C_CYAN_BORDER_HOVER, ht),
+                                        lerp_color(C_GLASS_BORDER, C_ACCENT_BORDER_HOVER, ht),
                                         C_TEXT_PRIMARY,
                                     )
                                 };
@@ -3060,8 +3072,8 @@ mod win_impl {
                                 }
                                 self.draw_top_rim(
                                     anim_pill,
-                                    10.0,
-                                    mul_alpha(C_AETHER_TOOLBAR_RIM, toast_alpha),
+                                    toast_r,
+                                    mul_alpha(C_TOP_HIGHLIGHT, toast_alpha),
                                 );
                                 if let Ok(border_b) = self
                                     .rt
@@ -3073,9 +3085,9 @@ mod win_impl {
                                     toast,
                                     &self.formats.small_left,
                                     DipRect::new(
-                                        anim_pill.x + 10.0,
+                                        anim_pill.x + 12.0,
                                         anim_pill.y + 1.0,
-                                        anim_pill.w - 20.0,
+                                        anim_pill.w - 24.0,
                                         anim_pill.h - 2.0,
                                     ),
                                     mul_alpha(fg, toast_alpha),
@@ -3106,7 +3118,7 @@ mod win_impl {
             }
 
             // Revealed Aether Glass Floating Toolbar (`radius: 999px`, `rgba(21,21,24,0.86)`,
-            // `1px` specular top rim `rgba(255,255,255,0.14)`, soft drop shadow).
+            // `1px` specular top rim `rgba(255,255,255,0.18)`, soft drop shadow).
             let slide_dy = -(1.0 - reveal_t) * 14.0;
             let capsule = DipRect::new(
                 0.5,
@@ -3149,9 +3161,9 @@ mod win_impl {
                 );
                 let (badge_text, tier) = format_toolbar_rtt_fps_badge(vm.stats);
                 let tier_col = match tier {
-                    ToolbarLatencyTier::Good => C_EMERALD,
+                    ToolbarLatencyTier::Good => C_GREEN,
                     ToolbarLatencyTier::Warn => C_AMBER,
-                    ToolbarLatencyTier::Bad => C_RED_LATENCY,
+                    ToolbarLatencyTier::Bad => C_DANGER,
                     ToolbarLatencyTier::Unknown => C_TEXT_MUTED,
                 };
                 if let Ok(dot_b) = self
@@ -3204,7 +3216,7 @@ mod win_impl {
                         } else {
                             lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht)
                         };
-                        let border = lerp_color(C_AETHER_STATS_BORDER, C_CYAN_BORDER_HOVER, ht);
+                        let border = lerp_color(C_AETHER_STATS_BORDER, C_ACCENT_BORDER_HOVER, ht);
                         self.fill_and_stroke_rounded(
                             r,
                             pr,
@@ -3232,7 +3244,7 @@ mod win_impl {
                             tr("⇄ File"),
                             &self.formats.pill,
                             r,
-                            mul_alpha(lerp_color(C_TEXT_PRIMARY, C_CYAN, ht), reveal_t),
+                            mul_alpha(lerp_color(C_TEXT_PRIMARY, C_ACCENT_SKY, ht), reveal_t),
                         );
                     }
                     OverlayAction::OpenClipboardView => {
@@ -3253,15 +3265,15 @@ mod win_impl {
                             tr("Appunti"),
                             &self.formats.pill,
                             r,
-                            mul_alpha(lerp_color(C_TEXT_PRIMARY, C_CYAN, ht), reveal_t),
+                            mul_alpha(lerp_color(C_TEXT_PRIMARY, C_ACCENT_SKY, ht), reveal_t),
                         );
                     }
                     OverlayAction::ToggleAudioMute => {
                         let (bg, border, icon_col) = if vm.audio_muted {
                             (
-                                lerp_color(C_ROSE_BG, C_ROSE_HOVER, ht),
-                                lerp_color(C_ROSE_BORDER, C_ROSE_BORDER_HOVER, ht),
-                                C_ROSE,
+                                lerp_color(C_DANGER_BG, C_DANGER_HOVER, ht),
+                                lerp_color(C_DANGER_BORDER, C_DANGER_BORDER_HOVER, ht),
+                                C_DANGER_TEXT,
                             )
                         } else {
                             (
@@ -3291,9 +3303,9 @@ mod win_impl {
                     OverlayAction::ToggleMicrophone => {
                         let (bg, border, icon_col) = if vm.mic_enabled {
                             (
-                                lerp_color(C_EMERALD_BG, C_EMERALD_BG_HOVER, ht),
-                                lerp_color(C_EMERALD_BORDER, C_EMERALD, ht),
-                                C_EMERALD,
+                                lerp_color(C_GREEN_BG, C_GREEN_BG_HOVER, ht),
+                                lerp_color(C_GREEN_BORDER, C_GREEN, ht),
+                                C_GREEN,
                             )
                         } else {
                             (
@@ -3318,9 +3330,9 @@ mod win_impl {
                     OverlayAction::ToggleLaserMode => {
                         let (bg, border, icon_col) = if vm.laser_mode_enabled {
                             (
-                                lerp_color(C_VEIL_ACTIVE_REST, C_VEIL_ACTIVE_HOVER, ht),
-                                lerp_color(C_CYAN_BORDER, C_CYAN_BORDER_HOVER, ht),
-                                C_CYAN,
+                                lerp_color(C_PURPLE_BG, C_PURPLE_BG_HOVER, ht),
+                                lerp_color(C_PURPLE_BORDER, C_PURPLE_BORDER_HOVER, ht),
+                                C_PURPLE,
                             )
                         } else {
                             (
@@ -3348,7 +3360,7 @@ mod win_impl {
                         } else {
                             lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht)
                         };
-                        let border = lerp_color(C_TRANSPARENT, C_CYAN_BORDER, ht);
+                        let border = lerp_color(C_TRANSPARENT, C_ACCENT_BORDER, ht);
                         self.fill_and_stroke_rounded(
                             r,
                             pr,
@@ -3366,15 +3378,15 @@ mod win_impl {
                             &label,
                             &self.formats.pill,
                             r,
-                            mul_alpha(lerp_color(C_TEXT_PRIMARY, C_CYAN, ht), reveal_t),
+                            mul_alpha(lerp_color(C_TEXT_PRIMARY, C_ACCENT_SKY, ht), reveal_t),
                         );
                     }
                     OverlayAction::ToggleFullscreen => {
                         let (bg, border, icon_col) = if vm.is_fullscreen {
                             (
                                 lerp_color(C_VEIL_ACTIVE_REST, C_VEIL_ACTIVE_HOVER, ht),
-                                lerp_color(C_CYAN_BORDER, C_CYAN_BORDER_HOVER, ht),
-                                C_CYAN,
+                                lerp_color(C_ACCENT_BORDER, C_ACCENT_BORDER_HOVER, ht),
+                                C_ACCENT_SKY,
                             )
                         } else {
                             (
@@ -3403,11 +3415,11 @@ mod win_impl {
                     }
                     OverlayAction::Disconnect => {
                         let bg = if is_press {
-                            C_ROSE_HOVER
+                            C_DANGER_HOVER
                         } else {
-                            lerp_color(C_ROSE_BG, C_ROSE_HOVER, ht)
+                            lerp_color(C_DANGER_BG, C_DANGER_HOVER, ht)
                         };
-                        let border = lerp_color(C_ROSE_BORDER, C_ROSE_BORDER_HOVER, ht);
+                        let border = lerp_color(C_DANGER_BORDER, C_DANGER_BORDER_HOVER, ht);
                         self.fill_and_stroke_rounded(
                             r,
                             pr,
@@ -3415,7 +3427,7 @@ mod win_impl {
                             mul_alpha(border, reveal_t),
                             1.0,
                         );
-                        self.draw_icon_close(cx, cy, mul_alpha(C_ROSE, reveal_t));
+                        self.draw_icon_close(cx, cy, mul_alpha(C_DANGER_TEXT, reveal_t));
                     }
                     _ => {}
                 }
@@ -3430,7 +3442,7 @@ mod win_impl {
             pressed: Option<OverlayAction>,
         ) {
             let card = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
-            self.draw_glass_panel_card(card, 14.0);
+            self.draw_glass_panel_card(card, 18.0);
 
             // Header: Velox emblem + title + shortcut hint
             self.draw_velox_mark(22.0, 22.0, 6.5, true);
@@ -3450,14 +3462,14 @@ mod win_impl {
             // Live telemetry recessed glass tray
             self.fill_and_stroke_rounded(
                 layout.stats_rect,
-                8.0,
+                11.0,
                 C_INSET_BG,
                 C_GLASS_BORDER_SOFT,
                 1.0,
             );
             let stats_line = vm.stats_summary();
             let stats_color = if vm.telemetry.zero_copy {
-                C_CYAN
+                C_ACCENT_SKY
             } else {
                 C_TEXT_PRIMARY
             };
@@ -3508,7 +3520,7 @@ mod win_impl {
                     OverlayAction::CloseMenu => {
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            6.5,
+                            region.rect.h * 0.5,
                             if is_press {
                                 C_VEIL_PRESS
                             } else {
@@ -3644,17 +3656,17 @@ mod win_impl {
                         );
                     }
                     OverlayAction::OpenFilesView => {
-                        self.fill_cyan_blue_gradient_pill(region.rect, 7.5, ht);
+                        self.fill_aether_primary_pill(region.rect, region.rect.h * 0.5, ht);
                         self.draw_text(
                             tr("File & Progetti (Ag-Sync) →"),
                             &self.formats.row_label,
                             DipRect::new(
-                                region.rect.x + 10.0,
+                                region.rect.x + 12.0,
                                 region.rect.y,
-                                region.rect.w - 90.0,
+                                region.rect.w - 94.0,
                                 region.rect.h,
                             ),
-                            C_WHITE,
+                            C_ACCENT_INK,
                         );
                         let right_badge = if vm.transfer.active {
                             vm.transfer.compact_badge_text()
@@ -3665,12 +3677,12 @@ mod win_impl {
                             &right_badge,
                             &self.formats.small_right,
                             DipRect::new(
-                                region.rect.x + region.rect.w - 88.0,
+                                region.rect.x + region.rect.w - 90.0,
                                 region.rect.y,
                                 80.0,
                                 region.rect.h,
                             ),
-                            C_TEXT_PRIMARY,
+                            mul_alpha(C_ACCENT_INK, 0.80),
                         );
                     }
                     OverlayAction::OpenClipboardView => {
@@ -3679,15 +3691,21 @@ mod win_impl {
                         } else {
                             lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht)
                         };
-                        let border = lerp_color(C_GLASS_BORDER, C_CYAN_BORDER_HOVER, ht);
-                        self.fill_and_stroke_rounded(region.rect, 7.5, bg, border, 1.0);
+                        let border = lerp_color(C_GLASS_BORDER, C_ACCENT_BORDER_HOVER, ht);
+                        self.fill_and_stroke_rounded(
+                            region.rect,
+                            region.rect.h * 0.5,
+                            bg,
+                            border,
+                            1.0,
+                        );
                         self.draw_text(
                             tr("Cronologia Appunti →"),
                             &self.formats.row_label,
                             DipRect::new(
-                                region.rect.x + 10.0,
+                                region.rect.x + 12.0,
                                 region.rect.y,
-                                region.rect.w - 72.0,
+                                region.rect.w - 76.0,
                                 region.rect.h,
                             ),
                             C_TEXT_PRIMARY,
@@ -3697,7 +3715,7 @@ mod win_impl {
                             &count_badge,
                             &self.formats.small_right,
                             DipRect::new(
-                                region.rect.x + region.rect.w - 64.0,
+                                region.rect.x + region.rect.w - 66.0,
                                 region.rect.y,
                                 56.0,
                                 region.rect.h,
@@ -3705,14 +3723,14 @@ mod win_impl {
                             if vm.clipboard_history.entries.is_empty() {
                                 C_TEXT_MUTED
                             } else {
-                                C_CYAN
+                                C_ACCENT_SKY
                             },
                         );
                     }
                     OverlayAction::SendCtrlAltDel => {
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            7.5,
+                            region.rect.h * 0.5,
                             if is_press {
                                 C_VEIL_PRESS
                             } else {
@@ -3731,12 +3749,17 @@ mod win_impl {
                     OverlayAction::Disconnect => {
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            7.5,
-                            lerp_color(C_ROSE_BG, C_ROSE_HOVER, ht),
-                            lerp_color(C_ROSE_BORDER, C_ROSE_BORDER_HOVER, ht),
+                            region.rect.h * 0.5,
+                            lerp_color(C_DANGER_BG, C_DANGER_HOVER, ht),
+                            lerp_color(C_DANGER_BORDER, C_DANGER_BORDER_HOVER, ht),
                             1.0,
                         );
-                        self.draw_text(tr("Disconnetti"), &self.formats.pill, region.rect, C_ROSE);
+                        self.draw_text(
+                            tr("Disconnetti"),
+                            &self.formats.pill,
+                            region.rect,
+                            lerp_color(C_DANGER_TEXT, C_TEXT_PRIMARY, ht),
+                        );
                     }
                     _ => {}
                 }
@@ -3752,7 +3775,7 @@ mod win_impl {
         ) {
             let fl = layout.files_layout;
             let card = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
-            self.draw_glass_panel_card(card, 14.0);
+            self.draw_glass_panel_card(card, 18.0);
 
             // Title centered between Back and Close buttons
             self.draw_text(
@@ -3786,7 +3809,7 @@ mod win_impl {
             // Status / Live Progress card
             self.fill_and_stroke_rounded(
                 fl.status_card_rect,
-                8.5,
+                12.0,
                 C_INSET_BG,
                 C_GLASS_BORDER_SOFT,
                 1.0,
@@ -3843,9 +3866,9 @@ mod win_impl {
                 }
                 (
                     head,
-                    C_CYAN,
+                    C_ACCENT_SKY,
                     format!("{}%", t.percent()),
-                    C_CYAN,
+                    C_ACCENT_SKY,
                     t.progress_fraction(),
                     sub,
                 )
@@ -3876,7 +3899,7 @@ mod win_impl {
                         format!(" · excluded {} dirs", t.excluded_dirs),
                     ));
                 }
-                (head, C_EMERALD, "100%".to_owned(), C_EMERALD, 1.0, sub)
+                (head, C_GREEN, "100%".to_owned(), C_GREEN, 1.0, sub)
             } else if t.finished && !t.success {
                 let err_msg = t
                     .error
@@ -3884,18 +3907,18 @@ mod win_impl {
                     .unwrap_or(tr("Trasferimento non riuscito"));
                 (
                     format!("✕ {err_msg}"),
-                    C_ROSE,
+                    C_DANGER_TEXT,
                     "ERR".to_owned(),
-                    C_ROSE,
+                    C_DANGER,
                     1.0,
                     tr("Riprova o controlla i permessi della cartella").to_owned(),
                 )
             } else if let Some(ref toast) = t.toast_text {
                 (
                     toast.clone(),
-                    C_CYAN,
+                    C_ACCENT_SKY,
                     String::new(),
-                    C_CYAN,
+                    C_ACCENT_SKY,
                     0.0,
                     tr("Ag-Sync pronto · SHA-256 + backup automatico").to_owned(),
                 )
@@ -3904,7 +3927,7 @@ mod win_impl {
                     tr("Pronto per invio o download Ag-Sync").to_owned(),
                     C_TEXT_PRIMARY,
                     String::new(),
-                    C_CYAN,
+                    C_ACCENT_SKY,
                     0.0,
                     tr("SHA-256 · staging atomico · backup automatico").to_owned(),
                 )
@@ -3934,8 +3957,8 @@ mod win_impl {
                             x: fill_r.x + fill_r.w,
                             y: fill_r.y,
                         },
-                        C_GRAD_CYAN,
-                        C_GRAD_BLUE,
+                        C_ACCENT_SKY,
+                        C_ACCENT_BLUE,
                     ) {
                         self.rt.FillRoundedRectangle(&to_rounded(fill_r, 3.0), &grad);
                     } else {
@@ -3980,7 +4003,7 @@ mod win_impl {
             // Current remote path pill
             self.fill_and_stroke_rounded(
                 fl.path_pill_rect,
-                5.5,
+                fl.path_pill_rect.h * 0.5,
                 C_INSET_BG,
                 C_GLASS_BORDER_SOFT,
                 1.0,
@@ -3994,9 +4017,9 @@ mod win_impl {
                 path_display,
                 &self.formats.small_left,
                 DipRect::new(
-                    fl.path_pill_rect.x + 6.0,
+                    fl.path_pill_rect.x + 8.0,
                     fl.path_pill_rect.y,
-                    fl.path_pill_rect.w - 12.0,
+                    fl.path_pill_rect.w - 16.0,
                     fl.path_pill_rect.h,
                 ),
                 C_TEXT_SECONDARY,
@@ -4005,7 +4028,7 @@ mod win_impl {
             // Remote directory list container
             self.fill_and_stroke_rounded(
                 fl.list_box_rect,
-                8.5,
+                12.0,
                 C_INSET_BG,
                 C_GLASS_BORDER_SOFT,
                 1.0,
@@ -4016,7 +4039,7 @@ mod win_impl {
                     tr("Caricamento cartella remota..."),
                     &self.formats.stats,
                     fl.list_box_rect,
-                    C_CYAN,
+                    C_ACCENT_SKY,
                 );
             } else if let Some(ref err) = vm.remote_dir.error {
                 self.draw_text(
@@ -4028,7 +4051,7 @@ mod win_impl {
                         fl.list_box_rect.w - 16.0,
                         fl.list_box_rect.h,
                     ),
-                    C_ROSE,
+                    C_DANGER_TEXT,
                 );
             } else if vm.remote_dir.entries.is_empty() {
                 self.draw_text(
@@ -4040,7 +4063,7 @@ mod win_impl {
             } else {
                 // Paint remote directory rows:
                 // - Directories: left main area opens folder (`BrowseOpenEntry`), right `↓` pulls folder (`PullRemoteEntry`).
-                // - Files: entire row is a single 1-click download button (`PullRemoteEntry`) with smooth Fluent hover.
+                // - Files: entire row is a single 1-click download button (`PullRemoteEntry`) with smooth Aether hover.
                 let (start_idx, visible) = vm.remote_dir.visible_slice();
                 let box_pad = 4.0f32;
                 let row_inner_x = fl.list_box_rect.x + box_pad;
@@ -4063,16 +4086,16 @@ mod win_impl {
                             .unwrap_or(0.0);
                         self.fill_and_stroke_rounded(
                             row_rect,
-                            5.5,
+                            7.0,
                             lerp_color(C_VEIL_REST, C_VEIL_HOVER, dir_ht),
-                            lerp_color(C_TRANSPARENT, C_CYAN_BORDER_HOVER, dir_ht),
+                            lerp_color(C_TRANSPARENT, C_ACCENT_BORDER_HOVER, dir_ht),
                             if dir_ht > 0.01 { 1.0 } else { 0.0 },
                         );
                         self.draw_text(
                             "DIR",
                             &self.formats.small_left,
                             DipRect::new(row_rect.x + 7.0, row_rect.y, 26.0, row_rect.h),
-                            C_CYAN,
+                            C_ACCENT_SKY,
                         );
                         self.draw_text(
                             &entry.name,
@@ -4105,12 +4128,12 @@ mod win_impl {
                             .unwrap_or(0.0);
                         self.fill_and_stroke_rounded(
                             pull_rect,
-                            5.5,
+                            7.0,
                             lerp_color(C_VEIL_ACTIVE_REST, C_VEIL_ACTIVE_HOVER, pull_ht),
-                            lerp_color(C_GLASS_BORDER_SOFT, C_CYAN_BORDER_HOVER, pull_ht),
+                            lerp_color(C_ACCENT_BORDER, C_ACCENT_BORDER_HOVER, pull_ht),
                             1.0,
                         );
-                        self.draw_text("↓", &self.formats.pill, pull_rect, C_CYAN);
+                        self.draw_text("↓", &self.formats.pill, pull_rect, C_ACCENT_SKY);
                     } else {
                         let full_row_rect = DipRect::new(row_inner_x, ry, row_inner_w, fl.row_height);
                         let file_ht = abs_u16
@@ -4120,9 +4143,9 @@ mod win_impl {
                             .unwrap_or(0.0);
                         self.fill_and_stroke_rounded(
                             full_row_rect,
-                            5.5,
+                            7.0,
                             lerp_color(C_VEIL_REST, C_VEIL_ACTIVE_REST, file_ht),
-                            lerp_color(C_TRANSPARENT, C_CYAN_BORDER_HOVER, file_ht),
+                            lerp_color(C_TRANSPARENT, C_ACCENT_BORDER_HOVER, file_ht),
                             if file_ht > 0.01 { 1.0 } else { 0.0 },
                         );
                         self.draw_text(
@@ -4146,18 +4169,18 @@ mod win_impl {
                                 50.0,
                                 fl.row_height,
                             ),
-                            lerp_color(C_TEXT_MUTED, C_CYAN, file_ht),
+                            lerp_color(C_TEXT_MUTED, C_ACCENT_SKY, file_ht),
                         );
                         let pull_badge =
                             DipRect::new(pull_x, ry + 1.0, pull_btn_w - 1.0, fl.row_height - 2.0);
                         self.fill_and_stroke_rounded(
                             pull_badge,
-                            4.5,
+                            6.0,
                             lerp_color(C_VEIL_ACTIVE_REST, C_VEIL_ACTIVE_HOVER, file_ht),
-                            lerp_color(C_GLASS_BORDER_SOFT, C_CYAN, file_ht),
+                            lerp_color(C_ACCENT_BORDER, C_ACCENT_SKY, file_ht),
                             1.0,
                         );
-                        self.draw_text("↓", &self.formats.pill, pull_badge, C_CYAN);
+                        self.draw_text("↓", &self.formats.pill, pull_badge, C_ACCENT_SKY);
                     }
                 }
             }
@@ -4172,9 +4195,10 @@ mod win_impl {
                     lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht)
                 };
                 let veil_border = lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, ht);
+                let cap_r = region.rect.h * 0.5;
                 match region.action {
                     OverlayAction::BackToMainView => {
-                        self.fill_and_stroke_rounded(region.rect, 6.5, veil_bg, veil_border, 1.0);
+                        self.fill_and_stroke_rounded(region.rect, cap_r, veil_bg, veil_border, 1.0);
                         self.draw_text(
                             tr("← Indietro"),
                             &self.formats.pill,
@@ -4183,24 +4207,29 @@ mod win_impl {
                         );
                     }
                     OverlayAction::CloseMenu => {
-                        self.fill_and_stroke_rounded(region.rect, 6.5, veil_bg, veil_border, 1.0);
+                        self.fill_and_stroke_rounded(region.rect, cap_r, veil_bg, veil_border, 1.0);
                         self.draw_text("×", &self.formats.pill, region.rect, C_TEXT_PRIMARY);
                     }
                     OverlayAction::SendFiles => {
-                        self.fill_cyan_blue_gradient_pill(region.rect, 7.5, ht);
-                        self.draw_text(tr("Invia File →"), &self.formats.pill, region.rect, C_WHITE);
+                        self.fill_aether_primary_pill(region.rect, cap_r, ht);
+                        self.draw_text(
+                            tr("Invia File →"),
+                            &self.formats.pill,
+                            region.rect,
+                            C_ACCENT_INK,
+                        );
                     }
                     OverlayAction::SendFolder => {
-                        self.fill_cyan_blue_gradient_pill(region.rect, 7.5, ht);
+                        self.fill_aether_primary_pill(region.rect, cap_r, ht);
                         self.draw_text(
                             tr("Invia Progetto →"),
                             &self.formats.pill,
                             region.rect,
-                            C_WHITE,
+                            C_ACCENT_INK,
                         );
                     }
                     OverlayAction::ToggleSmartExclude => {
-                        self.fill_and_stroke_rounded(region.rect, 6.5, veil_bg, veil_border, 1.0);
+                        self.fill_and_stroke_rounded(region.rect, 9.0, veil_bg, veil_border, 1.0);
                         self.draw_text(
                             "Smart Exclude Ag-Sync",
                             &self.formats.row_label,
@@ -4227,7 +4256,7 @@ mod win_impl {
                                 region.rect.h,
                             ),
                             if vm.smart_exclude {
-                                C_EMERALD
+                                C_GREEN
                             } else {
                                 C_AMBER
                             },
@@ -4236,15 +4265,20 @@ mod win_impl {
                     OverlayAction::CancelTransfer => {
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            6.5,
-                            lerp_color(C_ROSE_BG, C_ROSE_HOVER, ht),
-                            lerp_color(C_ROSE_BORDER, C_ROSE_BORDER_HOVER, ht),
+                            cap_r,
+                            lerp_color(C_DANGER_BG, C_DANGER_HOVER, ht),
+                            lerp_color(C_DANGER_BORDER, C_DANGER_BORDER_HOVER, ht),
                             1.0,
                         );
-                        self.draw_text(tr("Annulla"), &self.formats.pill, region.rect, C_ROSE);
+                        self.draw_text(
+                            tr("Annulla"),
+                            &self.formats.pill,
+                            region.rect,
+                            lerp_color(C_DANGER_TEXT, C_TEXT_PRIMARY, ht),
+                        );
                     }
                     OverlayAction::OpenReceivedFolder => {
-                        self.fill_and_stroke_rounded(region.rect, 6.5, veil_bg, veil_border, 1.0);
+                        self.fill_and_stroke_rounded(region.rect, cap_r, veil_bg, veil_border, 1.0);
                         let lbl = if vm.transfer.active {
                             tr("Apri Ricevuti")
                         } else {
@@ -4253,12 +4287,12 @@ mod win_impl {
                         self.draw_text(lbl, &self.formats.pill, region.rect, C_TEXT_PRIMARY);
                     }
                     OverlayAction::BrowseRemoteRoot => {
-                        self.fill_and_stroke_rounded(region.rect, 5.5, veil_bg, veil_border, 1.0);
+                        self.fill_and_stroke_rounded(region.rect, cap_r, veil_bg, veil_border, 1.0);
                         self.draw_text(
                             tr("Radici / Aggiorna"),
                             &self.formats.pill,
                             region.rect,
-                            C_CYAN,
+                            C_ACCENT_SKY,
                         );
                     }
                     OverlayAction::BrowseRemoteParent => {
@@ -4267,7 +4301,7 @@ mod win_impl {
                         let eff_ht = if enabled { ht } else { 0.0 };
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            5.5,
+                            cap_r,
                             lerp_color(C_VEIL_REST, C_VEIL_HOVER, eff_ht),
                             lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, eff_ht),
                             1.0,
@@ -4288,7 +4322,7 @@ mod win_impl {
                         let eff_ht = if can_up { ht } else { 0.0 };
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            5.5,
+                            cap_r,
                             lerp_color(C_VEIL_REST, C_VEIL_HOVER, eff_ht),
                             lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, eff_ht),
                             1.0,
@@ -4306,7 +4340,7 @@ mod win_impl {
                         let eff_ht = if can_down { ht } else { 0.0 };
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            5.5,
+                            cap_r,
                             lerp_color(C_VEIL_REST, C_VEIL_HOVER, eff_ht),
                             lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, eff_ht),
                             1.0,
@@ -4336,7 +4370,7 @@ mod win_impl {
         ) {
             let cl = layout.clipboard_layout;
             let card = DipRect::new(0.5, 0.5, layout.width_dip - 1.0, layout.height_dip - 1.0);
-            self.draw_glass_panel_card(card, 14.0);
+            self.draw_glass_panel_card(card, 18.0);
 
             // Title centered between Back and Svuota/Close buttons
             self.draw_text(
@@ -4354,13 +4388,13 @@ mod win_impl {
                     || toast == tr("Link aperto sul PC")
                     || toast == tr("Cronologia appunti svuotata");
                 let (bg, border, fg) = if is_ok {
-                    (C_TOAST_OK_VEIL, C_TOAST_OK_BORDER, C_EMERALD)
+                    (C_GREEN_BG, C_GREEN_BORDER, C_GREEN)
                 } else {
-                    (C_INSET_BG, C_GLASS_BORDER, C_CYAN)
+                    (C_INSET_BG, C_GLASS_BORDER, C_ACCENT_SKY)
                 };
                 self.fill_and_stroke_rounded(
                     cl.subtitle_rect,
-                    6.5,
+                    cl.subtitle_rect.h * 0.5,
                     mul_alpha(bg, ta),
                     mul_alpha(border, ta),
                     1.0,
@@ -4369,9 +4403,9 @@ mod win_impl {
                     toast,
                     &self.formats.small_left,
                     DipRect::new(
-                        cl.subtitle_rect.x + 8.0,
+                        cl.subtitle_rect.x + 10.0,
                         cl.subtitle_rect.y,
-                        cl.subtitle_rect.w - 16.0,
+                        cl.subtitle_rect.w - 20.0,
                         cl.subtitle_rect.h,
                     ),
                     mul_alpha(fg, ta),
@@ -4421,7 +4455,7 @@ mod win_impl {
             // Scrollable entries list container
             self.fill_and_stroke_rounded(
                 cl.list_box_rect,
-                8.5,
+                12.0,
                 C_INSET_BG,
                 C_GLASS_BORDER_SOFT,
                 1.0,
@@ -4461,9 +4495,9 @@ mod win_impl {
                         effective_hover_t(anim, OverlayAction::SendHistoryClip(item.id), pressed);
                     self.fill_and_stroke_rounded(
                         row_rect,
-                        6.5,
+                        8.0,
                         lerp_color(C_VEIL_REST, C_VEIL_ACTIVE_REST, clip_ht),
-                        lerp_color(C_GLASS_BORDER_SOFT, C_CYAN_BORDER_HOVER, clip_ht),
+                        lerp_color(C_GLASS_BORDER_SOFT, C_ACCENT_BORDER_HOVER, clip_ht),
                         1.0,
                     );
 
@@ -4479,11 +4513,11 @@ mod win_impl {
                     };
                     let (origin_txt, origin_color, origin_w): (&str, D2D1_COLOR_F, f32) =
                         if let Some(ref badge) = remote_badge {
-                            (badge.as_str(), C_CYAN, 86.0)
+                            (badge.as_str(), C_ACCENT_SKY, 86.0)
                         } else if item.from_remote {
-                            ("← Host", C_CYAN, 44.0)
+                            ("← Host", C_ACCENT_SKY, 44.0)
                         } else {
-                            (tr("→ Tu"), C_EMERALD, 44.0)
+                            (tr("→ Tu"), C_GREEN, 44.0)
                         };
                     self.draw_text(
                         origin_txt,
@@ -4513,12 +4547,12 @@ mod win_impl {
                         );
                         self.fill_and_stroke_rounded(
                             open_rect,
-                            6.5,
+                            open_rect.h * 0.5,
                             lerp_color(C_VEIL_ACTIVE_REST, C_VEIL_ACTIVE_HOVER, open_ht),
-                            lerp_color(C_CYAN_BORDER, C_CYAN, open_ht),
+                            lerp_color(C_ACCENT_BORDER, C_ACCENT_SKY, open_ht),
                             1.0,
                         );
-                        self.draw_text(tr("Apri"), &self.formats.pill, open_rect, C_CYAN);
+                        self.draw_text(tr("Apri"), &self.formats.pill, open_rect, C_ACCENT_SKY);
                     }
                 }
             }
@@ -4533,9 +4567,10 @@ mod win_impl {
                     lerp_color(C_VEIL_REST, C_VEIL_HOVER, ht)
                 };
                 let veil_border = lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, ht);
+                let cap_r = region.rect.h * 0.5;
                 match region.action {
                     OverlayAction::BackToMainView => {
-                        self.fill_and_stroke_rounded(region.rect, 6.5, veil_bg, veil_border, 1.0);
+                        self.fill_and_stroke_rounded(region.rect, cap_r, veil_bg, veil_border, 1.0);
                         self.draw_text(
                             tr("← Indietro"),
                             &self.formats.pill,
@@ -4548,9 +4583,9 @@ mod win_impl {
                         let eff_ht = if has_items { ht } else { 0.0 };
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            6.5,
-                            lerp_color(C_VEIL_REST, C_ROSE_BG, eff_ht),
-                            lerp_color(C_GLASS_BORDER_SOFT, C_ROSE_BORDER_HOVER, eff_ht),
+                            cap_r,
+                            lerp_color(C_VEIL_REST, C_DANGER_BG, eff_ht),
+                            lerp_color(C_GLASS_BORDER_SOFT, C_DANGER_BORDER_HOVER, eff_ht),
                             1.0,
                         );
                         self.draw_text(
@@ -4558,14 +4593,14 @@ mod win_impl {
                             &self.formats.pill,
                             region.rect,
                             if has_items {
-                                lerp_color(C_TEXT_SECONDARY, C_ROSE, eff_ht)
+                                lerp_color(C_TEXT_SECONDARY, C_DANGER_TEXT, eff_ht)
                             } else {
                                 C_TEXT_MUTED
                             },
                         );
                     }
                     OverlayAction::CloseMenu => {
-                        self.fill_and_stroke_rounded(region.rect, 6.5, veil_bg, veil_border, 1.0);
+                        self.fill_and_stroke_rounded(region.rect, cap_r, veil_bg, veil_border, 1.0);
                         self.draw_text("×", &self.formats.pill, region.rect, C_TEXT_PRIMARY);
                     }
                     OverlayAction::ClipboardScrollUp => {
@@ -4573,7 +4608,7 @@ mod win_impl {
                         let eff_ht = if can_up { ht } else { 0.0 };
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            5.5,
+                            cap_r,
                             lerp_color(C_VEIL_REST, C_VEIL_HOVER, eff_ht),
                             lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, eff_ht),
                             1.0,
@@ -4592,7 +4627,7 @@ mod win_impl {
                         let eff_ht = if can_down { ht } else { 0.0 };
                         self.fill_and_stroke_rounded(
                             region.rect,
-                            5.5,
+                            cap_r,
                             lerp_color(C_VEIL_REST, C_VEIL_HOVER, eff_ht),
                             lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, eff_ht),
                             1.0,
@@ -4738,9 +4773,10 @@ mod win_impl {
             hover_t: f32,
             pressed: bool,
         ) {
+            let cap_r = rect.h * 0.5;
             if active {
-                self.fill_cyan_blue_gradient_pill(rect, 7.0, hover_t);
-                self.draw_text(label, &self.formats.pill, rect, C_WHITE);
+                self.fill_aether_active_glass_pill(rect, cap_r, hover_t);
+                self.draw_text(label, &self.formats.pill, rect, C_TEXT_PRIMARY);
                 return;
             }
             let bg = if pressed {
@@ -4750,7 +4786,7 @@ mod win_impl {
             };
             let border = lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, hover_t);
             let text_color = lerp_color(C_TEXT_SECONDARY, C_TEXT_PRIMARY, hover_t);
-            self.fill_and_stroke_rounded(rect, 7.0, bg, border, 1.0);
+            self.fill_and_stroke_rounded(rect, cap_r, bg, border, 1.0);
             self.draw_text(label, &self.formats.pill, rect, text_color);
         }
 
@@ -4771,13 +4807,13 @@ mod win_impl {
                 lerp_color(C_VEIL_REST, C_VEIL_HOVER, hover_t)
             };
             let border = if is_on {
-                lerp_color(C_CYAN_BORDER, C_CYAN_BORDER_HOVER, hover_t)
+                lerp_color(C_ACCENT_BORDER, C_ACCENT_BORDER_HOVER, hover_t)
             } else {
                 lerp_color(C_GLASS_BORDER_SOFT, C_GLASS_BORDER_HOVER, hover_t)
             };
-            self.fill_and_stroke_rounded(rect, 6.5, bg, border, 1.0);
+            self.fill_and_stroke_rounded(rect, 9.0, bg, border, 1.0);
             if is_on {
-                // Luminous cyan->blue vertical accent bar on active toggles
+                // Crisp Aether Sky vertical accent indicator on active toggles
                 let bar = DipRect::new(rect.x + 2.5, rect.y + 4.0, 2.5, (rect.h - 8.0).max(4.0));
                 if let Ok(grad) = self.make_linear_gradient(
                     D2D_POINT_2F { x: bar.x, y: bar.y },
@@ -4785,8 +4821,8 @@ mod win_impl {
                         x: bar.x,
                         y: bar.y + bar.h,
                     },
-                    C_GRAD_CYAN,
-                    C_GRAD_BLUE,
+                    C_ACCENT_SKY,
+                    C_ACCENT_BLUE,
                 ) {
                     self.rt.FillRoundedRectangle(&to_rounded(bar, 1.25), &grad);
                 }
@@ -4801,7 +4837,7 @@ mod win_impl {
                 state_text,
                 &self.formats.row_value,
                 DipRect::new(rect.x + rect.w - 70.0, rect.y, 62.0, rect.h),
-                if is_on { C_CYAN } else { C_TEXT_MUTED },
+                if is_on { C_ACCENT_SKY } else { C_TEXT_MUTED },
             );
         }
     }
@@ -5630,14 +5666,14 @@ mod win_impl {
     // =========================================================================
 
     const LASER_PALETTE: [(u8, u8, u8); 8] = [
-        (0x00, 0xD4, 0xFF), // 0: Electric Cyan
-        (0xFF, 0x4D, 0x6D), // 1: Coral Rose
-        (0x34, 0xD3, 0x99), // 2: Emerald
-        (0xFB, 0xBF, 0x24), // 3: Amber Gold
-        (0xA8, 0x55, 0xF7), // 4: Vivid Violet
-        (0x38, 0xBD, 0xF8), // 5: Sky Blue
-        (0xA3, 0xE6, 0x35), // 6: Acid Lime
-        (0xF4, 0x72, 0xB6), // 7: Neon Pink
+        (0x6E, 0xB5, 0xFF), // 0: Aether Sky
+        (0xFF, 0x45, 0x3A), // 1: Aether Red
+        (0x32, 0xD7, 0x4B), // 2: Aether Green
+        (0xFF, 0x9F, 0x0A), // 3: Aether Amber
+        (0xBF, 0x5A, 0xF2), // 4: Aether Purple
+        (0x0A, 0x84, 0xFF), // 5: Aether Blue
+        (0x30, 0xD1, 0x58), // 6: Mint Green
+        (0xFF, 0x37, 0x5F), // 7: Aether Pink
     ];
 
     unsafe extern "system" fn laser_wnd_proc(

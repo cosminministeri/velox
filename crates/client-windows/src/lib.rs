@@ -33,25 +33,29 @@ use velox_core::cloud_signaling::{
 };
 use velox_core::i18n::{set_ui_language, UiLanguage};
 use velox_core::file_sync::{
-    generate_transfer_id, handle_incoming_file_sync_stream, is_forbidden_sensitive_transfer_path,
-    request_list_dir, request_pull_stream, request_pull_stream_legacy, scan_paths_for_transfer,
-    scan_paths_for_transfer_with_filter, send_push_stream, send_push_stream_legacy,
-    validate_safe_drop_paths, FileSyncError, FileTransferCancelToken, FileTransferDirection,
-    FileTransferProgress, IncomingFileSyncConfig, PathAllowFilter, ProgressCallback, PushAck,
-    ReceivedPullResult, ReceivedPushResult, ScannedBundle,
+    ensure_no_reparse_in_path_chain, generate_transfer_id, handle_incoming_file_sync_stream,
+    is_forbidden_sensitive_transfer_path, request_list_dir, request_pull_stream,
+    request_pull_stream_legacy, scan_paths_for_transfer, scan_paths_for_transfer_with_filter,
+    send_push_stream, send_push_stream_legacy, validate_safe_drop_paths, FileSyncError,
+    FileTransferCancelToken, FileTransferDirection, FileTransferProgress, IncomingFileSyncConfig,
+    PathAllowFilter, ProgressCallback, PushAck, ReceivedPullResult, ReceivedPushResult,
+    ScannedBundle,
 };
+use velox_core::friends::{FriendEntry, FriendsStore};
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
-    decode_message, encode_message, validate_safe_http_url, AetherDeviceTelemetry,
-    AetherNetworkKind, AetherRezumeHandoff, AetherRezumeKind, AndroidAction, ChromaMode,
-    ClipboardPayload, CodecId, ControlMessage, InputEvent, MediaKind, PlatformKind, ProtocolError,
-    ResolutionRequestMode, SystemCommand, TouchPhase, AETHER_CONTROL_SCHEMA_VERSION,
+    decode_message, encode_message, validate_safe_http_url, AetherDeviceTelemetry, AetherDropKind,
+    AetherDropMessage, AetherNetworkKind, AetherRezumeHandoff, AetherRezumeKind, AndroidAction,
+    ChromaMode, ClipboardPayload, CodecId, ControlMessage, InputEvent, MediaKind, PlatformKind,
+    ProtocolError, ResolutionRequestMode, SystemCommand, TouchPhase,
+    AETHER_CONTROL_SCHEMA_VERSION,
 };
 use velox_core::security::{normalize_fingerprint, parse_extended_pairing_uri, SecurityError};
 use velox_core::settings::GraphicsEngine;
 use velox_core::transport::{
     ClientConnectOptions, ClientEvent, QuicClientSession, TransportError,
 };
+use velox_core::wol::normalize_mac_address;
 use velox_core::{
     resolve_canonical_relay_token, CORE_VERSION, DEFAULT_PORT, MAX_DATAGRAM_PAYLOAD,
     PROTOCOL_VERSION, RELAY_TOKEN_LEN,
@@ -90,6 +94,13 @@ const TAILSCALE_FAST_TIMEOUT: Duration = Duration::from_millis(3_000);
 const IPV6_DIRECT_FAST_TIMEOUT: Duration = Duration::from_millis(3_000);
 const SIGNALING_TIMEOUT: Duration = Duration::from_secs(3);
 const VIEWER_LOG_MAX_BYTES: u64 = 128 * 1024;
+#[cfg(windows)]
+const FRIENDS_FILENAME: &str = "friends.json";
+#[cfg(windows)]
+const PORTABLE_MARKER_FILENAME: &str = "velox.portable";
+#[cfg(windows)]
+const PORTABLE_DATA_DIRNAME: &str = "velox-data";
+const MAX_WOL_PERSISTS_PER_SESSION: u8 = 4;
 /// Auto-reconnect backoff schedule for transient Wi-Fi <-> 5G drops (4 attempts, ~15s max).
 const RECONNECT_BACKOFF_SECS: [u64; 4] = [1, 2, 4, 6];
 
@@ -3613,6 +3624,8 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
     let reconnect_host_platform = welcome.host_platform;
     let mut pump_handle = rt.spawn(async move {
         let mut last_drop_idr: Option<Instant> = None;
+        let mut last_persisted_wol: Option<(String, Option<String>)> = None;
+        let mut wol_updates_this_session: u8 = 0;
         let cancel_notify = pump_window.reconnect_cancel_notify();
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
@@ -3855,6 +3868,105 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                                 package_name = %notif.package_name,
                                 "received NotificationV2 bridge event from host"
                             );
+                            None
+                        }
+                        Some(ClientEvent::DropV2(drop_msg)) => {
+                            tracing::debug!(
+                                message_id = %drop_msg.message_id,
+                                kind = ?drop_msg.kind,
+                                sender = %drop_msg.sender_device,
+                                "received DropV2 message from host"
+                            );
+                            let outcome =
+                                process_incoming_drop_v2(&drop_msg, supports_clipboard);
+                            if let Some(clip_text) = outcome.clipboard_text {
+                                pump_window.enqueue_remote_clipboard_text_v2(
+                                    clip_text,
+                                    outcome.source_device,
+                                );
+                            }
+                            if let Some(toast) = outcome.toast {
+                                pump_window.set_file_transfer_toast(toast);
+                            }
+                            None
+                        }
+                        Some(ClientEvent::PhoneControlV2(phone_ctrl)) => {
+                            tracing::debug!(
+                                action = ?phone_ctrl.action,
+                                timestamp_unix = phone_ctrl.timestamp_unix,
+                                "received PhoneControlV2 event in Windows viewer (ignored)"
+                            );
+                            None
+                        }
+                        Some(ClientEvent::PhoneDataV2(phone_data)) => {
+                            tracing::debug!(
+                                request_id = %phone_data.request_id,
+                                timestamp_unix = phone_data.timestamp_unix,
+                                "received PhoneDataV2 event in Windows viewer (ignored)"
+                            );
+                            None
+                        }
+                        Some(ClientEvent::HostWolInfo {
+                            mac_address,
+                            lan_ip,
+                        }) => {
+                            if let Some(canonical_mac) = normalize_mac_address(&mac_address) {
+                                let clean_lan_ip = validate_wol_lan_ip(lan_ip.as_deref());
+                                let wol_key = (canonical_mac.clone(), clean_lan_ip.clone());
+                                if last_persisted_wol.as_ref() != Some(&wol_key)
+                                    && wol_updates_this_session < MAX_WOL_PERSISTS_PER_SESSION
+                                {
+                                    last_persisted_wol = Some(wol_key);
+                                    wol_updates_this_session =
+                                        wol_updates_this_session.saturating_add(1);
+                                    let target_velox_id = reconnect_opts
+                                        .cloud_target_id
+                                        .clone()
+                                        .or_else(|| reconnect_opts.peer_id.clone());
+                                    let peer_cert_sha256 = pump_live_session
+                                        .current()
+                                        .welcome()
+                                        .peer_cert_sha256
+                                        .clone()
+                                        .or_else(|| reconnect_opts.cert_sha256.clone());
+                                    tokio::task::spawn_blocking(move || {
+                                        let Some(friends_path) = default_friends_store_path()
+                                        else {
+                                            return;
+                                        };
+                                        match persist_host_wol_info_to_friends_file(
+                                            &friends_path,
+                                            target_velox_id.as_deref(),
+                                            peer_cert_sha256.as_deref(),
+                                            &canonical_mac,
+                                            clean_lan_ip.as_deref(),
+                                        ) {
+                                            Ok(true) => {
+                                                tracing::info!(
+                                                    mac = %canonical_mac,
+                                                    lan_ip = clean_lan_ip.as_deref().unwrap_or("none"),
+                                                    "persisted learned HostWolInfo metadata into friends.json"
+                                                );
+                                            }
+                                            Ok(false) => {
+                                                tracing::debug!(
+                                                    mac = %canonical_mac,
+                                                    lan_ip = clean_lan_ip.as_deref().unwrap_or("none"),
+                                                    "HostWolInfo received; friends.json unchanged"
+                                                );
+                                            }
+                                            Err(err) => {
+                                                tracing::debug!(
+                                                    error = %err,
+                                                    "skipped persisting HostWolInfo into friends.json"
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                            } else {
+                                tracing::debug!("ignoring HostWolInfo with invalid MAC address");
+                            }
                             None
                         }
                     }
@@ -4465,6 +4577,423 @@ fn process_incoming_rezume_v2(
     }
 }
 
+/// Processes an incoming Aether v2 Drop message (`ClientEvent::DropV2`) safely without blocking:
+/// - Sanitizes sender & preview text (strips control/Bidi chars, bounds preview length).
+/// - Emits a non-intrusive bilingual overlay toast (`Drop da <sender>: <preview>`).
+/// - For `Text` and validated `Link`, enqueues text into the viewer clipboard/activity pipeline
+///   when `supports_clipboard` is enabled.
+fn process_incoming_drop_v2(
+    msg: &AetherDropMessage,
+    supports_clipboard: bool,
+) -> RezumeClientOutcome {
+    if msg.validate().is_err() {
+        tracing::debug!(
+            message_id = %msg.message_id,
+            "ignoring invalid DropV2 message"
+        );
+        return RezumeClientOutcome::default();
+    }
+    let sender = {
+        let clean = sanitize_rezume_label(&msg.sender_device, 28);
+        if clean.is_empty() {
+            None
+        } else {
+            Some(clean)
+        }
+    };
+    let preview = match msg.kind {
+        AetherDropKind::Text => sanitize_rezume_label(&msg.text, 64),
+        AetherDropKind::Link => match validate_safe_http_url(&msg.text) {
+            Ok(safe) => sanitize_rezume_label(&safe, 64),
+            Err(_) => return RezumeClientOutcome::default(),
+        },
+        AetherDropKind::FileNotice | AetherDropKind::ImageNotice => {
+            let fname = msg
+                .file_name
+                .as_deref()
+                .map(|n| sanitize_rezume_label(n, 48))
+                .filter(|n| !n.is_empty());
+            match fname {
+                Some(name) => name,
+                None => sanitize_rezume_label(&msg.text, 64),
+            }
+        }
+    };
+    if preview.is_empty() {
+        return RezumeClientOutcome::default();
+    }
+    let toast = match sender.as_deref() {
+        Some(src) => pick(
+            format!("Drop da {src}: {preview}"),
+            format!("Drop from {src}: {preview}"),
+        ),
+        None => format!("Drop: {preview}"),
+    };
+    let clipboard_text = if supports_clipboard {
+        match msg.kind {
+            AetherDropKind::Text => {
+                let trimmed = msg.text.trim();
+                (!trimmed.is_empty()).then(|| msg.text.clone())
+            }
+            AetherDropKind::Link => validate_safe_http_url(&msg.text).ok(),
+            AetherDropKind::FileNotice | AetherDropKind::ImageNotice => None,
+        }
+    } else {
+        None
+    };
+    RezumeClientOutcome {
+        clipboard_text,
+        source_device: sender,
+        toast: Some(toast),
+    }
+}
+
+/// Validates an optional `HostWolInfo.lan_ip` string, accepting strictly private (`RFC 1918`)
+/// or link-local (`169.254.0.0/16`) IPv4 literals with no whitespace or control characters.
+fn validate_wol_lan_ip(raw: Option<&str>) -> Option<String> {
+    let text = raw?;
+    if text.trim() != text || text.chars().any(char::is_control) {
+        return None;
+    }
+    let ip = text.parse::<Ipv4Addr>().ok()?;
+    if !ip.is_private() && !ip.is_link_local() {
+        return None;
+    }
+    Some(ip.to_string())
+}
+
+fn is_local_guest_invite_entry(entry: &FriendEntry) -> bool {
+    entry.velox_id.starts_with("INV-") || entry.os.eq_ignore_ascii_case("invite")
+}
+
+#[cfg(windows)]
+fn known_folder_path(folder_id: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+    // SAFETY: Queries Windows Known Folder API directly (immune to environment variable spoofing).
+    unsafe {
+        let pwstr =
+            SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, HANDLE::default()).ok()?;
+        let text = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0.cast()));
+        text.filter(|s| !s.is_empty()).map(PathBuf::from)
+    }
+}
+
+#[cfg(windows)]
+fn is_portable_mode_active() -> bool {
+    if std::env::args_os().any(|arg| arg == "--portable") {
+        return true;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    let marker = dir.join(PORTABLE_MARKER_FILENAME);
+    let Ok(meta) = std::fs::symlink_metadata(&marker) else {
+        return false;
+    };
+    meta.file_type().is_file() && !is_symlink_or_reparse_point(&marker)
+}
+
+/// Resolves the canonical `friends.json` path matching `velox-host-windows` (`default_config_dir`):
+/// - Portable Edition (`--portable` or sibling `velox.portable`): `<exe_dir>\velox-data\friends.json`
+///   (with fail-closed fallback to `%LOCALAPPDATA%\Velox-Portable\friends.json` if `<exe_dir>` fails
+///   anti-reparse checks).
+/// - Standard installation: `%ProgramData%\Velox\friends.json`.
+fn default_friends_store_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_ProgramData};
+
+        if is_portable_mode_active() {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(exe_dir) = exe.parent() {
+                    if ensure_no_reparse_in_path_chain(exe_dir).is_ok() {
+                        let data_dir = exe_dir.join(PORTABLE_DATA_DIRNAME);
+                        if data_dir.is_dir()
+                            && !is_symlink_or_reparse_point(&data_dir)
+                            && ensure_no_reparse_in_path_chain(&data_dir).is_ok()
+                        {
+                            return Some(data_dir.join(FRIENDS_FILENAME));
+                        }
+                    }
+                }
+            }
+            let local_base = known_folder_path(&FOLDERID_LocalAppData).or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })?;
+            if ensure_no_reparse_in_path_chain(&local_base).is_ok() {
+                let candidate = local_base.join("Velox-Portable");
+                if candidate.is_dir()
+                    && !is_symlink_or_reparse_point(&candidate)
+                    && ensure_no_reparse_in_path_chain(&candidate).is_ok()
+                {
+                    return Some(candidate.join(FRIENDS_FILENAME));
+                }
+            }
+            return None;
+        }
+
+        let program_data = known_folder_path(&FOLDERID_ProgramData)
+            .or_else(|| {
+                std::env::var_os("PROGRAMDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        Some(program_data.join("Velox").join(FRIENDS_FILENAME))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+static FRIENDS_STORE_INPROC_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(windows)]
+struct WinFriendsLockGuard {
+    handle: windows::Win32::Foundation::HANDLE,
+    held: bool,
+}
+
+#[cfg(windows)]
+impl Drop for WinFriendsLockGuard {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::ReleaseMutex;
+
+        if self.held && !self.handle.is_invalid() {
+            // SAFETY: `self.handle` is a valid mutex owned by this thread (`WAIT_OBJECT_0` / `WAIT_ABANDONED`).
+            unsafe {
+                let _ = ReleaseMutex(self.handle);
+            }
+        }
+        if !self.handle.is_invalid() {
+            // SAFETY: `self.handle` is an owned Win32 HANDLE opened/created by this guard.
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Serializes read-modify-write access to `friends.json` both in-process and cross-process
+/// (`Global\VeloxFriendsLock` shared with `VeloxService` & Dashboard, falling back to
+/// `Local\VeloxFriendsLock` for unprivileged/portable runs). Fails closed on lock timeout.
+fn with_friends_store_lock<T>(f: impl FnOnce() -> T) -> Result<T, &'static str> {
+    let _inproc = FRIENDS_STORE_INPROC_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{
+            CreateMutexW, OpenMutexW, WaitForSingleObject, SYNCHRONIZATION_ACCESS_RIGHTS,
+            SYNCHRONIZATION_SYNCHRONIZE,
+        };
+
+        const FRIENDS_LOCK_TIMEOUT_MS: u32 = 3_000;
+        const MUTEX_MODIFY_STATE_MASK: u32 = 0x0001;
+
+        let to_wide = |s: &str| -> Vec<u16> {
+            std::ffi::OsStr::new(s)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+
+        let global_name = to_wide("Global\\VeloxFriendsLock");
+        let access =
+            SYNCHRONIZATION_ACCESS_RIGHTS(SYNCHRONIZATION_SYNCHRONIZE.0 | MUTEX_MODIFY_STATE_MASK);
+        // SAFETY: `global_name` is NUL-terminated UTF-16; `OpenMutexW` never creates a weakly-ACL'd Global mutex.
+        let handle = unsafe { OpenMutexW(access, false, PCWSTR::from_raw(global_name.as_ptr())) }
+            .ok()
+            .filter(|h| !h.is_invalid())
+            .or_else(|| {
+                let local_name = to_wide("Local\\VeloxFriendsLock");
+                // SAFETY: `local_name` is NUL-terminated UTF-16; default DACL for non-admin/portable runs.
+                unsafe { CreateMutexW(None, false, PCWSTR::from_raw(local_name.as_ptr())) }
+                    .ok()
+                    .filter(|h| !h.is_invalid())
+            });
+
+        let _os_guard = if let Some(h) = handle {
+            // SAFETY: `h` is a valid mutex HANDLE; bounded 3s wait avoids deadlocks.
+            let wait_res = unsafe { WaitForSingleObject(h, FRIENDS_LOCK_TIMEOUT_MS) };
+            if wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED {
+                if wait_res == WAIT_ABANDONED {
+                    tracing::warn!(
+                        "acquired abandoned VeloxFriendsLock mutex in viewer; continuing safely"
+                    );
+                }
+                Some(WinFriendsLockGuard {
+                    handle: h,
+                    held: true,
+                })
+            } else {
+                // SAFETY: `h` was not acquired, close handle without releasing mutex.
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                return Err("timed out waiting for VeloxFriendsLock");
+            }
+        } else {
+            None
+        };
+
+        Ok(f())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(f())
+    }
+}
+
+fn find_matching_wol_friend_index(
+    store: &FriendsStore,
+    target_velox_id: Option<&str>,
+    peer_cert_sha256: Option<&str>,
+) -> Option<usize> {
+    let clean_target_id = target_velox_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(raw_fp) = peer_cert_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        // Cryptographic binding: when the live TLS 1.3 leaf certificate fingerprint is known,
+        // NEVER let a peer update a friend entry whose stored `cert_sha256` differs.
+        let norm_fp = normalize_fingerprint(raw_fp).ok()?;
+        if let Some(vid) = clean_target_id {
+            if let Some(idx) = store.entries.iter().position(|entry| {
+                !is_local_guest_invite_entry(entry)
+                    && entry.cert_sha256.eq_ignore_ascii_case(&norm_fp)
+                    && entry.velox_id.eq_ignore_ascii_case(vid)
+            }) {
+                return Some(idx);
+            }
+        }
+        return store.entries.iter().position(|entry| {
+            !is_local_guest_invite_entry(entry)
+                && entry.cert_sha256.eq_ignore_ascii_case(&norm_fp)
+        });
+    }
+
+    let vid = clean_target_id?;
+    store.entries.iter().position(|entry| {
+        !is_local_guest_invite_entry(entry) && entry.velox_id.eq_ignore_ascii_case(vid)
+    })
+}
+
+/// Safely persists learned `HostWolInfo` (`mac_address` and optional `lan_ip` if empty) into an
+/// existing matching remote friend entry inside `path` under cross-process lock and atomic save.
+///
+/// Security & reliability invariants:
+/// - Never creates `friends.json` if absent; returns `Ok(false)`.
+/// - Rejects symlinks/reparse points on the parent chain, target file, and atomic `.tmp` sibling.
+/// - Never touches `INV-*` / `"invite"` inbound guest entries.
+/// - When `peer_cert_sha256` is known, binds the update strictly to the matching certificate.
+/// - Skips disk writes when neither `mac_address` nor an empty `lan_ip` changed.
+fn persist_host_wol_info_to_friends_file(
+    path: &Path,
+    target_velox_id: Option<&str>,
+    peer_cert_sha256: Option<&str>,
+    mac_address: &str,
+    lan_ip: Option<&str>,
+) -> Result<bool, String> {
+    let Some(canonical_mac) = normalize_mac_address(mac_address) else {
+        return Ok(false);
+    };
+    let clean_lan_ip = validate_wol_lan_ip(lan_ip);
+
+    if target_velox_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+        && peer_cert_sha256
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        return Ok(false);
+    }
+
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err("friends store path has no parent directory".to_owned());
+    };
+
+    with_friends_store_lock(|| -> Result<bool, String> {
+        ensure_no_reparse_in_path_chain(parent)
+            .map_err(|err| format!("friends store parent failed anti-reparse check: {err}"))?;
+
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(format!("failed to inspect friends store: {err}")),
+        };
+        if !meta.file_type().is_file() || is_symlink_or_reparse_point(path) {
+            return Err("friends store is not a regular non-reparse file".to_owned());
+        }
+
+        let pid = std::process::id();
+        let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(name) => format!("{name}.{pid}.tmp"),
+            None => format!("velox_friends.{pid}.tmp"),
+        };
+        let tmp_path = path.with_file_name(tmp_name);
+        if is_symlink_or_reparse_point(&tmp_path) {
+            return Err("friends store temp path is a symlink or reparse point".to_owned());
+        }
+
+        let mut store = FriendsStore::load(path);
+        let Some(idx) =
+            find_matching_wol_friend_index(&store, target_velox_id, peer_cert_sha256)
+        else {
+            return Ok(false);
+        };
+
+        let entry = &mut store.entries[idx];
+        let mut changed = false;
+        if entry.mac_address.as_deref() != Some(canonical_mac.as_str()) {
+            entry.mac_address = Some(canonical_mac);
+            changed = true;
+        }
+        if let Some(valid_lan_ip) = clean_lan_ip {
+            if entry
+                .lan_ip
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                entry.lan_ip = Some(valid_lan_ip);
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+
+        entry
+            .validate()
+            .map_err(|err| format!("updated friend entry failed validation: {err}"))?;
+        store
+            .save(path)
+            .map_err(|err| format!("failed to save friends store atomically: {err}"))?;
+        Ok(true)
+    })
+    .map_err(str::to_owned)?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5023,6 +5552,7 @@ mod tests {
             tailscale_ip: Some("100.64.12.34".to_owned()),
             port: 47984,
             user_tag: Some("Alex#12345".to_owned()),
+            mac_address: None,
         })
         .expect("build velox://qr URI");
 
@@ -5105,6 +5635,7 @@ mod tests {
             tailscale_ip: Some("100.100.1.2".to_owned()),
             port: 47984,
             user_tag: None,
+            mac_address: None,
         })
         .expect("build ts-only qr");
         let RunMode::Connect(ts_opts) =
@@ -5706,6 +6237,7 @@ mod tests {
             tailscale_ip: None,
             port: 47984,
             user_tag: None,
+            mac_address: None,
         })
         .expect("encode qr uri");
         let RunMode::Connect(qr_relay_opts) = parse_args([
@@ -6304,5 +6836,330 @@ mod tests {
         let fp_out = process_incoming_rezume_v2(&fp, true);
         assert!(fp_out.clipboard_text.is_none());
         assert!(fp_out.toast.is_none());
+    }
+
+    #[test]
+    fn process_incoming_drop_v2_sanitizes_preview_and_respects_clipboard_gate() {
+        let text_msg = AetherDropMessage {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            message_id: "drp-1".to_owned(),
+            sender_device: "Pixel 9".to_owned(),
+            target_device: None,
+            kind: AetherDropKind::Text,
+            text: "Hello from Drop".to_owned(),
+            file_name: None,
+            file_size: None,
+            sha256_hex: None,
+            timestamp_unix: 1_700_000_001,
+        };
+        let out = process_incoming_drop_v2(&text_msg, true);
+        assert_eq!(out.clipboard_text.as_deref(), Some("Hello from Drop"));
+        assert!(out.toast.as_deref().is_some_and(|t| t.contains("Pixel 9")));
+        let out_vo = process_incoming_drop_v2(&text_msg, false);
+        assert!(out_vo.clipboard_text.is_none());
+        assert!(out_vo.toast.is_some());
+
+        // Bidi spoofing in sender_device is rejected fail-closed by wire validation.
+        let bidi_msg = AetherDropMessage {
+            sender_device: "Pixel\u{202E}9".to_owned(),
+            ..text_msg
+        };
+        let bidi_out = process_incoming_drop_v2(&bidi_msg, true);
+        assert!(bidi_out.clipboard_text.is_none());
+        assert!(bidi_out.toast.is_none());
+
+        let link_msg = AetherDropMessage {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            message_id: "drp-2".to_owned(),
+            sender_device: "Workstation".to_owned(),
+            target_device: None,
+            kind: AetherDropKind::Link,
+            text: "https://example.com/docs".to_owned(),
+            file_name: None,
+            file_size: None,
+            sha256_hex: None,
+            timestamp_unix: 1_700_000_002,
+        };
+        let link_out = process_incoming_drop_v2(&link_msg, true);
+        assert_eq!(
+            link_out.clipboard_text.as_deref(),
+            Some("https://example.com/docs")
+        );
+
+        let bad_link = AetherDropMessage {
+            text: "javascript:alert(1)".to_owned(),
+            ..link_msg
+        };
+        let bad_out = process_incoming_drop_v2(&bad_link, true);
+        assert!(bad_out.clipboard_text.is_none());
+        assert!(bad_out.toast.is_none());
+
+        let file_msg = AetherDropMessage {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            message_id: "drp-3".to_owned(),
+            sender_device: "Pixel 9".to_owned(),
+            target_device: None,
+            kind: AetherDropKind::FileNotice,
+            text: String::new(),
+            file_name: Some("report.pdf".to_owned()),
+            file_size: Some(4096),
+            sha256_hex: None,
+            timestamp_unix: 1_700_000_003,
+        };
+        let file_out = process_incoming_drop_v2(&file_msg, true);
+        assert!(file_out.clipboard_text.is_none());
+        assert!(file_out
+            .toast
+            .as_deref()
+            .is_some_and(|t| t.contains("report.pdf")));
+    }
+
+    #[test]
+    fn qr_pair_target_mac_roundtrip_and_cli_pair_parsing() {
+        use velox_core::qr::{build_velox_qr_uri, parse_velox_qr_uri, QrPairTarget};
+
+        let fp = "cafe1234".repeat(8);
+        let uri = build_velox_qr_uri(&QrPairTarget {
+            velox_id: "VLX-CAFE-1234".to_owned(),
+            name: "Gaming Rig".to_owned(),
+            cert_sha256: fp.clone(),
+            lan_ip: Some("192.168.1.77".to_owned()),
+            tailscale_ip: Some("100.64.2.9".to_owned()),
+            port: 47984,
+            user_tag: Some("Cosmin#42424".to_owned()),
+            mac_address: Some("d8-bb-c1-00-12-34".to_owned()),
+        })
+        .expect("build velox://qr URI with mac");
+        assert!(
+            uri.contains("&mac=D8:BB:C1:00:12:34"),
+            "URI must encode canonical uppercase MAC: {uri}"
+        );
+
+        let parsed = parse_velox_qr_uri(&uri).expect("parse velox://qr URI with mac");
+        assert_eq!(parsed.mac_address.as_deref(), Some("D8:BB:C1:00:12:34"));
+        assert_eq!(parsed.velox_id, "VLX-CAFE-1234");
+
+        let RunMode::Connect(opts) = parse_args(["velox-client", "--pair", &uri])
+            .expect("parse --pair velox://qr with &mac=")
+        else {
+            panic!("expected RunMode::Connect");
+        };
+        assert_eq!(
+            opts.endpoint,
+            Some(TargetEndpoint {
+                host: "192.168.1.77".to_owned(),
+                port: 47984,
+            })
+        );
+        assert_eq!(opts.cert_sha256.as_deref(), Some(fp.as_str()));
+        assert_eq!(opts.cloud_target_id.as_deref(), Some("VLX-CAFE-1234"));
+    }
+
+    #[test]
+    fn persist_host_wol_info_updates_matching_friend_safely_and_respects_invariants() {
+        use velox_core::friends::FriendAccess;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "velox-client-wol-test-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create test temp dir");
+        let friends_path = tmp_dir.join("friends.json");
+
+        let host_fp = "11223344".repeat(8);
+        let other_fp = "99887766".repeat(8);
+
+        // 1. Absent friends.json must be a safe no-op and must NOT create the file.
+        let absent = persist_host_wol_info_to_friends_file(
+            &friends_path,
+            Some("VLX-1122-3344"),
+            Some(&host_fp),
+            "aa-bb-cc-dd-ee-ff",
+            Some("192.168.1.50"),
+        )
+        .expect("absent file returns Ok(false)");
+        assert!(!absent);
+        assert!(!friends_path.exists());
+
+        // Populate friends store with a remote host (missing MAC & LAN IP), an inbound INV-* entry
+        // sharing the same cert fingerprint, and another friend with a pre-existing LAN IP.
+        let mut store = FriendsStore::default();
+        store
+            .upsert(FriendEntry {
+                velox_id: "INV-1122-3344".to_owned(),
+                user_tag: None,
+                name: "Inbound Guest".to_owned(),
+                cert_sha256: host_fp.clone(),
+                friend_secret: "secret_invite_token".to_owned(),
+                access: FriendAccess::ViewOnly,
+                os: "invite".to_owned(),
+                port: 47984,
+                lan_ip: None,
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+                mac_address: None,
+                inbox_pubkey: None,
+            })
+            .expect("upsert invite");
+        store
+            .upsert(FriendEntry {
+                velox_id: "VLX-1122-3344".to_owned(),
+                user_tag: Some("Studio#12345".to_owned()),
+                name: "Studio PC".to_owned(),
+                cert_sha256: host_fp.clone(),
+                friend_secret: "secret_remote_host".to_owned(),
+                access: FriendAccess::Unattended,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: None,
+                public_endpoint: None,
+                tailscale_ip: Some("100.64.0.10".to_owned()),
+                signaling_server: None,
+                mac_address: None,
+                inbox_pubkey: None,
+            })
+            .expect("upsert remote host");
+        store
+            .upsert(FriendEntry {
+                velox_id: "VLX-9988-7766".to_owned(),
+                user_tag: Some("Laptop#54321".to_owned()),
+                name: "Work Laptop".to_owned(),
+                cert_sha256: other_fp.clone(),
+                friend_secret: "secret_other_host".to_owned(),
+                access: FriendAccess::Unattended,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.10.20".to_owned()),
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+                mac_address: None,
+                inbox_pubkey: None,
+            })
+            .expect("upsert second host");
+        store.save(&friends_path).expect("save initial store");
+
+        // 2. Mismatched peer TLS cert must NOT overwrite VLX-1122-3344 even if velox_id matches.
+        let spoofed = persist_host_wol_info_to_friends_file(
+            &friends_path,
+            Some("VLX-1122-3344"),
+            Some(&"deadbeef".repeat(8)),
+            "02:11:22:33:44:55",
+            Some("192.168.1.99"),
+        )
+        .expect("mismatched cert returns Ok(false)");
+        assert!(!spoofed);
+
+        // 3. Invalid MAC is safely ignored; public/loopback LAN IP is ignored while valid MAC persists.
+        assert!(!persist_host_wol_info_to_friends_file(
+            &friends_path,
+            Some("VLX-1122-3344"),
+            Some(&host_fp),
+            "not-a-mac",
+            Some("192.168.1.50"),
+        )
+        .expect("invalid MAC returns Ok(false)"));
+
+        let updated_mac_only = persist_host_wol_info_to_friends_file(
+            &friends_path,
+            None,
+            Some(&host_fp),
+            "d8-bb-c1-00-12-34",
+            Some("8.8.8.8"),
+        )
+        .expect("persist valid MAC ignoring public LAN IP");
+        assert!(updated_mac_only);
+        let after_step3 = FriendsStore::load(&friends_path);
+        let host_entry = after_step3
+            .find_by_id("VLX-1122-3344")
+            .expect("remote host entry present");
+        assert_eq!(host_entry.mac_address.as_deref(), Some("D8:BB:C1:00:12:34"));
+        assert_eq!(host_entry.lan_ip, None, "public IP must not be persisted");
+        let inv_entry = after_step3
+            .find_by_id("INV-1122-3344")
+            .expect("invite entry untouched");
+        assert_eq!(inv_entry.mac_address, None, "INV-* must never be mutated");
+
+        // 4. Receiving private LAN IP fills empty lan_ip; re-receiving identical metadata is a no-op.
+        let filled_lan = persist_host_wol_info_to_friends_file(
+            &friends_path,
+            Some("VLX-1122-3344"),
+            Some(&host_fp),
+            "D8:BB:C1:00:12:34",
+            Some("192.168.1.50"),
+        )
+        .expect("fill empty lan_ip");
+        assert!(filled_lan);
+        let after_step4 = FriendsStore::load(&friends_path);
+        assert_eq!(
+            after_step4
+                .find_by_id("VLX-1122-3344")
+                .expect("host")
+                .lan_ip
+                .as_deref(),
+            Some("192.168.1.50")
+        );
+
+        let idempotent = persist_host_wol_info_to_friends_file(
+            &friends_path,
+            Some("VLX-1122-3344"),
+            Some(&host_fp),
+            "d8:bb:c1:00:12:34",
+            Some("192.168.1.99"),
+        )
+        .expect("existing lan_ip preserved and same MAC is no-op");
+        assert!(!idempotent);
+        assert_eq!(
+            FriendsStore::load(&friends_path)
+                .find_by_id("VLX-1122-3344")
+                .expect("host")
+                .lan_ip
+                .as_deref(),
+            Some("192.168.1.50"),
+            "non-empty lan_ip must never be overwritten"
+        );
+
+        // 5. Fallback match by `target_velox_id` when `peer_cert_sha256` is None preserves existing lan_ip.
+        let by_id = persist_host_wol_info_to_friends_file(
+            &friends_path,
+            Some("vlx-9988-7766"),
+            None,
+            "02:aa:bb:cc:dd:ee",
+            Some("10.0.0.5"),
+        )
+        .expect("match by velox_id fallback");
+        assert!(by_id);
+        let after_step5 = FriendsStore::load(&friends_path);
+        let other = after_step5.find_by_id("VLX-9988-7766").expect("other host");
+        assert_eq!(other.mac_address.as_deref(), Some("02:AA:BB:CC:DD:EE"));
+        assert_eq!(other.lan_ip.as_deref(), Some("192.168.10.20"));
+
+        // 6. validate_wol_lan_ip rejects loopback, public, IPv6, whitespace, and control chars.
+        assert_eq!(
+            validate_wol_lan_ip(Some("169.254.10.20")).as_deref(),
+            Some("169.254.10.20")
+        );
+        for bad_ip in [
+            "127.0.0.1",
+            "8.8.8.8",
+            "100.64.0.1",
+            " 192.168.1.1",
+            "192.168.1.1\n",
+            "::1",
+            "not-an-ip",
+        ] {
+            assert_eq!(
+                validate_wol_lan_ip(Some(bad_ip)),
+                None,
+                "validate_wol_lan_ip must reject {bad_ip:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

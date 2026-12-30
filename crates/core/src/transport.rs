@@ -26,14 +26,16 @@ use crate::protocol::{
     decode_gamepad_datagram, decode_message, decode_message_with_limit, decode_mic_datagram,
     decode_mouse_move_datagram, encode_gamepad_datagram, encode_message,
     encode_message_with_limit, encode_mic_datagram, encode_mouse_move_datagram,
-    validate_safe_http_url, AetherClipboardPayload, AetherDeviceTelemetry,
+    validate_safe_http_url, AetherClipboardPayload, AetherDeviceTelemetry, AetherDropMessage,
     AetherFileTransferAction, AetherFileTransferControl, AetherKvmControl, AetherMediaControl,
-    AetherNotificationBridge, AetherRemoteInputControl, AetherRezumeHandoff, ChromaMode,
+    AetherNotificationBridge, AetherPhoneControl, AetherPhoneData, AetherPhoneDataPayload,
+    AetherRemoteInputControl, AetherRezumeHandoff,
+    ChromaMode,
     ClipboardPayload, CodecId, ControlMessage, CursorShapeData, DeviceCapabilities, DisplayInfo, GamepadState, InputEvent,
     MediaKind, PairingPayload, PlatformKind, ProtocolError, RemoteMediaAction, RemotePowerAction,
     ResolutionRequestMode, GAMEPAD_DATAGRAM_LEN, GAMEPAD_DATAGRAM_MAGIC, INPUT_DATAGRAM_LEN,
     INPUT_DATAGRAM_MAGIC, MAX_CLIPBOARD_MESSAGE_BYTES, MAX_CONTROL_MESSAGE_BYTES,
-    MAX_DISCONNECT_REASON_BYTES, MIC_DATAGRAM_MAGIC,
+    MAX_DISCONNECT_REASON_BYTES, MAX_PREAUTH_CONTROL_MESSAGE_BYTES, MIC_DATAGRAM_MAGIC,
 };
 use crate::security::{
     build_client_config, build_server_config, constant_time_eq, encode_pairing_uri,
@@ -83,6 +85,64 @@ const FRIEND_REQUEST_LIMIT_WINDOW: Duration = Duration::from_secs(600);
 const MAX_FRIEND_REQUEST_LIMITER_IPS: usize = 256;
 const KEYFRAME_REQ_COOLDOWN: Duration = Duration::from_millis(750);
 const LASER_PING_MIN_INTERVAL: Duration = Duration::from_millis(300);
+const PHONE_DATA_V2_RPC_MIN_INTERVAL: Duration = Duration::from_millis(100);
+const PHONE_DATA_V2_CHUNK_RATE_PER_SEC: u64 = 200;
+const PHONE_DATA_V2_CHUNK_COST_NS: u64 = 1_000_000_000 / PHONE_DATA_V2_CHUNK_RATE_PER_SEC;
+const PHONE_DATA_V2_CHUNK_BUCKET_MAX_NS: u64 =
+    PHONE_DATA_V2_CHUNK_RATE_PER_SEC * PHONE_DATA_V2_CHUNK_COST_NS;
+
+/// Dual-lane rate limiter for inbound `ControlMessage::PhoneDataV2`:
+/// - `PhotoFullChunk`: token bucket up to 200 chunks/sec (nanosecond precision, burst 200)
+/// - All other RPC payloads: strict >= 100ms minimum interval (independent of chunk streaming)
+struct PhoneDataRateLimiter {
+    last_rpc_at: Option<Instant>,
+    chunk_tokens_ns: u64,
+    chunk_last_refill: Instant,
+}
+
+impl PhoneDataRateLimiter {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_rpc_at: None,
+            chunk_tokens_ns: PHONE_DATA_V2_CHUNK_BUCKET_MAX_NS,
+            chunk_last_refill: now,
+        }
+    }
+
+    fn allow(&mut self, payload: &AetherPhoneDataPayload, now: Instant) -> bool {
+        match payload {
+            AetherPhoneDataPayload::PhotoFullChunk { .. } => {
+                let elapsed_ns = now
+                    .saturating_duration_since(self.chunk_last_refill)
+                    .as_nanos()
+                    .min(u128::from(PHONE_DATA_V2_CHUNK_BUCKET_MAX_NS))
+                    as u64;
+                if elapsed_ns > 0 {
+                    self.chunk_tokens_ns = self
+                        .chunk_tokens_ns
+                        .saturating_add(elapsed_ns)
+                        .min(PHONE_DATA_V2_CHUNK_BUCKET_MAX_NS);
+                    self.chunk_last_refill = now;
+                }
+                if self.chunk_tokens_ns >= PHONE_DATA_V2_CHUNK_COST_NS {
+                    self.chunk_tokens_ns -= PHONE_DATA_V2_CHUNK_COST_NS;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                let ok = self.last_rpc_at.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= PHONE_DATA_V2_RPC_MIN_INTERVAL
+                });
+                if ok {
+                    self.last_rpc_at = Some(now);
+                }
+                ok
+            }
+        }
+    }
+}
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CONCURRENT_HANDSHAKES: usize = 8;
 const MAX_CONCURRENT_FILE_TRANSFER_STREAMS: usize = 4;
@@ -2199,6 +2259,21 @@ pub enum HostEvent {
         client_name: String,
         notification: AetherNotificationBridge,
     },
+    DropV2 {
+        client_id: u64,
+        device_name: String,
+        message: AetherDropMessage,
+    },
+    PhoneControlV2 {
+        client_id: u64,
+        device_name: String,
+        control: AetherPhoneControl,
+    },
+    PhoneDataV2 {
+        client_id: u64,
+        device_name: String,
+        data: AetherPhoneData,
+    },
 }
 
 /// Bounded receiver for raw signaling / UDP hole-punching datagrams demultiplexed off the QUIC host socket.
@@ -3986,6 +4061,186 @@ impl QuicHostServer {
         Ok(sent)
     }
 
+    /// Broadcasts a validated Aether v2 Drop message (`DropV2`, tag `33`) to all connected
+    /// `FullControl` clients (`ViewOnly` clients are excluded).
+    pub async fn send_drop_v2(&self, message: AetherDropMessage) -> Result<usize, TransportError> {
+        self.send_drop_v2_filtered(message, |_| true).await
+    }
+
+    /// Sends a validated Aether v2 Drop message (`DropV2`, tag `33`) to a single `FullControl`
+    /// client identified by `client_id`.
+    pub async fn send_drop_v2_to(
+        &self,
+        client_id: u64,
+        message: AetherDropMessage,
+    ) -> Result<usize, TransportError> {
+        self.send_drop_v2_filtered(message, |id| id == client_id)
+            .await
+    }
+
+    /// Broadcasts a validated Aether v2 Drop message (`DropV2`, tag `33`) to all connected
+    /// `FullControl` clients except `excluded_client_id` (prevents echo loops on relay).
+    pub async fn send_drop_v2_except(
+        &self,
+        excluded_client_id: u64,
+        message: AetherDropMessage,
+    ) -> Result<usize, TransportError> {
+        self.send_drop_v2_filtered(message, |id| id != excluded_client_id)
+            .await
+    }
+
+    async fn send_drop_v2_filtered<F>(
+        &self,
+        message: AetherDropMessage,
+        mut include_client: F,
+    ) -> Result<usize, TransportError>
+    where
+        F: FnMut(u64) -> bool,
+    {
+        message.validate()?;
+        let msg = ControlMessage::DropV2(message);
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard
+                .iter()
+                .filter(|c| c.input_allowed() && include_client(c.client_id))
+                .map(|c| c.control_tx.clone())
+                .collect()
+        };
+        let mut sent = 0usize;
+        for tx in txs {
+            if tx.try_send(msg.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Broadcasts a validated Aether v2 phone control message (`PhoneControlV2`, tag `34`)
+    /// to all connected `FullControl` clients (`ViewOnly` clients are strictly excluded).
+    pub async fn send_phone_control_v2(
+        &self,
+        control: AetherPhoneControl,
+    ) -> Result<usize, TransportError> {
+        self.send_phone_control_v2_filtered(control, |_| true).await
+    }
+
+    /// Sends a validated Aether v2 phone control message (`PhoneControlV2`, tag `34`)
+    /// to a single `FullControl` client identified by `client_id`.
+    pub async fn send_phone_control_v2_to(
+        &self,
+        client_id: u64,
+        control: AetherPhoneControl,
+    ) -> Result<usize, TransportError> {
+        self.send_phone_control_v2_filtered(control, |id| id == client_id)
+            .await
+    }
+
+    async fn send_phone_control_v2_filtered<F>(
+        &self,
+        control: AetherPhoneControl,
+        mut include_client: F,
+    ) -> Result<usize, TransportError>
+    where
+        F: FnMut(u64) -> bool,
+    {
+        control.validate()?;
+        let msg = ControlMessage::PhoneControlV2(control);
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard
+                .iter()
+                .filter(|c| c.input_allowed() && include_client(c.client_id))
+                .map(|c| c.control_tx.clone())
+                .collect()
+        };
+        let mut sent = 0usize;
+        for tx in txs {
+            if tx.try_send(msg.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Broadcasts a validated Aether v2 phone data message (`PhoneDataV2`, tag `35`)
+    /// to all connected `FullControl` clients (`ViewOnly` clients are strictly excluded).
+    pub async fn send_phone_data_v2(&self, data: AetherPhoneData) -> Result<usize, TransportError> {
+        self.send_phone_data_v2_filtered(data, |_| true).await
+    }
+
+    /// Sends a validated Aether v2 phone data message (`PhoneDataV2`, tag `35`)
+    /// to a single `FullControl` client identified by `client_id`.
+    pub async fn send_phone_data_v2_to(
+        &self,
+        client_id: u64,
+        data: AetherPhoneData,
+    ) -> Result<usize, TransportError> {
+        self.send_phone_data_v2_filtered(data, |id| id == client_id)
+            .await
+    }
+
+    async fn send_phone_data_v2_filtered<F>(
+        &self,
+        data: AetherPhoneData,
+        mut include_client: F,
+    ) -> Result<usize, TransportError>
+    where
+        F: FnMut(u64) -> bool,
+    {
+        data.validate()?;
+        let msg = ControlMessage::PhoneDataV2(data);
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard
+                .iter()
+                .filter(|c| c.input_allowed() && include_client(c.client_id))
+                .map(|c| c.control_tx.clone())
+                .collect()
+        };
+        let mut sent = 0usize;
+        for tx in txs {
+            if tx.try_send(msg.clone()).is_ok() {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Sends the host's LAN MAC address and optional private/link-local IPv4 (`HostWolInfo`, tag `36`)
+    /// to a single authenticated client (`FullControl` or `ViewOnly`) identified by `client_id` so the
+    /// peer can persist Wake-on-LAN metadata even when paired over Tailscale, Cloud, or manual IP.
+    pub async fn send_host_wol_info_to(
+        &self,
+        client_id: u64,
+        mac_address: String,
+        lan_ip: Option<String>,
+    ) -> Result<usize, TransportError> {
+        if mac_address.trim() != mac_address {
+            return Err(ProtocolError::InvalidField("host_wol_info mac_address").into());
+        }
+        let canonical_mac = crate::wol::normalize_mac_address(&mac_address)
+            .ok_or(ProtocolError::InvalidField("host_wol_info mac_address"))?;
+        let msg = ControlMessage::HostWolInfo {
+            mac_address: canonical_mac,
+            lan_ip,
+        };
+        msg.validate()?;
+        let tx = {
+            let guard = self.active_clients.read().await;
+            guard
+                .iter()
+                .find(|c| c.client_id == client_id)
+                .map(|c| c.control_tx.clone())
+        };
+        if let Some(tx) = tx {
+            if tx.try_send(msg).is_ok() {
+                return Ok(1);
+            }
+        }
+        Ok(0)
+    }
+
     /// Returns the smoothed QUIC RTT in milliseconds for `client_id`, if connected.
     pub async fn client_rtt_ms(&self, client_id: u64) -> Option<u16> {
         let guard = self.active_clients.read().await;
@@ -4645,8 +4900,10 @@ async fn handle_host_connection(
             ));
         }
 
-        let first_bytes = read_framed(&mut ctrl_recv).await?;
-        let first_msg: ControlMessage = decode_message(&first_bytes)?;
+        let first_bytes =
+            read_framed_with_limit(&mut ctrl_recv, MAX_PREAUTH_CONTROL_MESSAGE_BYTES).await?;
+        let first_msg: ControlMessage =
+            decode_message_with_limit(&first_bytes, MAX_PREAUTH_CONTROL_MESSAGE_BYTES)?;
         first_msg.validate()?;
 
         let parsed = match first_msg {
@@ -5309,6 +5566,9 @@ async fn handle_host_connection(
         let mut last_telemetry_v2_at: Option<Instant> = None;
         let mut last_rezume_v2_at: Option<Instant> = None;
         let mut last_notification_v2_at: Option<Instant> = None;
+        let mut last_drop_v2_at: Option<Instant> = None;
+        let mut last_phone_control_v2_at: Option<Instant> = None;
+        let mut phone_data_limiter = PhoneDataRateLimiter::new(Instant::now());
         loop {
             let frame = tokio::select! {
                 _ = wait_for_shutdown(&mut sd_ctrl) => break,
@@ -5550,6 +5810,62 @@ async fn handle_host_connection(
                             });
                         }
                     }
+                }
+                ControlMessage::DropV2(message) => {
+                    if allow_host_control {
+                        let now = Instant::now();
+                        let allowed = last_drop_v2_at.is_none_or(|prev| {
+                            now.saturating_duration_since(prev) >= Duration::from_millis(200)
+                        });
+                        if allowed {
+                            last_drop_v2_at = Some(now);
+                            let _ = evt_ctrl.try_send(HostEvent::DropV2 {
+                                client_id,
+                                device_name: client_name_ctrl.clone(),
+                                message,
+                            });
+                        }
+                    }
+                }
+                ControlMessage::PhoneControlV2(control) => {
+                    if allow_host_control {
+                        let now = Instant::now();
+                        let allowed = last_phone_control_v2_at.is_none_or(|prev| {
+                            now.saturating_duration_since(prev) >= Duration::from_millis(150)
+                        });
+                        if allowed {
+                            last_phone_control_v2_at = Some(now);
+                            let _ = evt_ctrl.try_send(HostEvent::PhoneControlV2 {
+                                client_id,
+                                device_name: client_name_ctrl.clone(),
+                                control,
+                            });
+                        }
+                    }
+                }
+                ControlMessage::PhoneDataV2(data) => {
+                    if allow_host_control && phone_data_limiter.allow(&data.payload, Instant::now())
+                    {
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut sd_ctrl) => break,
+                            res = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                evt_ctrl.send(HostEvent::PhoneDataV2 {
+                                    client_id,
+                                    device_name: client_name_ctrl.clone(),
+                                    data,
+                                }),
+                            ) => {
+                                if matches!(res, Ok(Err(_))) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                ControlMessage::HostWolInfo { .. } => {
+                    // Host-to-client only: ignore any unsolicited client->host HostWolInfo cleanly.
                 }
                 ControlMessage::Disconnect { reason } => {
                     conn_ctrl.close(0u32.into(), reason.as_bytes());
@@ -5876,6 +6192,13 @@ pub enum ClientEvent {
     KvmV2(AetherKvmControl),
     RezumeV2(AetherRezumeHandoff),
     NotificationV2(AetherNotificationBridge),
+    DropV2(AetherDropMessage),
+    PhoneControlV2(AetherPhoneControl),
+    PhoneDataV2(AetherPhoneData),
+    HostWolInfo {
+        mac_address: String,
+        lan_ip: Option<String>,
+    },
 }
 
 /// Native QUIC client session used by both `velox-client` (Windows) and `velox-core-ffi` (Android).
@@ -6629,6 +6952,67 @@ impl QuicClientSession {
                             ) => {
                                 if matches!(res, Ok(Err(_))) {
                                     break;
+                                }
+                            }
+                        }
+                    }
+                    ControlMessage::DropV2(message) => {
+                        tokio::select! {
+                            _ = wait_for_shutdown(&mut sd_ctrl_in) => break,
+                            res = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                evt_ctrl.send(ClientEvent::DropV2(message)),
+                            ) => {
+                                if matches!(res, Ok(Err(_))) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ControlMessage::PhoneControlV2(control) => {
+                        tokio::select! {
+                            _ = wait_for_shutdown(&mut sd_ctrl_in) => break,
+                            res = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                evt_ctrl.send(ClientEvent::PhoneControlV2(control)),
+                            ) => {
+                                if matches!(res, Ok(Err(_))) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ControlMessage::PhoneDataV2(data) => {
+                        tokio::select! {
+                            _ = wait_for_shutdown(&mut sd_ctrl_in) => break,
+                            res = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                evt_ctrl.send(ClientEvent::PhoneDataV2(data)),
+                            ) => {
+                                if matches!(res, Ok(Err(_))) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ControlMessage::HostWolInfo {
+                        mac_address,
+                        lan_ip,
+                    } => {
+                        if let Some(canonical_mac) = crate::wol::normalize_mac_address(&mac_address)
+                        {
+                            tokio::select! {
+                                _ = wait_for_shutdown(&mut sd_ctrl_in) => break,
+                                res = tokio::time::timeout(
+                                    Duration::from_millis(50),
+                                    evt_ctrl.send(ClientEvent::HostWolInfo {
+                                        mac_address: canonical_mac,
+                                        lan_ip,
+                                    }),
+                                ) => {
+                                    if matches!(res, Ok(Err(_))) {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -7762,6 +8146,48 @@ impl QuicClientSession {
             return Err(TransportError::ChannelClosed);
         }
         let msg = ControlMessage::NotificationV2(notification);
+        msg.validate()?;
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Sends a validated Aether v2 Drop message (`DropV2`, tag `33`).
+    pub async fn send_drop_v2(&self, message: AetherDropMessage) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::DropV2(message);
+        msg.validate()?;
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Sends a validated Aether v2 phone control message (`PhoneControlV2`, tag `34`).
+    pub async fn send_phone_control_v2(
+        &self,
+        control: AetherPhoneControl,
+    ) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::PhoneControlV2(control);
+        msg.validate()?;
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Sends a validated Aether v2 phone data message (`PhoneDataV2`, tag `35`).
+    pub async fn send_phone_data_v2(&self, data: AetherPhoneData) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::PhoneDataV2(data);
         msg.validate()?;
         self.control_tx
             .send(msg)
@@ -13394,6 +13820,1003 @@ mod tests {
 
         drop(full_client);
         drop(view_client);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn drop_v2_bidirectional_view_only_rate_limit_and_routing() {
+        use crate::protocol::{AetherDropKind, AetherDropMessage, AETHER_CONTROL_SCHEMA_VERSION};
+
+        let host_id = HostIdentity::generate(&["localhost"]).expect("host identity");
+        let fp = host_id.cert_sha256.clone();
+        let (server, mut host_rx) = QuicHostServer::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            host_id,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1280,
+                height: 720,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind server");
+        server.set_max_clients(4);
+        server.set_auth_hook(Some(Arc::new(|req| {
+            if req.provided_code == "VIEW-CODE" {
+                HostAuthDecision::AllowViewOnly
+            } else if req.provided_code == "FULL-CODE" {
+                HostAuthDecision::AllowFullControl
+            } else {
+                HostAuthDecision::Deny("bad".to_owned())
+            }
+        })));
+        let server_addr = server.local_addr();
+
+        let connect_peer = |name: &str, code: &str| {
+            let fp = fp.clone();
+            let name = name.to_owned();
+            let code = code.to_owned();
+            async move {
+                QuicClientSession::connect(
+                    server_addr,
+                    Some(&fp),
+                    ControlMessage::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        client_platform: PlatformKind::Android,
+                        client_name: name,
+                        preferred_codec: CodecId::H264,
+                        max_width: 1280,
+                        max_height: 720,
+                        max_fps: 60,
+                        pairing_code: Some(code),
+                    },
+                    QualityProfile::Balanced,
+                )
+                .await
+                .expect("connect client")
+            }
+        };
+
+        let (full_a, mut rx_a) = connect_peer("PixelA", "FULL-CODE").await;
+        let (full_b, mut rx_b) = connect_peer("LaptopB", "FULL-CODE").await;
+        let (view_c, mut rx_view) = connect_peer("Spectator", "VIEW-CODE").await;
+
+        let mut connected = 0usize;
+        while connected < 3 {
+            if let HostEvent::ClientConnected(_) =
+                tokio::time::timeout(Duration::from_secs(2), host_rx.recv())
+                    .await
+                    .expect("connected timeout")
+                    .expect("host_rx open")
+            {
+                connected += 1;
+            }
+        }
+
+        // 1. ViewOnly inbound DropV2 MUST be dropped.
+        let blocked_drop = AetherDropMessage {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            message_id: "drop-blocked".to_owned(),
+            sender_device: "Spectator".to_owned(),
+            target_device: None,
+            kind: AetherDropKind::Text,
+            text: "should not pass".to_owned(),
+            file_name: None,
+            file_size: None,
+            sha256_hex: None,
+            timestamp_unix: 1_700_000_001,
+        };
+        view_c.send_drop_v2(blocked_drop).await.expect("send view drop");
+
+        // 2. FullControl burst: first passes, immediate second (<200ms) rate-limited, third (>=200ms) passes.
+        let drop_1 = AetherDropMessage {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            message_id: "drop-1".to_owned(),
+            sender_device: "PixelA".to_owned(),
+            target_device: None,
+            kind: AetherDropKind::Link,
+            text: "https://velox.app/drop".to_owned(),
+            file_name: None,
+            file_size: None,
+            sha256_hex: None,
+            timestamp_unix: 1_700_000_002,
+        };
+        let drop_burst = AetherDropMessage {
+            message_id: "drop-burst-suppressed".to_owned(),
+            ..drop_1.clone()
+        };
+        full_a.send_drop_v2(drop_1.clone()).await.expect("send drop_1");
+        full_a.send_drop_v2(drop_burst).await.expect("send burst");
+
+        let mut received_from_a = Vec::new();
+        let mut client_a_id = None;
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            if let Ok(Some(HostEvent::DropV2 {
+                client_id,
+                device_name,
+                message,
+            })) = tokio::time::timeout(Duration::from_millis(80), host_rx.recv()).await
+            {
+                assert_ne!(message.message_id, "drop-blocked");
+                assert_eq!(device_name, "PixelA");
+                client_a_id = Some(client_id);
+                received_from_a.push(message.message_id);
+            }
+        }
+        assert_eq!(received_from_a, vec!["drop-1".to_owned()]);
+        let client_a_id = client_a_id.expect("client_a_id captured");
+
+        // Wait past 200ms cooldown and send another DropV2 -> must arrive.
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        let drop_2 = AetherDropMessage {
+            message_id: "drop-2".to_owned(),
+            ..drop_1.clone()
+        };
+        full_a.send_drop_v2(drop_2.clone()).await.expect("send drop_2");
+        let mut saw_drop_2 = false;
+        let d2_deadline = Instant::now() + Duration::from_secs(2);
+        while !saw_drop_2 && Instant::now() < d2_deadline {
+            if let Ok(Some(HostEvent::DropV2 { message, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), host_rx.recv()).await
+            {
+                if message.message_id == "drop-2" {
+                    saw_drop_2 = true;
+                }
+            }
+        }
+        assert!(saw_drop_2, "second drop after 200ms rate limit must arrive");
+
+        // 3. Host routing: send_drop_v2_except(client_a_id) -> ONLY LaptopB receives (not PixelA, not Spectator).
+        let relay_msg = AetherDropMessage {
+            message_id: "drop-relay-b".to_owned(),
+            ..drop_1.clone()
+        };
+        assert_eq!(
+            server
+                .send_drop_v2_except(client_a_id, relay_msg.clone())
+                .await
+                .expect("send_drop_v2_except"),
+            1
+        );
+
+        let mut b_got_relay = false;
+        let rb_deadline = Instant::now() + Duration::from_secs(2);
+        while !b_got_relay && Instant::now() < rb_deadline {
+            if let Ok(Some(ClientEvent::DropV2(m))) =
+                tokio::time::timeout(Duration::from_millis(200), rx_b.recv()).await
+            {
+                assert_eq!(m, relay_msg);
+                b_got_relay = true;
+            }
+        }
+        assert!(b_got_relay, "LaptopB must receive send_drop_v2_except");
+
+        // send_drop_v2_to(client_a_id) -> ONLY PixelA receives.
+        let direct_a = AetherDropMessage {
+            message_id: "drop-direct-a".to_owned(),
+            ..drop_1.clone()
+        };
+        assert_eq!(
+            server
+                .send_drop_v2_to(client_a_id, direct_a.clone())
+                .await
+                .expect("send_drop_v2_to"),
+            1
+        );
+        let mut a_got_direct = false;
+        let ra_deadline = Instant::now() + Duration::from_secs(2);
+        while !a_got_direct && Instant::now() < ra_deadline {
+            if let Ok(Some(ClientEvent::DropV2(m))) =
+                tokio::time::timeout(Duration::from_millis(200), rx_a.recv()).await
+            {
+                assert_eq!(m.message_id, "drop-direct-a");
+                a_got_direct = true;
+            }
+        }
+        assert!(a_got_direct, "PixelA must receive send_drop_v2_to");
+
+        // send_drop_v2 broadcast -> reaches both FullControl clients (2), never Spectator.
+        let bcast = AetherDropMessage {
+            message_id: "drop-bcast".to_owned(),
+            ..drop_1
+        };
+        assert_eq!(server.send_drop_v2(bcast).await.expect("send_drop_v2"), 2);
+
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(120), rx_view.recv()).await
+        {
+            assert!(
+                !matches!(ev, ClientEvent::DropV2(_)),
+                "ViewOnly client must never receive DropV2"
+            );
+        }
+
+        drop(full_a);
+        drop(full_b);
+        drop(view_c);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn phone_control_v2_enforces_view_only_gate_rate_limit_and_routing() {
+        use crate::protocol::{
+            AetherCallState, AetherPhoneAction, AetherRingerMode, AETHER_CONTROL_SCHEMA_VERSION,
+        };
+
+        let identity = HostIdentity::generate(&["localhost"]).expect("identity");
+        let fp = identity.cert_sha256.clone();
+        let (server, mut host_rx) = QuicHostServer::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1280,
+                height: 720,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind server");
+        server.set_max_clients(4);
+        server.set_auth_hook(Some(Arc::new(|req| {
+            if req.provided_code == "VIEW-CODE" {
+                HostAuthDecision::AllowViewOnly
+            } else if req.provided_code == "FULL-CODE" {
+                HostAuthDecision::AllowFullControl
+            } else {
+                HostAuthDecision::Deny("bad".to_owned())
+            }
+        })));
+        let server_addr = server.local_addr();
+
+        let connect_peer = |name: &str, code: &str| {
+            let fp = fp.clone();
+            let name = name.to_owned();
+            let code = code.to_owned();
+            async move {
+                QuicClientSession::connect(
+                    server_addr,
+                    Some(&fp),
+                    ControlMessage::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        client_platform: PlatformKind::Android,
+                        client_name: name,
+                        preferred_codec: CodecId::H264,
+                        max_width: 1280,
+                        max_height: 720,
+                        max_fps: 60,
+                        pairing_code: Some(code),
+                    },
+                    QualityProfile::Balanced,
+                )
+                .await
+                .expect("connect client")
+            }
+        };
+
+        let (full_a, mut rx_a) = connect_peer("PixelA", "FULL-CODE").await;
+        let (full_b, mut rx_b) = connect_peer("PixelB", "FULL-CODE").await;
+        let (view_c, mut rx_view) = connect_peer("Spectator", "VIEW-CODE").await;
+
+        let mut connected = 0usize;
+        while connected < 3 {
+            if let HostEvent::ClientConnected(_) =
+                tokio::time::timeout(Duration::from_secs(2), host_rx.recv())
+                    .await
+                    .expect("connected timeout")
+                    .expect("host_rx open")
+            {
+                connected += 1;
+            }
+        }
+
+        // 1. ViewOnly inbound PhoneControlV2 MUST be blocked.
+        let blocked = AetherPhoneControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            action: AetherPhoneAction::RingPhone,
+            timestamp_unix: 1_700_000_100,
+        };
+        view_c
+            .send_phone_control_v2(blocked)
+            .await
+            .expect("send view phone control");
+
+        // 2. FullControl burst: first passes, immediate second (<150ms) rate-limited, third (>=150ms) passes.
+        let report_1 = AetherPhoneControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            action: AetherPhoneAction::StateReport {
+                dnd_enabled: true,
+                torch_on: false,
+                ringer_mode: AetherRingerMode::Silent,
+                media_volume_pct: 40,
+                call_state: AetherCallState::Idle,
+                caller_label: None,
+                battery_pct: Some(77),
+                charging: false,
+                storage_used_gb: Some(64),
+                storage_total_gb: Some(128),
+                network_label: Some("5G".to_owned()),
+            },
+            timestamp_unix: 1_700_000_101,
+        };
+        let report_burst = AetherPhoneControl {
+            timestamp_unix: 1_700_000_102,
+            ..report_1.clone()
+        };
+        full_a
+            .send_phone_control_v2(report_1.clone())
+            .await
+            .expect("send report_1");
+        full_a
+            .send_phone_control_v2(report_burst)
+            .await
+            .expect("send burst");
+
+        let mut received_ts = Vec::new();
+        let mut client_a_id = None;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            if let Ok(Some(HostEvent::PhoneControlV2 {
+                client_id,
+                device_name,
+                control,
+            })) = tokio::time::timeout(Duration::from_millis(70), host_rx.recv()).await
+            {
+                assert_ne!(control.timestamp_unix, 1_700_000_100);
+                assert_eq!(device_name, "PixelA");
+                client_a_id = Some(client_id);
+                received_ts.push(control.timestamp_unix);
+            }
+        }
+        assert_eq!(received_ts, vec![1_700_000_101]);
+        let client_a_id = client_a_id.expect("client_a_id captured");
+
+        // Wait past 150ms cooldown and send another PhoneControlV2 -> must arrive.
+        tokio::time::sleep(Duration::from_millis(170)).await;
+        let report_2 = AetherPhoneControl {
+            timestamp_unix: 1_700_000_103,
+            ..report_1
+        };
+        full_a
+            .send_phone_control_v2(report_2)
+            .await
+            .expect("send report_2");
+        let mut saw_second = false;
+        let d2_deadline = Instant::now() + Duration::from_secs(2);
+        while !saw_second && Instant::now() < d2_deadline {
+            if let Ok(Some(HostEvent::PhoneControlV2 { control, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), host_rx.recv()).await
+            {
+                if control.timestamp_unix == 1_700_000_103 {
+                    saw_second = true;
+                }
+            }
+        }
+        assert!(saw_second, "second PhoneControlV2 after 150ms rate limit must arrive");
+
+        // 3. Host routing: send_phone_control_v2_to(client_a_id) -> ONLY PixelA receives.
+        let direct_a = AetherPhoneControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            action: AetherPhoneAction::SetTorch { enabled: true },
+            timestamp_unix: 1_700_000_104,
+        };
+        assert_eq!(
+            server
+                .send_phone_control_v2_to(client_a_id, direct_a.clone())
+                .await
+                .expect("send_phone_control_v2_to"),
+            1
+        );
+        let mut a_got_direct = false;
+        let ra_deadline = Instant::now() + Duration::from_secs(2);
+        while !a_got_direct && Instant::now() < ra_deadline {
+            if let Ok(Some(ClientEvent::PhoneControlV2(c))) =
+                tokio::time::timeout(Duration::from_millis(200), rx_a.recv()).await
+            {
+                assert_eq!(c, direct_a);
+                a_got_direct = true;
+            }
+        }
+        assert!(a_got_direct, "PixelA must receive send_phone_control_v2_to");
+
+        // 4. Broadcast reaches both FullControl clients (2), never ViewOnly.
+        let bcast = AetherPhoneControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            action: AetherPhoneAction::FollowDndSync { enabled: true },
+            timestamp_unix: 1_700_000_105,
+        };
+        assert_eq!(
+            server
+                .send_phone_control_v2(bcast.clone())
+                .await
+                .expect("send_phone_control_v2"),
+            2
+        );
+        let mut b_got_bcast = false;
+        let rb_deadline = Instant::now() + Duration::from_secs(2);
+        while !b_got_bcast && Instant::now() < rb_deadline {
+            if let Ok(Some(ClientEvent::PhoneControlV2(c))) =
+                tokio::time::timeout(Duration::from_millis(200), rx_b.recv()).await
+            {
+                if c == bcast {
+                    b_got_bcast = true;
+                }
+            }
+        }
+        assert!(b_got_bcast, "PixelB must receive broadcast PhoneControlV2");
+
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(120), rx_view.recv()).await
+        {
+            assert!(
+                !matches!(ev, ClientEvent::PhoneControlV2(_)),
+                "ViewOnly client must never receive PhoneControlV2"
+            );
+        }
+
+        // 5. Validation gate rejects malformed payloads before transmission.
+        let invalid = AetherPhoneControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            action: AetherPhoneAction::SetMediaVolume { level_pct: 101 },
+            timestamp_unix: 1_700_000_106,
+        };
+        assert!(full_a.send_phone_control_v2(invalid.clone()).await.is_err());
+        assert!(server.send_phone_control_v2(invalid).await.is_err());
+
+        drop(full_a);
+        drop(full_b);
+        drop(view_c);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn phone_data_v2_enforces_view_only_smart_rate_limit_large_payload_and_routing() {
+        use crate::protocol::{
+            AetherPhotoItem, AetherRemoteCaptureMode, AETHER_CONTROL_SCHEMA_VERSION,
+            MAX_AETHER_PHOTO_THUMB_BYTES,
+        };
+
+        let identity = HostIdentity::generate(&["localhost"]).expect("identity");
+        let fp = identity.cert_sha256.clone();
+        let (server, mut host_rx) = QuicHostServer::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1280,
+                height: 720,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind server");
+        server.set_max_clients(4);
+        server.set_auth_hook(Some(Arc::new(|req| {
+            if req.provided_code == "VIEW-CODE" {
+                HostAuthDecision::AllowViewOnly
+            } else if req.provided_code == "FULL-CODE" {
+                HostAuthDecision::AllowFullControl
+            } else {
+                HostAuthDecision::Deny("bad".to_owned())
+            }
+        })));
+        let server_addr = server.local_addr();
+
+        let connect_peer = |name: &str, code: &str| {
+            let fp = fp.clone();
+            let name = name.to_owned();
+            let code = code.to_owned();
+            async move {
+                QuicClientSession::connect(
+                    server_addr,
+                    Some(&fp),
+                    ControlMessage::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        client_platform: PlatformKind::Android,
+                        client_name: name,
+                        preferred_codec: CodecId::H264,
+                        max_width: 1280,
+                        max_height: 720,
+                        max_fps: 60,
+                        pairing_code: Some(code),
+                    },
+                    QualityProfile::Balanced,
+                )
+                .await
+                .expect("connect client")
+            }
+        };
+
+        let (full_a, mut rx_a) = connect_peer("PixelA", "FULL-CODE").await;
+        let (full_b, mut rx_b) = connect_peer("PixelB", "FULL-CODE").await;
+        let (view_c, mut rx_view) = connect_peer("Spectator", "VIEW-CODE").await;
+
+        let mut connected = 0usize;
+        while connected < 3 {
+            if let HostEvent::ClientConnected(_) =
+                tokio::time::timeout(Duration::from_secs(2), host_rx.recv())
+                    .await
+                    .expect("connected timeout")
+                    .expect("host_rx open")
+            {
+                connected += 1;
+            }
+        }
+
+        // 1. ViewOnly inbound PhoneDataV2 MUST be dropped.
+        let view_blocked = AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "view-blocked".to_owned(),
+            payload: AetherPhoneDataPayload::RemotePhotoStatus {
+                ok: true,
+                detail: "nope".to_owned(),
+            },
+            timestamp_unix: 1_700_000_200,
+        };
+        view_c
+            .send_phone_data_v2(view_blocked)
+            .await
+            .expect("send view phone data");
+
+        // 2. FullControl RPC burst: 1st passes, immediate 2nd (<100ms) throttled, 3rd (>=100ms) passes.
+        //    Also test large PhotoListResponse (~384 KiB thumbs > legacy 128 KiB limit) succeeds!
+        let large_photo_items: Vec<AetherPhotoItem> = (0..12)
+            .map(|i| AetherPhotoItem {
+                photo_id: format!("photo-{i}"),
+                file_name: format!("IMG_{i:04}.jpg"),
+                album: "Camera".to_owned(),
+                width: 4032,
+                height: 3024,
+                size_bytes: 2_500_000,
+                timestamp_unix: 1_700_000_201,
+                thumb_jpeg: vec![0x42; MAX_AETHER_PHOTO_THUMB_BYTES],
+            })
+            .collect();
+        let rpc_1 = AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "rpc-1".to_owned(),
+            payload: AetherPhoneDataPayload::PhotoListResponse {
+                items: large_photo_items,
+                total_count: 12,
+                permission_missing: false,
+            },
+            timestamp_unix: 1_700_000_201,
+        };
+        let rpc_burst = AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "rpc-burst".to_owned(),
+            payload: AetherPhoneDataPayload::SendSmsResult {
+                ok: true,
+                detail: "throttled".to_owned(),
+            },
+            timestamp_unix: 1_700_000_202,
+        };
+        full_a.send_phone_data_v2(rpc_1).await.expect("send rpc_1");
+        full_a
+            .send_phone_data_v2(rpc_burst)
+            .await
+            .expect("send rpc_burst");
+
+        let mut received_reqs = Vec::new();
+        let mut client_a_id = None;
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            if let Ok(Some(HostEvent::PhoneDataV2 {
+                client_id,
+                device_name,
+                data,
+            })) = tokio::time::timeout(Duration::from_millis(80), host_rx.recv()).await
+            {
+                assert_ne!(data.request_id, "view-blocked");
+                assert_eq!(device_name, "PixelA");
+                client_a_id = Some(client_id);
+                received_reqs.push(data.request_id);
+            }
+        }
+        assert_eq!(received_reqs, vec!["rpc-1".to_owned()]);
+        let client_a_id = client_a_id.expect("client_a_id captured");
+
+        // Wait past 100ms RPC cooldown -> next RPC succeeds.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let rpc_2 = AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "rpc-2".to_owned(),
+            payload: AetherPhoneDataPayload::SendSmsResult {
+                ok: true,
+                detail: "sent".to_owned(),
+            },
+            timestamp_unix: 1_700_000_203,
+        };
+        full_a.send_phone_data_v2(rpc_2).await.expect("send rpc_2");
+        let mut saw_rpc_2 = false;
+        let r2_deadline = Instant::now() + Duration::from_secs(2);
+        while !saw_rpc_2 && Instant::now() < r2_deadline {
+            if let Ok(Some(HostEvent::PhoneDataV2 { data, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), host_rx.recv()).await
+            {
+                if data.request_id == "rpc-2" {
+                    saw_rpc_2 = true;
+                }
+            }
+        }
+        assert!(saw_rpc_2, "second PhoneDataV2 RPC after 100ms cooldown must arrive");
+
+        // 3. Fast PhotoFullChunk streaming: 8 consecutive chunks sent immediately back-to-back
+        //    must ALL arrive without being throttled by the 100ms RPC limiter.
+        let chunk_count = 8u64;
+        let chunk_len = 4096usize;
+        let total_size = chunk_count * (chunk_len as u64);
+        for idx in 0..chunk_count {
+            let chunk = AetherPhoneData {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                request_id: format!("chunk-{idx}"),
+                payload: AetherPhoneDataPayload::PhotoFullChunk {
+                    photo_id: "photo-0".to_owned(),
+                    file_name: "IMG_0000.jpg".to_owned(),
+                    total_size,
+                    offset: idx * (chunk_len as u64),
+                    data: vec![idx as u8; chunk_len],
+                    eof: idx + 1 == chunk_count,
+                    sha256_hex: None,
+                },
+                timestamp_unix: 1_700_000_210 + idx,
+            };
+            full_a
+                .send_phone_data_v2(chunk)
+                .await
+                .expect("send photo chunk");
+        }
+        let mut received_chunks = 0u64;
+        let chunk_deadline = Instant::now() + Duration::from_secs(2);
+        while received_chunks < chunk_count && Instant::now() < chunk_deadline {
+            if let Ok(Some(HostEvent::PhoneDataV2 { data, .. })) =
+                tokio::time::timeout(Duration::from_millis(250), host_rx.recv()).await
+            {
+                if matches!(data.payload, AetherPhoneDataPayload::PhotoFullChunk { .. }) {
+                    received_chunks += 1;
+                }
+            }
+        }
+        assert_eq!(
+            received_chunks, chunk_count,
+            "all fast PhotoFullChunk packets must stream cleanly within 200 chunks/sec budget"
+        );
+
+        // 4. Host routing: send_phone_data_v2_to(client_a_id) -> ONLY PixelA receives.
+        let direct_req = AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "host-direct-a".to_owned(),
+            payload: AetherPhoneDataPayload::RequestSmsThreads { limit: 10 },
+            timestamp_unix: 1_700_000_220,
+        };
+        assert_eq!(
+            server
+                .send_phone_data_v2_to(client_a_id, direct_req.clone())
+                .await
+                .expect("send_phone_data_v2_to"),
+            1
+        );
+        let mut a_got_direct = false;
+        let ra_deadline = Instant::now() + Duration::from_secs(2);
+        while !a_got_direct && Instant::now() < ra_deadline {
+            if let Ok(Some(ClientEvent::PhoneDataV2(d))) =
+                tokio::time::timeout(Duration::from_millis(200), rx_a.recv()).await
+            {
+                assert_eq!(d, direct_req);
+                a_got_direct = true;
+            }
+        }
+        assert!(a_got_direct, "PixelA must receive send_phone_data_v2_to");
+
+        // 5. Broadcast reaches both FullControl clients (2), never ViewOnly.
+        let bcast = AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "host-bcast".to_owned(),
+            payload: AetherPhoneDataPayload::TakeRemotePhoto {
+                mode: AetherRemoteCaptureMode::Photo,
+            },
+            timestamp_unix: 1_700_000_221,
+        };
+        assert_eq!(
+            server
+                .send_phone_data_v2(bcast.clone())
+                .await
+                .expect("send_phone_data_v2"),
+            2
+        );
+        let mut b_got_bcast = false;
+        let rb_deadline = Instant::now() + Duration::from_secs(2);
+        while !b_got_bcast && Instant::now() < rb_deadline {
+            if let Ok(Some(ClientEvent::PhoneDataV2(d))) =
+                tokio::time::timeout(Duration::from_millis(200), rx_b.recv()).await
+            {
+                if d == bcast {
+                    b_got_bcast = true;
+                }
+            }
+        }
+        assert!(b_got_bcast, "PixelB must receive broadcast PhoneDataV2");
+
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(120), rx_view.recv()).await
+        {
+            assert!(
+                !matches!(ev, ClientEvent::PhoneDataV2(_)),
+                "ViewOnly client must never receive PhoneDataV2"
+            );
+        }
+
+        // 6. Validation gate rejects malformed payloads before transmission.
+        let invalid = AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "req-invalid".to_owned(),
+            payload: AetherPhoneDataPayload::DialPhone {
+                phone_number: "not-a-phone!".to_owned(),
+            },
+            timestamp_unix: 1_700_000_222,
+        };
+        assert!(full_a.send_phone_data_v2(invalid.clone()).await.is_err());
+        assert!(server.send_phone_data_v2(invalid).await.is_err());
+
+        drop(full_a);
+        drop(full_b);
+        drop(view_c);
+        server.shutdown().await;
+    }
+
+    #[test]
+    fn phone_data_v2_rate_limiter_enforces_200_chunks_per_sec_and_100ms_rpc_independently() {
+        let t0 = Instant::now();
+        let mut limiter = PhoneDataRateLimiter::new(t0);
+        let chunk = AetherPhoneDataPayload::PhotoFullChunk {
+            photo_id: "p-1".to_owned(),
+            file_name: "a.jpg".to_owned(),
+            total_size: 1024,
+            offset: 0,
+            data: vec![1u8; 64],
+            eof: false,
+            sha256_hex: None,
+        };
+        let rpc = AetherPhoneDataPayload::RequestSmsThreads { limit: 10 };
+
+        // Full burst of 200 chunks passes at t0; 201st is dropped.
+        for i in 0..200 {
+            assert!(limiter.allow(&chunk, t0), "chunk {i} within 200/s burst must pass");
+        }
+        assert!(!limiter.allow(&chunk, t0), "201st immediate chunk must be rate-limited");
+
+        // RPC lane is independent from chunk exhaustion.
+        assert!(limiter.allow(&rpc, t0));
+        assert!(!limiter.allow(&rpc, t0 + Duration::from_millis(99)));
+        assert!(limiter.allow(&rpc, t0 + Duration::from_millis(100)));
+
+        // Chunks refill at exactly 1 per 5ms (200/sec).
+        assert!(!limiter.allow(&chunk, t0 + Duration::from_millis(4)));
+        assert!(limiter.allow(&chunk, t0 + Duration::from_millis(5)));
+        assert!(!limiter.allow(&chunk, t0 + Duration::from_millis(5)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_wol_info_tag_36_loopback_routing_and_client_to_host_ignored() {
+        let identity = HostIdentity::generate(&["localhost"]).expect("identity");
+        let fp = identity.cert_sha256.clone();
+        let (server, mut host_rx) = QuicHostServer::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1280,
+                height: 720,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind server");
+        server.set_max_clients(4);
+        server.set_auth_hook(Some(Arc::new(|req| {
+            if req.provided_code == "VIEW-CODE" {
+                HostAuthDecision::AllowViewOnly
+            } else if req.provided_code == "FULL-CODE" {
+                HostAuthDecision::AllowFullControl
+            } else {
+                HostAuthDecision::Deny("bad".to_owned())
+            }
+        })));
+        let server_addr = server.local_addr();
+
+        let connect_peer = |name: &str, code: &str| {
+            let fp = fp.clone();
+            let name = name.to_owned();
+            let code = code.to_owned();
+            async move {
+                QuicClientSession::connect(
+                    server_addr,
+                    Some(&fp),
+                    ControlMessage::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        client_platform: PlatformKind::Android,
+                        client_name: name,
+                        preferred_codec: CodecId::H264,
+                        max_width: 1280,
+                        max_height: 720,
+                        max_fps: 60,
+                        pairing_code: Some(code),
+                    },
+                    QualityProfile::Balanced,
+                )
+                .await
+                .expect("connect client")
+            }
+        };
+
+        let (full_a, mut rx_a) = connect_peer("PixelA", "FULL-CODE").await;
+        let (full_b, mut rx_b) = connect_peer("PixelB", "FULL-CODE").await;
+        let (view_c, mut rx_view) = connect_peer("Spectator", "VIEW-CODE").await;
+
+        let mut connected = 0usize;
+        while connected < 3 {
+            if let HostEvent::ClientConnected(_) =
+                tokio::time::timeout(Duration::from_secs(2), host_rx.recv())
+                    .await
+                    .expect("connected timeout")
+                    .expect("host_rx open")
+            {
+                connected += 1;
+            }
+        }
+
+        let clients = server.connected_clients_info().await;
+        let client_a_id = clients
+            .iter()
+            .find(|c| c.client_name == "PixelA")
+            .expect("PixelA connected")
+            .client_id;
+        let client_view_id = clients
+            .iter()
+            .find(|c| c.client_name == "Spectator")
+            .expect("Spectator connected")
+            .client_id;
+
+        // 1. Targeted send to PixelA normalizes MAC and delivers ONLY to PixelA (not PixelB).
+        assert_eq!(
+            server
+                .send_host_wol_info_to(
+                    client_a_id,
+                    "d8-bb-c1-12-34-56".to_owned(),
+                    Some("192.168.1.44".to_owned()),
+                )
+                .await
+                .expect("send_host_wol_info_to PixelA"),
+            1
+        );
+        let mut a_got = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while a_got.is_none() && Instant::now() < deadline {
+            if let Ok(Some(ClientEvent::HostWolInfo {
+                mac_address,
+                lan_ip,
+            })) = tokio::time::timeout(Duration::from_millis(200), rx_a.recv()).await
+            {
+                a_got = Some((mac_address, lan_ip));
+            }
+        }
+        assert_eq!(
+            a_got,
+            Some(("D8:BB:C1:12:34:56".to_owned(), Some("192.168.1.44".to_owned())))
+        );
+
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(120), rx_b.recv()).await
+        {
+            assert!(
+                !matches!(ev, ClientEvent::HostWolInfo { .. }),
+                "PixelB must not receive HostWolInfo targeted at PixelA"
+            );
+        }
+
+        // 2. Authenticated ViewOnly peer also receives HostWolInfo when explicitly targeted.
+        assert_eq!(
+            server
+                .send_host_wol_info_to(client_view_id, "aa:bb:cc:dd:ee:ff".to_owned(), None)
+                .await
+                .expect("send_host_wol_info_to Spectator"),
+            1
+        );
+        let mut view_got = None;
+        let view_deadline = Instant::now() + Duration::from_secs(2);
+        while view_got.is_none() && Instant::now() < view_deadline {
+            if let Ok(Some(ClientEvent::HostWolInfo {
+                mac_address,
+                lan_ip,
+            })) = tokio::time::timeout(Duration::from_millis(200), rx_view.recv()).await
+            {
+                view_got = Some((mac_address, lan_ip));
+            }
+        }
+        assert_eq!(view_got, Some(("AA:BB:CC:DD:EE:FF".to_owned(), None)));
+
+        // 3. Unknown client_id returns Ok(0); invalid MAC or WAN lan_ip is rejected before sending.
+        assert_eq!(
+            server
+                .send_host_wol_info_to(999_999, "AA:BB:CC:DD:EE:FF".to_owned(), None)
+                .await
+                .expect("unknown client_id returns 0"),
+            0
+        );
+        assert!(server
+            .send_host_wol_info_to(client_a_id, "FF:FF:FF:FF:FF:FF".to_owned(), None)
+            .await
+            .is_err());
+        assert!(server
+            .send_host_wol_info_to(
+                client_a_id,
+                "AA:BB:CC:DD:EE:FF".to_owned(),
+                Some("8.8.8.8".to_owned()),
+            )
+            .await
+            .is_err());
+        assert!(server
+            .send_host_wol_info_to(
+                client_a_id,
+                "AA:BB:CC:DD:EE:FF".to_owned(),
+                Some("100.64.0.10".to_owned()),
+            )
+            .await
+            .is_err());
+
+        // 4. Client -> Host unsolicited HostWolInfo MUST be cleanly ignored without disconnecting.
+        full_a
+            .control_tx
+            .send(ControlMessage::HostWolInfo {
+                mac_address: "02:11:22:33:44:55".to_owned(),
+                lan_ip: Some("192.168.1.99".to_owned()),
+            })
+            .await
+            .expect("queue unsolicited client->host HostWolInfo");
+        full_a.request_keyframe().expect("connection stays healthy");
+
+        let mut saw_kf = false;
+        let kf_deadline = Instant::now() + Duration::from_secs(2);
+        while !saw_kf && Instant::now() < kf_deadline {
+            match tokio::time::timeout(Duration::from_millis(200), host_rx.recv()).await {
+                Ok(Some(HostEvent::KeyframeRequested)) => saw_kf = true,
+                Ok(Some(HostEvent::ClientDisconnected { .. })) => {
+                    panic!("unsolicited client->host HostWolInfo must not disconnect client")
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_kf, "host must remain responsive after ignoring client->host HostWolInfo");
+
+        drop(full_a);
+        drop(full_b);
+        drop(view_c);
         server.shutdown().await;
     }
 }

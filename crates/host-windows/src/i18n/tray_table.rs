@@ -359,6 +359,98 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         "Chiudi Velox" => "Close Velox",
         "Esci" => "Exit",
 
+        // TwinDesk × Aether Glass: Theme, Activity, Drop, Zero-Install QR Share & Palette
+        "Tema: Scuro" => "Theme: Dark",
+        "Tema: Chiaro" => "Theme: Light",
+        "Tema: Sistema" => "Theme: System",
+        "Stile: Glass" => "Style: Glass",
+        "Stile: Simple" => "Style: Simple",
+        "In riproduzione" => "Now playing",
+        "Inviato via Drop" => "Sent via Drop",
+        "Salvato in Drop (nessun dispositivo connesso)" => {
+            "Saved in Drop (no connected device)"
+        }
+        "Salvato in Drop localmente" => "Saved locally in Drop",
+        "Cronologia Drop svuotata" => "Drop history cleared",
+        "Collega questo PC alla rete locale (Wi-Fi o Ethernet) per condividere via QR." => {
+            "Connect this PC to local network (Wi-Fi or Ethernet) to share via QR."
+        }
+        "Impossibile avviare il server QR locale." => "Unable to start local QR share server.",
+        "Contenuto sensibile protetto: non condivisibile via QR." => {
+            "Protected sensitive content cannot be shared via QR."
+        }
+        "Appunti condivisi" => "Shared clipboard",
+        "Gli appunti sono vuoti o protetti." => "Clipboard is empty or protected.",
+        "Link QR copiato negli appunti!" => "QR share link copied to clipboard!",
+        "Condivisione QR fermata." => "QR share stopped.",
+        "Condivisione QR pronta sulla rete locale!" => "QR share ready on local network!",
+
+        // ── Fase B: Explorer Context Menu, Auto-OTP, Battery Alerts & Phone Quick Actions ───
+        "Invia con Velox" => "Send with Velox",
+        "Condividi via QR (Velox)" => "Share via QR (Velox)",
+        "Invia cartella con Velox" => "Send folder with Velox",
+        "Telefono" => "Phone",
+        "Codice 2FA copiato" => "2FA code copied",
+        "Batteria telefono scarica" => "Phone battery low",
+        "Batteria telefono carica" => "Phone battery full",
+        "Impossibile inviare il comando al telefono." => "Could not send command to phone.",
+        "Squillo inviato al telefono" => "Ring sent to phone",
+        "Squillo interrotto" => "Phone ring stopped",
+        "Non disturbare attivato sul telefono" => "Do Not Disturb enabled on phone",
+        "Non disturbare disattivato sul telefono" => "Do Not Disturb disabled on phone",
+        "Torcia accesa sul telefono" => "Phone flashlight turned on",
+        "Torcia spenta sul telefono" => "Phone flashlight turned off",
+        "Suoneria telefono: Normale" => "Phone ringer: Normal",
+        "Suoneria telefono: Vibrazione" => "Phone ringer: Vibrate",
+        "Suoneria telefono: Silenzioso" => "Phone ringer: Silent",
+        "Menu click destro Explorer attivato" => "Explorer right-click menu enabled",
+        "Menu click destro Explorer rimosso" => "Explorer right-click menu removed",
+
+        // Fase B2 — Velox Web, Telefono (PhoneDataV2), Notchie & KVM Pro
+        "Collega questo PC alla rete locale (Wi-Fi o Ethernet) per avviare Velox Web." => {
+            "Connect this PC to your local network (Wi-Fi or Ethernet) to start Velox Web."
+        }
+        "Impossibile avviare Velox Web." => "Unable to start Velox Web.",
+        "Velox Web avviato — inquadra il QR o inserisci il codice dal browser." => {
+            "Velox Web started — scan the QR or enter the code from any browser."
+        }
+        "Velox Web fermato." => "Velox Web stopped.",
+        "Link Velox Web copiato negli appunti" => "Velox Web link copied to clipboard",
+        "Codice Velox Web copiato negli appunti" => "Velox Web code copied to clipboard",
+        "Inquadra il QR o apri l'indirizzo dal browser su iPhone, Mac o Linux." => {
+            "Scan the QR or open the URL in a browser on iPhone, Mac, or Linux."
+        }
+        "Nessun telefono collegato al momento." => "No phone connected right now.",
+        "Aggiornamento dati telefono richiesto…" => "Requested phone data refresh…",
+        "Download foto richiesto dal telefono…" => "Requested full photo download from phone…",
+        "Tutte le foto visibili sono già state salvate." => {
+            "All visible photos have already been saved."
+        }
+        "Fotocamera remota richiesta sul telefono…" => "Remote camera requested on phone…",
+        "Scansione documento richiesta sul telefono…" => "Document scan requested on phone…",
+        "SMS inviato al telefono…" => "SMS sent to phone…",
+        "Seleziona una conversazione e scrivi un messaggio." => {
+            "Select a conversation and type a message."
+        }
+        "Chiamata avviata sul telefono" => "Call started on phone",
+        "Notchie attivato (Ctrl+Alt+N per espandere)" => {
+            "Notchie enabled (Ctrl+Alt+N to expand)"
+        }
+        "Notchie disattivato" => "Notchie disabled",
+        "Impostazioni KVM aggiornate." => "KVM settings updated.",
+        "Apri Velox sul telefono per usare la fotocamera remota" => {
+            "Open Velox on your phone to use the remote camera"
+        }
+        "Fotocamera aperta sul telefono" => "Camera opened on phone",
+        "Fotocamera non disponibile sul telefono" => "Camera unavailable on phone",
+        "Permesso fotocamera negato sul telefono" => "Camera permission denied on phone",
+        "Foto ricevuta dal telefono" => "Photo received from phone",
+        "Caricamento foto dal telefono non riuscito" => "Photo upload from phone failed",
+        "Permesso SMS mancante sul telefono" => "SMS permission missing on phone",
+        "Numero destinatario non valido" => "Invalid recipient number",
+        "Operazione completata" => "Operation completed",
+        "Operazione non riuscita" => "Operation failed",
+
         _ => return None,
     })
 }

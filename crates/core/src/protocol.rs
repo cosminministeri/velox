@@ -9,7 +9,11 @@ const FLAG_KEYFRAME: u8 = 0x10;
 const FLAG_END_OF_FRAME: u8 = 0x20;
 const RESERVED_FLAGS_MASK: u8 = 0xC0;
 
-pub const MAX_CONTROL_MESSAGE_BYTES: usize = 128 * 1024;
+/// Maximum serialized byte size for an authenticated control stream frame (`768 KiB`),
+/// accommodating bounded `PhoneDataV2` photo thumbnail pages (`<= 512 KiB` thumbs) and SMS threads.
+pub const MAX_CONTROL_MESSAGE_BYTES: usize = 768 * 1024;
+/// Maximum serialized byte size for pre-authentication handshake frames (`Hello` / `FriendRequest`).
+pub const MAX_PREAUTH_CONTROL_MESSAGE_BYTES: usize = 128 * 1024;
 pub const MAX_CLIENT_NAME_BYTES: usize = 128;
 pub const MAX_DISCONNECT_REASON_BYTES: usize = 256;
 pub const MAX_TEXT_INPUT_BYTES: usize = 4096;
@@ -36,10 +40,10 @@ pub const MAX_CURSOR_RGBA_BYTES: usize =
 /// Exclusive upper bound for co-op `LaserPing::color_idx` (`0..8`).
 pub const MAX_LASER_COLOR_IDX: u8 = 8;
 
-/// Schema version for typed Aether v2 control channel payloads (`ControlMessage` tags `25..=32`).
+/// Schema version for typed Aether v2 control channel payloads (`ControlMessage` tags `25..=35`).
 pub const AETHER_CONTROL_SCHEMA_VERSION: u8 = 1;
 /// Maximum byte length for Aether v2 identifiers (`entry_id`, `transfer_id`, `handoff_id`,
-/// `notification_id`, `source_device`).
+/// `notification_id`, `source_device`, `message_id`, `sender_device`, `target_device`).
 pub const MAX_AETHER_ID_BYTES: usize = 64;
 /// Maximum byte length for `AetherClipboardPayload::mime`.
 pub const MAX_AETHER_MIME_BYTES: usize = 64;
@@ -61,12 +65,67 @@ pub const MAX_AETHER_NOTIFICATION_BODY_BYTES: usize = 1024;
 pub const MAX_AETHER_REPLY_TEXT_BYTES: usize = 512;
 /// Maximum byte length for `AetherRezumeHandoff::payload`.
 pub const MAX_AETHER_REZUME_PAYLOAD_BYTES: usize = 2048;
+/// Maximum byte length for `AetherDropMessage::text` (`16 KiB`).
+pub const MAX_AETHER_DROP_TEXT_BYTES: usize = 16 * 1024;
+/// Maximum byte length for `AetherDropMessage::file_name`.
+pub const MAX_AETHER_DROP_FILE_NAME_BYTES: usize = 255;
+/// Maximum byte length for `AetherPhoneAction::StateReport::caller_label`.
+pub const MAX_AETHER_CALLER_LABEL_BYTES: usize = 96;
+/// Maximum byte length for `AetherPhoneAction::StateReport::network_label`.
+pub const MAX_AETHER_NETWORK_LABEL_BYTES: usize = 32;
 /// Maximum number of displays advertised/targeted by `AetherKvmControl`.
 pub const MAX_AETHER_KVM_MONITORS: u8 = 16;
+/// Maximum byte length for `AetherSmsMessage::address` and `AetherSmsThread::address`.
+pub const MAX_AETHER_SMS_ADDRESS_BYTES: usize = 64;
+/// Maximum byte length for `AetherPhoneDataPayload::SendSms::address`.
+pub const MAX_AETHER_SEND_SMS_ADDRESS_BYTES: usize = 48;
+/// Maximum byte length for `AetherSmsMessage::contact_name`, `AetherSmsThread::contact_name`,
+/// and `AetherContactEntry::display_name`.
+pub const MAX_AETHER_CONTACT_NAME_BYTES: usize = 96;
+/// Maximum byte length for `AetherSmsMessage::body` and `AetherPhoneDataPayload::SendSms::body`.
+pub const MAX_AETHER_SMS_BODY_BYTES: usize = 1024;
+/// Maximum byte length for `AetherSmsThread::snippet`.
+pub const MAX_AETHER_SMS_SNIPPET_BYTES: usize = 256;
+/// Maximum number of SMS threads returned in `AetherPhoneDataPayload::SmsThreadsResponse`.
+pub const MAX_AETHER_SMS_THREADS: usize = 20;
+/// Maximum number of SMS messages per thread in `AetherSmsThread`.
+pub const MAX_AETHER_SMS_MESSAGES_PER_THREAD: usize = 20;
+/// Maximum byte length for `SendSmsResult::detail` and `RemotePhotoStatus::detail`.
+pub const MAX_AETHER_PHONE_DETAIL_BYTES: usize = 160;
+/// Maximum byte length for `AetherPhotoItem::file_name` and `PhotoFullChunk::file_name`.
+pub const MAX_AETHER_PHOTO_FILE_NAME_BYTES: usize = 255;
+/// Maximum byte length for `AetherPhotoItem::album` and `RequestPhotoList::album`.
+pub const MAX_AETHER_PHOTO_ALBUM_BYTES: usize = 64;
+/// Maximum JPEG thumbnail size per item in `AetherPhotoItem::thumb_jpeg` (`32 KiB`).
+pub const MAX_AETHER_PHOTO_THUMB_BYTES: usize = 32 * 1024;
+/// Maximum number of photo items in `AetherPhoneDataPayload::PhotoListResponse`.
+pub const MAX_AETHER_PHOTO_LIST_ITEMS: usize = 24;
+/// Maximum aggregate thumbnail bytes across all items in a single `PhotoListResponse` (`512 KiB`).
+pub const MAX_AETHER_PHOTO_LIST_TOTAL_THUMB_BYTES: usize = 512 * 1024;
+/// Maximum chunk payload size in `AetherPhoneDataPayload::PhotoFullChunk::data` (`64 KiB`).
+pub const MAX_AETHER_PHOTO_FULL_CHUNK_BYTES: usize = 64 * 1024;
+/// Maximum total full-resolution photo size transferred via `PhotoFullChunk` (`25 MiB`).
+pub const MAX_AETHER_PHOTO_FULL_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
+/// Maximum byte length for `AetherPhoneDataPayload::RequestContacts::query`.
+pub const MAX_AETHER_CONTACTS_QUERY_BYTES: usize = 64;
+/// Maximum number of contacts requested or returned in `ContactsResponse`.
+pub const MAX_AETHER_CONTACTS_LIMIT: usize = 50;
+/// Maximum byte length for `AetherContactEntry::phone_number` and `DialPhone::phone_number`.
+pub const MAX_AETHER_PHONE_NUMBER_BYTES: usize = 48;
 
+const _: () = assert!(MAX_PREAUTH_CONTROL_MESSAGE_BYTES <= MAX_CONTROL_MESSAGE_BYTES);
 const _: () = assert!(MAX_CONTROL_MESSAGE_BYTES >= 20_480);
 const _: () = assert!(MAX_AETHER_CLIPBOARD_UTF8_BYTES + 4096 <= MAX_CONTROL_MESSAGE_BYTES);
+const _: () = assert!(MAX_AETHER_DROP_TEXT_BYTES + 4096 <= MAX_CONTROL_MESSAGE_BYTES);
 const _: () = assert!(MAX_AETHER_KVM_MONITORS as usize <= MAX_DISPLAYS);
+const _: () =
+    assert!(MAX_AETHER_PHOTO_LIST_TOTAL_THUMB_BYTES + 32 * 1024 <= MAX_CONTROL_MESSAGE_BYTES);
+const _: () = assert!(MAX_AETHER_PHOTO_FULL_CHUNK_BYTES + 4096 <= MAX_CONTROL_MESSAGE_BYTES);
+const _: () = assert!(
+    MAX_AETHER_SMS_THREADS
+        * (512 + MAX_AETHER_SMS_MESSAGES_PER_THREAD * (MAX_AETHER_SMS_BODY_BYTES + 256))
+        <= MAX_CONTROL_MESSAGE_BYTES
+);
 
 /// Native host cursor bitmap (`RGBA8` premultiplied/straight) and hotspot metadata transmitted
 /// from Host to Client (`ControlMessage::CursorShape`, wire tag `23`).
@@ -812,6 +871,14 @@ pub enum ControlMessage {
     KvmV2(AetherKvmControl),
     RezumeV2(AetherRezumeHandoff),
     NotificationV2(AetherNotificationBridge),
+    DropV2(AetherDropMessage),
+    PhoneControlV2(AetherPhoneControl),
+    PhoneDataV2(AetherPhoneData),
+    /// Host-to-client Wake-on-LAN metadata pushed after authentication (append-only wire tag `36`).
+    HostWolInfo {
+        mac_address: String,
+        lan_ip: Option<String>,
+    },
 }
 
 /// Sentinel value for `ControlMessage::SetHostVolume::level_percent` meaning
@@ -992,6 +1059,234 @@ pub struct AetherNotificationBridge {
     pub body: String,
     pub timestamp_ms: u64,
     pub reply_text: Option<String>,
+}
+
+/// Payload kind carried by [`AetherDropMessage`] (`ControlMessage::DropV2`, tag `33`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AetherDropKind {
+    Text,
+    Link,
+    FileNotice,
+    ImageNotice,
+}
+
+impl AetherDropKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Link => "link",
+            Self::FileNotice => "file_notice",
+            Self::ImageNotice => "image_notice",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" => Some(Self::Text),
+            "link" => Some(Self::Link),
+            "file_notice" | "file" => Some(Self::FileNotice),
+            "image_notice" | "image" => Some(Self::ImageNotice),
+            _ => None,
+        }
+    }
+}
+
+/// Versioned cross-device Drop message for Aether v2 (`ControlMessage::DropV2`, tag `33`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherDropMessage {
+    pub schema_version: u8,
+    pub message_id: String,
+    pub sender_device: String,
+    pub target_device: Option<String>,
+    pub kind: AetherDropKind,
+    pub text: String,
+    pub file_name: Option<String>,
+    pub file_size: Option<u64>,
+    pub sha256_hex: Option<String>,
+    pub timestamp_unix: u64,
+}
+
+/// Phone ringer profile reported or requested by [`AetherPhoneControl`] (`ControlMessage::PhoneControlV2`, tag `34`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum AetherRingerMode {
+    #[default]
+    Normal,
+    Vibrate,
+    Silent,
+}
+
+/// Telephony call state reported by [`AetherPhoneControl`] (`ControlMessage::PhoneControlV2`, tag `34`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum AetherCallState {
+    #[default]
+    Idle,
+    Ringing,
+    Offhook,
+}
+
+/// Bidirectional phone quick-control & state-sync action for [`AetherPhoneControl`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AetherPhoneAction {
+    RequestState,
+    RingPhone,
+    StopRing,
+    SetDnd {
+        enabled: bool,
+    },
+    SetTorch {
+        enabled: bool,
+    },
+    SetRingerMode {
+        mode: AetherRingerMode,
+    },
+    SetMediaVolume {
+        level_pct: u8,
+    },
+    FollowDndSync {
+        enabled: bool,
+    },
+    StateReport {
+        dnd_enabled: bool,
+        torch_on: bool,
+        ringer_mode: AetherRingerMode,
+        media_volume_pct: u8,
+        call_state: AetherCallState,
+        caller_label: Option<String>,
+        battery_pct: Option<u8>,
+        charging: bool,
+        storage_used_gb: Option<u16>,
+        storage_total_gb: Option<u16>,
+        network_label: Option<String>,
+    },
+}
+
+/// Versioned phone quick-control & state synchronization message (`ControlMessage::PhoneControlV2`, tag `34`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherPhoneControl {
+    pub schema_version: u8,
+    pub action: AetherPhoneAction,
+    pub timestamp_unix: u64,
+}
+
+/// Single SMS message entry inside [`AetherSmsThread`] (`ControlMessage::PhoneDataV2`, tag `35`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherSmsMessage {
+    pub id: String,
+    pub address: String,
+    pub contact_name: Option<String>,
+    pub body: String,
+    pub incoming: bool,
+    pub timestamp_unix: u64,
+}
+
+/// SMS conversation thread with up to 20 recent messages (`ControlMessage::PhoneDataV2`, tag `35`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherSmsThread {
+    pub thread_id: String,
+    pub address: String,
+    pub contact_name: Option<String>,
+    pub snippet: String,
+    pub unread_count: u16,
+    pub timestamp_unix: u64,
+    pub messages: Vec<AetherSmsMessage>,
+}
+
+/// Photo library item with optional bounded JPEG thumbnail (`ControlMessage::PhoneDataV2`, tag `35`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherPhotoItem {
+    pub photo_id: String,
+    pub file_name: String,
+    pub album: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+    pub timestamp_unix: u64,
+    pub thumb_jpeg: Vec<u8>,
+}
+
+/// Phone contact entry returned by [`AetherPhoneDataPayload::ContactsResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherContactEntry {
+    pub contact_id: String,
+    pub display_name: String,
+    pub phone_number: String,
+}
+
+/// Capture mode requested by [`AetherPhoneDataPayload::TakeRemotePhoto`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AetherRemoteCaptureMode {
+    Photo,
+    DocumentScan,
+}
+
+/// Typed bidirectional RPC & streaming payload for [`AetherPhoneData`] (`ControlMessage::PhoneDataV2`, tag `35`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AetherPhoneDataPayload {
+    RequestSmsThreads {
+        limit: u8,
+    },
+    SmsThreadsResponse {
+        threads: Vec<AetherSmsThread>,
+        permission_missing: bool,
+    },
+    SendSms {
+        address: String,
+        body: String,
+    },
+    SendSmsResult {
+        ok: bool,
+        detail: String,
+    },
+    RequestPhotoList {
+        album: Option<String>,
+        offset: u32,
+        limit: u8,
+    },
+    PhotoListResponse {
+        items: Vec<AetherPhotoItem>,
+        total_count: u32,
+        permission_missing: bool,
+    },
+    RequestPhotoFull {
+        photo_id: String,
+    },
+    PhotoFullChunk {
+        photo_id: String,
+        file_name: String,
+        total_size: u64,
+        offset: u64,
+        data: Vec<u8>,
+        eof: bool,
+        sha256_hex: Option<String>,
+    },
+    RequestContacts {
+        query: String,
+        limit: u8,
+    },
+    ContactsResponse {
+        contacts: Vec<AetherContactEntry>,
+        permission_missing: bool,
+    },
+    DialPhone {
+        phone_number: String,
+    },
+    TakeRemotePhoto {
+        mode: AetherRemoteCaptureMode,
+    },
+    RemotePhotoStatus {
+        ok: bool,
+        detail: String,
+    },
+}
+
+/// Versioned phone data bridge message (SMS, Photos, Contacts, Dialer, Remote Camera)
+/// carried by `ControlMessage::PhoneDataV2` (tag `35`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherPhoneData {
+    pub schema_version: u8,
+    pub request_id: String,
+    pub payload: AetherPhoneDataPayload,
+    pub timestamp_unix: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1509,6 +1804,499 @@ impl AetherNotificationBridge {
     }
 }
 
+impl AetherDropMessage {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_aether_schema_version(self.schema_version)?;
+        if self.message_id.is_empty()
+            || self.message_id.len() > MAX_AETHER_ID_BYTES
+            || !self
+                .message_id
+                .bytes()
+                .all(|b| (0x21..=0x7E).contains(&b))
+        {
+            return Err(ProtocolError::InvalidField("aether_drop message_id"));
+        }
+        if self.sender_device.trim().is_empty() {
+            return Err(ProtocolError::InvalidField("aether_drop sender_device"));
+        }
+        validate_aether_text(
+            &self.sender_device,
+            MAX_AETHER_ID_BYTES,
+            false,
+            "aether_drop sender_device",
+        )?;
+        if let Some(ref target) = self.target_device {
+            if target.trim().is_empty() {
+                return Err(ProtocolError::InvalidField("aether_drop target_device"));
+            }
+            validate_aether_text(
+                target,
+                MAX_AETHER_ID_BYTES,
+                false,
+                "aether_drop target_device",
+            )?;
+        }
+        validate_aether_text(
+            &self.text,
+            MAX_AETHER_DROP_TEXT_BYTES,
+            true,
+            "aether_drop text",
+        )?;
+        if self.kind == AetherDropKind::Link {
+            validate_safe_http_url(&self.text)?;
+        }
+        if let Some(ref file_name) = self.file_name {
+            if file_name.is_empty() {
+                return Err(ProtocolError::InvalidField("aether_drop file_name"));
+            }
+            validate_aether_text(
+                file_name,
+                MAX_AETHER_DROP_FILE_NAME_BYTES,
+                false,
+                "aether_drop file_name",
+            )?;
+            if file_name.contains('/')
+                || file_name.contains('\\')
+                || file_name.contains("..")
+                || file_name.contains(':')
+                || file_name == "."
+            {
+                return Err(ProtocolError::InvalidField("aether_drop file_name"));
+            }
+        }
+        if let Some(ref hex) = self.sha256_hex {
+            validate_aether_sha256_hex(hex, false, "aether_drop sha256_hex")?;
+        }
+        Ok(())
+    }
+}
+
+impl AetherPhoneControl {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.schema_version != AETHER_CONTROL_SCHEMA_VERSION {
+            return Err(ProtocolError::InvalidField(
+                "aether_phone_control schema_version",
+            ));
+        }
+        match &self.action {
+            AetherPhoneAction::SetMediaVolume { level_pct } => {
+                if *level_pct > 100 {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_phone_control level_pct",
+                    ));
+                }
+            }
+            AetherPhoneAction::StateReport {
+                media_volume_pct,
+                caller_label,
+                battery_pct,
+                network_label,
+                ..
+            } => {
+                if *media_volume_pct > 100 {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_phone_control media_volume_pct",
+                    ));
+                }
+                validate_aether_opt_percent(*battery_pct, "aether_phone_control battery_pct")?;
+                if let Some(ref caller) = caller_label {
+                    validate_aether_text(
+                        caller,
+                        MAX_AETHER_CALLER_LABEL_BYTES,
+                        false,
+                        "aether_phone_control caller_label",
+                    )?;
+                }
+                if let Some(ref net) = network_label {
+                    validate_aether_text(
+                        net,
+                        MAX_AETHER_NETWORK_LABEL_BYTES,
+                        false,
+                        "aether_phone_control network_label",
+                    )?;
+                }
+            }
+            AetherPhoneAction::RequestState
+            | AetherPhoneAction::RingPhone
+            | AetherPhoneAction::StopRing
+            | AetherPhoneAction::SetDnd { .. }
+            | AetherPhoneAction::SetTorch { .. }
+            | AetherPhoneAction::SetRingerMode { .. }
+            | AetherPhoneAction::FollowDndSync { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+const WINDOWS_RESERVED_DEVICE_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+fn is_windows_reserved_device_stem(file_name: &str) -> bool {
+    let stem = file_name.split('.').next().unwrap_or(file_name).trim_end();
+    WINDOWS_RESERVED_DEVICE_NAMES
+        .iter()
+        .any(|&reserved| stem.eq_ignore_ascii_case(reserved))
+}
+
+fn validate_aether_safe_file_name(
+    file_name: &str,
+    max_bytes: usize,
+    field: &'static str,
+) -> Result<(), ProtocolError> {
+    if file_name.is_empty() || file_name.trim() != file_name || file_name.ends_with('.') {
+        return Err(ProtocolError::InvalidField(field));
+    }
+    validate_aether_text(file_name, max_bytes, false, field)?;
+    if file_name.contains("..")
+        || file_name.bytes().any(|b| {
+            matches!(
+                b,
+                b'/' | b'\\' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|'
+            )
+        })
+        || is_windows_reserved_device_stem(file_name)
+    {
+        return Err(ProtocolError::InvalidField(field));
+    }
+    Ok(())
+}
+
+fn validate_aether_send_sms_address(address: &str) -> Result<(), ProtocolError> {
+    let trimmed = address.trim();
+    if trimmed.is_empty()
+        || address.len() > MAX_AETHER_SEND_SMS_ADDRESS_BYTES
+        || !address
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b' '))
+        || !trimmed.bytes().any(|b| b.is_ascii_digit())
+        || trimmed.bytes().skip(1).any(|b| b == b'+')
+    {
+        return Err(ProtocolError::InvalidField(
+            "aether_phone_data send_sms address",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_aether_dial_phone_number(phone_number: &str) -> Result<(), ProtocolError> {
+    let trimmed = phone_number.trim();
+    if trimmed.is_empty()
+        || phone_number.len() > MAX_AETHER_PHONE_NUMBER_BYTES
+        || !phone_number.bytes().all(|b| {
+            b.is_ascii_digit() || matches!(b, b'+' | b'*' | b'#' | b'(' | b')' | b' ' | b'-')
+        })
+        || !trimmed.bytes().any(|b| b.is_ascii_digit())
+    {
+        return Err(ProtocolError::InvalidField(
+            "aether_phone_data dial_phone phone_number",
+        ));
+    }
+    Ok(())
+}
+
+impl AetherSmsMessage {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_aether_required_id(&self.id, "aether_phone_data sms id")?;
+        if self.address.trim().is_empty() {
+            return Err(ProtocolError::InvalidField("aether_phone_data sms address"));
+        }
+        validate_aether_text(
+            &self.address,
+            MAX_AETHER_SMS_ADDRESS_BYTES,
+            false,
+            "aether_phone_data sms address",
+        )?;
+        if let Some(ref name) = self.contact_name {
+            validate_aether_text(
+                name,
+                MAX_AETHER_CONTACT_NAME_BYTES,
+                false,
+                "aether_phone_data sms contact_name",
+            )?;
+        }
+        validate_aether_text(
+            &self.body,
+            MAX_AETHER_SMS_BODY_BYTES,
+            true,
+            "aether_phone_data sms body",
+        )?;
+        Ok(())
+    }
+}
+
+impl AetherSmsThread {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_aether_required_id(&self.thread_id, "aether_phone_data sms thread_id")?;
+        if self.address.trim().is_empty() {
+            return Err(ProtocolError::InvalidField(
+                "aether_phone_data sms thread address",
+            ));
+        }
+        validate_aether_text(
+            &self.address,
+            MAX_AETHER_SMS_ADDRESS_BYTES,
+            false,
+            "aether_phone_data sms thread address",
+        )?;
+        if let Some(ref name) = self.contact_name {
+            validate_aether_text(
+                name,
+                MAX_AETHER_CONTACT_NAME_BYTES,
+                false,
+                "aether_phone_data sms thread contact_name",
+            )?;
+        }
+        validate_aether_text(
+            &self.snippet,
+            MAX_AETHER_SMS_SNIPPET_BYTES,
+            true,
+            "aether_phone_data sms thread snippet",
+        )?;
+        if self.messages.len() > MAX_AETHER_SMS_MESSAGES_PER_THREAD {
+            return Err(ProtocolError::InvalidField(
+                "aether_phone_data sms thread messages cap",
+            ));
+        }
+        for msg in &self.messages {
+            msg.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl AetherPhotoItem {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_aether_required_id(&self.photo_id, "aether_phone_data photo_id")?;
+        validate_aether_safe_file_name(
+            &self.file_name,
+            MAX_AETHER_PHOTO_FILE_NAME_BYTES,
+            "aether_phone_data photo file_name",
+        )?;
+        validate_aether_text(
+            &self.album,
+            MAX_AETHER_PHOTO_ALBUM_BYTES,
+            false,
+            "aether_phone_data photo album",
+        )?;
+        if self.thumb_jpeg.len() > MAX_AETHER_PHOTO_THUMB_BYTES {
+            return Err(ProtocolError::InvalidField(
+                "aether_phone_data photo thumb_jpeg cap",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl AetherContactEntry {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_aether_required_id(&self.contact_id, "aether_phone_data contact_id")?;
+        validate_aether_text(
+            &self.display_name,
+            MAX_AETHER_CONTACT_NAME_BYTES,
+            false,
+            "aether_phone_data contact display_name",
+        )?;
+        if self.phone_number.trim().is_empty() {
+            return Err(ProtocolError::InvalidField(
+                "aether_phone_data contact phone_number",
+            ));
+        }
+        validate_aether_text(
+            &self.phone_number,
+            MAX_AETHER_PHONE_NUMBER_BYTES,
+            false,
+            "aether_phone_data contact phone_number",
+        )?;
+        Ok(())
+    }
+}
+
+impl AetherPhoneDataPayload {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        match self {
+            Self::RequestSmsThreads { limit } => {
+                if *limit == 0 || usize::from(*limit) > MAX_AETHER_SMS_THREADS {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_phone_data request_sms_threads limit",
+                    ));
+                }
+            }
+            Self::SmsThreadsResponse { threads, .. } => {
+                if threads.len() > MAX_AETHER_SMS_THREADS {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_phone_data sms_threads_response threads cap",
+                    ));
+                }
+                for thread in threads {
+                    thread.validate()?;
+                }
+            }
+            Self::SendSms { address, body } => {
+                validate_aether_send_sms_address(address)?;
+                if body.trim().is_empty() {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_phone_data send_sms body empty",
+                    ));
+                }
+                validate_aether_text(
+                    body,
+                    MAX_AETHER_SMS_BODY_BYTES,
+                    true,
+                    "aether_phone_data send_sms body",
+                )?;
+            }
+            Self::SendSmsResult { detail, .. } => {
+                validate_aether_text(
+                    detail,
+                    MAX_AETHER_PHONE_DETAIL_BYTES,
+                    false,
+                    "aether_phone_data send_sms_result detail",
+                )?;
+            }
+            Self::RequestPhotoList { album, limit, .. } => {
+                if *limit == 0 || usize::from(*limit) > MAX_AETHER_PHOTO_LIST_ITEMS {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_phone_data request_photo_list limit",
+                    ));
+                }
+                if let Some(ref album_name) = album {
+                    validate_aether_text(
+                        album_name,
+                        MAX_AETHER_PHOTO_ALBUM_BYTES,
+                        false,
+                        "aether_phone_data request_photo_list album",
+                    )?;
+                }
+            }
+            Self::PhotoListResponse { items, .. } => {
+                if items.len() > MAX_AETHER_PHOTO_LIST_ITEMS {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_phone_data photo_list_response items cap",
+                    ));
+                }
+                let mut total_thumb_bytes = 0usize;
+                for item in items {
+                    item.validate()?;
+                    total_thumb_bytes = total_thumb_bytes.saturating_add(item.thumb_jpeg.len());
+                    if total_thumb_bytes > MAX_AETHER_PHOTO_LIST_TOTAL_THUMB_BYTES {
+                        return Err(ProtocolError::InvalidField(
+                            "aether_phone_data photo_list_response total thumbs cap",
+                        ));
+                    }
+                }
+            }
+            Self::RequestPhotoFull { photo_id } => {
+                validate_aether_required_id(photo_id, "aether_phone_data request_photo_full id")?;
+            }
+            Self::PhotoFullChunk {
+                photo_id,
+                file_name,
+                total_size,
+                offset,
+                data,
+                eof,
+                sha256_hex,
+            } => {
+                validate_aether_required_id(photo_id, "aether_phone_data photo_full_chunk id")?;
+                validate_aether_safe_file_name(
+                    file_name,
+                    MAX_AETHER_PHOTO_FILE_NAME_BYTES,
+                    "aether_phone_data photo_full_chunk file_name",
+                )?;
+                if *total_size > MAX_AETHER_PHOTO_FULL_TOTAL_BYTES {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_phone_data photo_full_chunk total_size",
+                    ));
+                }
+                if data.len() > MAX_AETHER_PHOTO_FULL_CHUNK_BYTES {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_phone_data photo_full_chunk data cap",
+                    ));
+                }
+                if !*eof && data.is_empty() {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_phone_data photo_full_chunk empty non-eof chunk",
+                    ));
+                }
+                let Some(end) = offset.checked_add(data.len() as u64) else {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_phone_data photo_full_chunk offset overflow",
+                    ));
+                };
+                if *total_size == 0 {
+                    if *offset > 0 || !data.is_empty() {
+                        return Err(ProtocolError::InvalidField(
+                            "aether_phone_data photo_full_chunk zero total_size with bytes",
+                        ));
+                    }
+                } else if end > *total_size {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_phone_data photo_full_chunk exceeds total_size",
+                    ));
+                }
+                if let Some(ref hex) = sha256_hex {
+                    validate_aether_sha256_hex(
+                        hex,
+                        false,
+                        "aether_phone_data photo_full_chunk sha256_hex",
+                    )?;
+                }
+            }
+            Self::RequestContacts { query, limit } => {
+                validate_aether_text(
+                    query,
+                    MAX_AETHER_CONTACTS_QUERY_BYTES,
+                    false,
+                    "aether_phone_data request_contacts query",
+                )?;
+                if *limit == 0 || usize::from(*limit) > MAX_AETHER_CONTACTS_LIMIT {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_phone_data request_contacts limit",
+                    ));
+                }
+            }
+            Self::ContactsResponse { contacts, .. } => {
+                if contacts.len() > MAX_AETHER_CONTACTS_LIMIT {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_phone_data contacts_response contacts cap",
+                    ));
+                }
+                for contact in contacts {
+                    contact.validate()?;
+                }
+            }
+            Self::DialPhone { phone_number } => {
+                validate_aether_dial_phone_number(phone_number)?;
+            }
+            Self::TakeRemotePhoto { .. } => {}
+            Self::RemotePhotoStatus { detail, .. } => {
+                validate_aether_text(
+                    detail,
+                    MAX_AETHER_PHONE_DETAIL_BYTES,
+                    false,
+                    "aether_phone_data remote_photo_status detail",
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl AetherPhoneData {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.schema_version != AETHER_CONTROL_SCHEMA_VERSION {
+            return Err(ProtocolError::InvalidField(
+                "aether_phone_data schema_version",
+            ));
+        }
+        validate_aether_required_id(&self.request_id, "aether_phone_data request_id")?;
+        self.payload.validate()?;
+        Ok(())
+    }
+}
+
 impl ControlMessage {
     pub fn validate(&self) -> Result<(), ProtocolError> {
         match self {
@@ -1770,6 +2558,36 @@ impl ControlMessage {
             }
             Self::NotificationV2(notif) => {
                 notif.validate()?;
+            }
+            Self::DropV2(drop_msg) => {
+                drop_msg.validate()?;
+            }
+            Self::PhoneControlV2(phone_ctrl) => {
+                phone_ctrl.validate()?;
+            }
+            Self::PhoneDataV2(phone_data) => {
+                phone_data.validate()?;
+            }
+            Self::HostWolInfo {
+                mac_address,
+                lan_ip,
+            } => {
+                if mac_address.trim() != mac_address
+                    || crate::wol::normalize_mac_address(mac_address).is_none()
+                {
+                    return Err(ProtocolError::InvalidField("host_wol_info mac_address"));
+                }
+                if let Some(ip_raw) = lan_ip.as_deref() {
+                    if ip_raw.trim() != ip_raw || has_disallowed_control_chars(ip_raw, false) {
+                        return Err(ProtocolError::InvalidField("host_wol_info lan_ip"));
+                    }
+                    let Ok(v4) = ip_raw.parse::<std::net::Ipv4Addr>() else {
+                        return Err(ProtocolError::InvalidField("host_wol_info lan_ip"));
+                    };
+                    if !v4.is_private() && !v4.is_link_local() {
+                        return Err(ProtocolError::InvalidField("host_wol_info lan_ip"));
+                    }
+                }
             }
             Self::RequestKeyframe
             | Self::Ping { .. }
@@ -3383,6 +4201,68 @@ mod tests {
         }
     }
 
+    fn sample_aether_drop() -> AetherDropMessage {
+        AetherDropMessage {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            message_id: "drop-0194-abcd".to_owned(),
+            sender_device: "Pixel-9-Pro".to_owned(),
+            target_device: Some("Workstation-PC".to_owned()),
+            kind: AetherDropKind::Text,
+            text: "Appunti rapidi:\n- controllo build".to_owned(),
+            file_name: None,
+            file_size: None,
+            sha256_hex: None,
+            timestamp_unix: 1_735_468_900,
+        }
+    }
+
+    fn sample_aether_phone_control() -> AetherPhoneControl {
+        AetherPhoneControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            action: AetherPhoneAction::StateReport {
+                dnd_enabled: false,
+                torch_on: true,
+                ringer_mode: AetherRingerMode::Vibrate,
+                media_volume_pct: 65,
+                call_state: AetherCallState::Ringing,
+                caller_label: Some("Mario Rossi".to_owned()),
+                battery_pct: Some(82),
+                charging: true,
+                storage_used_gb: Some(96),
+                storage_total_gb: Some(256),
+                network_label: Some("Wi-Fi 6E".to_owned()),
+            },
+            timestamp_unix: 1_735_469_000,
+        }
+    }
+
+    fn sample_aether_phone_data() -> AetherPhoneData {
+        AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "req-phone-001".to_owned(),
+            payload: AetherPhoneDataPayload::SmsThreadsResponse {
+                threads: vec![AetherSmsThread {
+                    thread_id: "thr-42".to_owned(),
+                    address: "+39 333 1234567".to_owned(),
+                    contact_name: Some("Luca Bianchi".to_owned()),
+                    snippet: "Arrivo tra 5 minuti".to_owned(),
+                    unread_count: 1,
+                    timestamp_unix: 1_735_469_100,
+                    messages: vec![AetherSmsMessage {
+                        id: "msg-1".to_owned(),
+                        address: "+39 333 1234567".to_owned(),
+                        contact_name: Some("Luca Bianchi".to_owned()),
+                        body: "Arrivo tra 5 minuti\nA dopo!".to_owned(),
+                        incoming: true,
+                        timestamp_unix: 1_735_469_100,
+                    }],
+                }],
+                permission_missing: false,
+            },
+            timestamp_unix: 1_735_469_101,
+        }
+    }
+
     #[test]
     fn aether_v2_control_messages_roundtrip_and_discriminants() {
         let cases = [
@@ -3403,6 +4283,12 @@ mod tests {
                 32,
                 ControlMessage::NotificationV2(sample_aether_notification()),
             ),
+            (33, ControlMessage::DropV2(sample_aether_drop())),
+            (
+                34,
+                ControlMessage::PhoneControlV2(sample_aether_phone_control()),
+            ),
+            (35, ControlMessage::PhoneDataV2(sample_aether_phone_data())),
         ];
 
         for (expected_tag, msg) in cases {
@@ -3902,6 +4788,846 @@ mod tests {
                 ControlMessage::NotificationV2(empty_reply).validate(),
                 Err(ProtocolError::InvalidField(_))
             ));
+        }
+
+        // 9. DropV2: schema_version, message_id, sender/target, text/Link URL, file_name traversal/Bidi, sha256.
+        for bad_ver in [0u8, 99u8] {
+            let mut d = sample_aether_drop();
+            d.schema_version = bad_ver;
+            assert!(matches!(
+                ControlMessage::DropV2(d).validate(),
+                Err(ProtocolError::InvalidField(_))
+            ));
+        }
+
+        let long_id = "d".repeat(MAX_AETHER_ID_BYTES + 1);
+        for bad_id in ["", "bad id", "bad\0id", "drop\u{202E}id", "non-ascii-é", long_id.as_str()] {
+            let mut d = sample_aether_drop();
+            d.message_id = bad_id.to_owned();
+            assert!(
+                matches!(
+                    ControlMessage::DropV2(d).validate(),
+                    Err(ProtocolError::InvalidField(_))
+                ),
+                "expected DropV2 to reject message_id {bad_id:?}"
+            );
+        }
+
+        let long_dev = "x".repeat(MAX_AETHER_ID_BYTES + 1);
+        for bad_sender in ["", "   ", "bad\0dev", "Evil\u{202E}PC", long_dev.as_str()] {
+            let mut d = sample_aether_drop();
+            d.sender_device = bad_sender.to_owned();
+            assert!(matches!(
+                ControlMessage::DropV2(d).validate(),
+                Err(ProtocolError::InvalidField(_))
+            ));
+        }
+
+        for bad_target in ["", "   ", "bad\0dev", "Evil\u{202E}PC", long_dev.as_str()] {
+            let mut d = sample_aether_drop();
+            d.target_device = Some(bad_target.to_owned());
+            assert!(matches!(
+                ControlMessage::DropV2(d).validate(),
+                Err(ProtocolError::InvalidField(_))
+            ));
+        }
+
+        let mut big_drop_text = sample_aether_drop();
+        big_drop_text.text = "a".repeat(MAX_AETHER_DROP_TEXT_BYTES + 1);
+        assert!(matches!(
+            ControlMessage::DropV2(big_drop_text).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut bidi_drop_text = sample_aether_drop();
+        bidi_drop_text.text = "hello\u{202E}world".to_owned();
+        assert!(matches!(
+            ControlMessage::DropV2(bidi_drop_text).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        // Link kind requires safe HTTP(S) URL.
+        let mut valid_link = sample_aether_drop();
+        valid_link.kind = AetherDropKind::Link;
+        valid_link.text = "https://velox.app/docs".to_owned();
+        valid_link.target_device = None;
+        ControlMessage::DropV2(valid_link)
+            .validate()
+            .expect("valid link drop");
+
+        for bad_url in ["", "javascript:alert(1)", "file:///etc/passwd", "https://ex.com/%TEMP%"] {
+            let mut bad_link = sample_aether_drop();
+            bad_link.kind = AetherDropKind::Link;
+            bad_link.text = bad_url.to_owned();
+            assert!(matches!(
+                ControlMessage::DropV2(bad_link).validate(),
+                Err(ProtocolError::InvalidField(_))
+            ));
+        }
+
+        // FileNotice / ImageNotice with valid file_name + sha256 passes; bad file_name / sha256 fails.
+        let mut valid_file_notice = sample_aether_drop();
+        valid_file_notice.kind = AetherDropKind::FileNotice;
+        valid_file_notice.text.clear();
+        valid_file_notice.file_name = Some("report_2026.pdf".to_owned());
+        valid_file_notice.file_size = Some(4096);
+        valid_file_notice.sha256_hex = Some("a".repeat(64));
+        ControlMessage::DropV2(valid_file_notice)
+            .validate()
+            .expect("valid file notice drop");
+
+        let long_fname = "f".repeat(MAX_AETHER_DROP_FILE_NAME_BYTES + 1);
+        for bad_fname in [
+            "",
+            ".",
+            "..",
+            "a..b.txt",
+            "dir/file.txt",
+            "dir\\file.txt",
+            "bad\0file.txt",
+            "bad\nfile.txt",
+            "spoof\u{202E}gpj.exe",
+            "C:ads.txt",
+            long_fname.as_str(),
+        ] {
+            let mut d = sample_aether_drop();
+            d.kind = AetherDropKind::ImageNotice;
+            d.file_name = Some(bad_fname.to_owned());
+            assert!(
+                matches!(
+                    ControlMessage::DropV2(d).validate(),
+                    Err(ProtocolError::InvalidField(_))
+                ),
+                "expected DropV2 to reject file_name {bad_fname:?}"
+            );
+        }
+
+        let bad_hex = "z".repeat(64);
+        for bad_sha in ["", "deadbeef", bad_hex.as_str()] {
+            let mut d = sample_aether_drop();
+            d.sha256_hex = Some(bad_sha.to_owned());
+            assert!(matches!(
+                ControlMessage::DropV2(d).validate(),
+                Err(ProtocolError::InvalidField(_))
+            ));
+        }
+
+        // 10. PhoneControlV2 (tag 34): roundtrip all action variants + negative validation.
+        let phone_actions = [
+            AetherPhoneAction::RequestState,
+            AetherPhoneAction::RingPhone,
+            AetherPhoneAction::StopRing,
+            AetherPhoneAction::SetDnd { enabled: true },
+            AetherPhoneAction::SetTorch { enabled: false },
+            AetherPhoneAction::SetRingerMode {
+                mode: AetherRingerMode::Silent,
+            },
+            AetherPhoneAction::SetMediaVolume { level_pct: 100 },
+            AetherPhoneAction::FollowDndSync { enabled: true },
+            sample_aether_phone_control().action,
+        ];
+        for action in phone_actions {
+            let msg = ControlMessage::PhoneControlV2(AetherPhoneControl {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                action,
+                timestamp_unix: 1_735_469_001,
+            });
+            msg.validate().expect("valid PhoneControlV2 action");
+            let wire = encode_message(&msg).expect("encode PhoneControlV2");
+            assert_eq!(wire[0], 34u8);
+            let decoded: ControlMessage = decode_message(&wire).expect("decode PhoneControlV2");
+            assert_eq!(decoded, msg);
+        }
+
+        for bad_ver in [0u8, 2u8, 99u8] {
+            let mut p = sample_aether_phone_control();
+            p.schema_version = bad_ver;
+            assert!(matches!(
+                ControlMessage::PhoneControlV2(p).validate(),
+                Err(ProtocolError::InvalidField(_))
+            ));
+        }
+
+        let bad_vol = AetherPhoneControl {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            action: AetherPhoneAction::SetMediaVolume { level_pct: 101 },
+            timestamp_unix: 1_735_469_002,
+        };
+        assert!(matches!(
+            ControlMessage::PhoneControlV2(bad_vol).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut bad_report_vol = sample_aether_phone_control();
+        if let AetherPhoneAction::StateReport {
+            ref mut media_volume_pct,
+            ..
+        } = bad_report_vol.action
+        {
+            *media_volume_pct = 101;
+        }
+        assert!(matches!(
+            ControlMessage::PhoneControlV2(bad_report_vol).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let mut bad_battery = sample_aether_phone_control();
+        if let AetherPhoneAction::StateReport {
+            ref mut battery_pct,
+            ..
+        } = bad_battery.action
+        {
+            *battery_pct = Some(101);
+        }
+        assert!(matches!(
+            ControlMessage::PhoneControlV2(bad_battery).validate(),
+            Err(ProtocolError::InvalidField(_))
+        ));
+
+        let long_caller = "c".repeat(MAX_AETHER_CALLER_LABEL_BYTES + 1);
+        for bad_caller in ["bad\0caller", "bad\ncaller", "Evil\u{202E}Caller", long_caller.as_str()] {
+            let mut p = sample_aether_phone_control();
+            if let AetherPhoneAction::StateReport {
+                ref mut caller_label,
+                ..
+            } = p.action
+            {
+                *caller_label = Some(bad_caller.to_owned());
+            }
+            assert!(
+                matches!(
+                    ControlMessage::PhoneControlV2(p).validate(),
+                    Err(ProtocolError::InvalidField(_))
+                ),
+                "expected PhoneControlV2 to reject caller_label {bad_caller:?}"
+            );
+        }
+
+        let long_net = "n".repeat(MAX_AETHER_NETWORK_LABEL_BYTES + 1);
+        for bad_net in ["5G\0net", "WiFi\r\n", "Net\u{202E}5G", long_net.as_str()] {
+            let mut p = sample_aether_phone_control();
+            if let AetherPhoneAction::StateReport {
+                ref mut network_label,
+                ..
+            } = p.action
+            {
+                *network_label = Some(bad_net.to_owned());
+            }
+            assert!(
+                matches!(
+                    ControlMessage::PhoneControlV2(p).validate(),
+                    Err(ProtocolError::InvalidField(_))
+                ),
+                "expected PhoneControlV2 to reject network_label {bad_net:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn phone_data_v2_roundtrip_all_variants_and_negative_validation() {
+        let all_payloads = [
+            AetherPhoneDataPayload::RequestSmsThreads { limit: 20 },
+            sample_aether_phone_data().payload,
+            AetherPhoneDataPayload::SendSms {
+                address: "+39 333-123 4567".to_owned(),
+                body: "Ciao!\nConfermato.".to_owned(),
+            },
+            AetherPhoneDataPayload::SendSmsResult {
+                ok: true,
+                detail: "Inviato".to_owned(),
+            },
+            AetherPhoneDataPayload::RequestPhotoList {
+                album: Some("Camera".to_owned()),
+                offset: 0,
+                limit: 24,
+            },
+            AetherPhoneDataPayload::PhotoListResponse {
+                items: vec![AetherPhotoItem {
+                    photo_id: "img-901".to_owned(),
+                    file_name: "IMG_20261230_120000.jpg".to_owned(),
+                    album: "Camera".to_owned(),
+                    width: 4032,
+                    height: 3024,
+                    size_bytes: 3_500_000,
+                    timestamp_unix: 1_735_469_200,
+                    thumb_jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                }],
+                total_count: 142,
+                permission_missing: false,
+            },
+            AetherPhoneDataPayload::RequestPhotoFull {
+                photo_id: "img-901".to_owned(),
+            },
+            AetherPhoneDataPayload::PhotoFullChunk {
+                photo_id: "img-901".to_owned(),
+                file_name: "IMG_20261230_120000.jpg".to_owned(),
+                total_size: 1024,
+                offset: 0,
+                data: vec![0xAB; 1024],
+                eof: true,
+                sha256_hex: Some("a".repeat(64)),
+            },
+            AetherPhoneDataPayload::RequestContacts {
+                query: "Luca".to_owned(),
+                limit: 50,
+            },
+            AetherPhoneDataPayload::ContactsResponse {
+                contacts: vec![AetherContactEntry {
+                    contact_id: "cnt-7".to_owned(),
+                    display_name: "Luca Bianchi".to_owned(),
+                    phone_number: "+39 333 1234567".to_owned(),
+                }],
+                permission_missing: false,
+            },
+            AetherPhoneDataPayload::DialPhone {
+                phone_number: "*#06#".to_owned(),
+            },
+            AetherPhoneDataPayload::TakeRemotePhoto {
+                mode: AetherRemoteCaptureMode::DocumentScan,
+            },
+            AetherPhoneDataPayload::RemotePhotoStatus {
+                ok: true,
+                detail: "Saved scan".to_owned(),
+            },
+        ];
+
+        for (idx, payload) in all_payloads.into_iter().enumerate() {
+            let msg = ControlMessage::PhoneDataV2(AetherPhoneData {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                request_id: format!("req-{idx}"),
+                payload,
+                timestamp_unix: 1_735_469_300 + idx as u64,
+            });
+            msg.validate().expect("valid PhoneDataV2 payload");
+            let wire = encode_message(&msg).expect("encode PhoneDataV2");
+            assert_eq!(wire[0], 35u8, "PhoneDataV2 wire tag must stay 35");
+            assert!(wire.len() <= MAX_CONTROL_MESSAGE_BYTES);
+            let decoded: ControlMessage = decode_message(&wire).expect("decode PhoneDataV2");
+            assert_eq!(decoded, msg);
+        }
+
+        // Max-budget PhotoListResponse (16 items * 32 KiB = 512 KiB thumbs) fits within MAX_CONTROL_MESSAGE_BYTES.
+        let max_thumb_items: Vec<AetherPhotoItem> = (0..16)
+            .map(|i| AetherPhotoItem {
+                photo_id: format!("p-{i}"),
+                file_name: format!("IMG_{i:04}.jpg"),
+                album: "Camera".to_owned(),
+                width: 4000,
+                height: 3000,
+                size_bytes: 4_000_000,
+                timestamp_unix: 1_735_469_400,
+                thumb_jpeg: vec![0x55; MAX_AETHER_PHOTO_THUMB_BYTES],
+            })
+            .collect();
+        let max_photo_msg = ControlMessage::PhoneDataV2(AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "req-max-photos".to_owned(),
+            payload: AetherPhoneDataPayload::PhotoListResponse {
+                items: max_thumb_items,
+                total_count: 16,
+                permission_missing: false,
+            },
+            timestamp_unix: 1_735_469_401,
+        });
+        max_photo_msg
+            .validate()
+            .expect("512 KiB PhotoListResponse valid");
+        let max_photo_wire =
+            encode_message(&max_photo_msg).expect("512 KiB PhotoListResponse encodes under limit");
+        assert_eq!(max_photo_wire[0], 35u8);
+        assert!(max_photo_wire.len() <= MAX_CONTROL_MESSAGE_BYTES);
+
+        // Max-size PhotoFullChunk (64 KiB) encodes cleanly.
+        let max_chunk_msg = ControlMessage::PhoneDataV2(AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "req-max-chunk".to_owned(),
+            payload: AetherPhoneDataPayload::PhotoFullChunk {
+                photo_id: "p-0".to_owned(),
+                file_name: "full.jpg".to_owned(),
+                total_size: MAX_AETHER_PHOTO_FULL_TOTAL_BYTES,
+                offset: MAX_AETHER_PHOTO_FULL_TOTAL_BYTES - MAX_AETHER_PHOTO_FULL_CHUNK_BYTES as u64,
+                data: vec![0xAA; MAX_AETHER_PHOTO_FULL_CHUNK_BYTES],
+                eof: true,
+                sha256_hex: Some("f".repeat(64)),
+            },
+            timestamp_unix: 1_735_469_402,
+        });
+        max_chunk_msg.validate().expect("64 KiB PhotoFullChunk valid");
+        let max_chunk_wire = encode_message(&max_chunk_msg).expect("encode max PhotoFullChunk");
+        assert!(max_chunk_wire.len() <= MAX_CONTROL_MESSAGE_BYTES);
+
+        // Negative checks: schema_version & request_id
+        for bad_ver in [0u8, 2u8, 255u8] {
+            let mut d = sample_aether_phone_data();
+            d.schema_version = bad_ver;
+            assert!(matches!(
+                ControlMessage::PhoneDataV2(d).validate(),
+                Err(ProtocolError::InvalidField(_))
+            ));
+        }
+        let long_id = "r".repeat(MAX_AETHER_ID_BYTES + 1);
+        for bad_req in ["", "req 1", "req\0id", "req\u{202E}1", long_id.as_str()] {
+            let mut d = sample_aether_phone_data();
+            d.request_id = bad_req.to_owned();
+            assert!(
+                matches!(
+                    ControlMessage::PhoneDataV2(d).validate(),
+                    Err(ProtocolError::InvalidField(_))
+                ),
+                "expected rejection for request_id {bad_req:?}"
+            );
+        }
+
+        // Negative checks: SMS thread & message limits, SendSms address & body
+        for bad_limit in [0u8, 21u8, 255u8] {
+            let d = AetherPhoneData {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                request_id: "req-lim".to_owned(),
+                payload: AetherPhoneDataPayload::RequestSmsThreads { limit: bad_limit },
+                timestamp_unix: 1,
+            };
+            assert!(d.validate().is_err());
+        }
+
+        let too_many_threads: Vec<AetherSmsThread> = (0..=MAX_AETHER_SMS_THREADS)
+            .map(|i| AetherSmsThread {
+                thread_id: format!("t-{i}"),
+                address: "+39333000111".to_owned(),
+                contact_name: None,
+                snippet: "hi".to_owned(),
+                unread_count: 0,
+                timestamp_unix: 1,
+                messages: Vec::new(),
+            })
+            .collect();
+        assert!(AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "req-thr".to_owned(),
+            payload: AetherPhoneDataPayload::SmsThreadsResponse {
+                threads: too_many_threads,
+                permission_missing: false,
+            },
+            timestamp_unix: 1,
+        }
+        .validate()
+        .is_err());
+
+        let too_many_msgs: Vec<AetherSmsMessage> = (0..=MAX_AETHER_SMS_MESSAGES_PER_THREAD)
+            .map(|i| AetherSmsMessage {
+                id: format!("m-{i}"),
+                address: "+39333000111".to_owned(),
+                contact_name: None,
+                body: "ok".to_owned(),
+                incoming: true,
+                timestamp_unix: 1,
+            })
+            .collect();
+        assert!(AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "req-msgs".to_owned(),
+            payload: AetherPhoneDataPayload::SmsThreadsResponse {
+                threads: vec![AetherSmsThread {
+                    thread_id: "t-0".to_owned(),
+                    address: "+39333000111".to_owned(),
+                    contact_name: None,
+                    snippet: "hi".to_owned(),
+                    unread_count: 0,
+                    timestamp_unix: 1,
+                    messages: too_many_msgs,
+                }],
+                permission_missing: false,
+            },
+            timestamp_unix: 1,
+        }
+        .validate()
+        .is_err());
+
+        let long_sms_addr = "1".repeat(MAX_AETHER_SEND_SMS_ADDRESS_BYTES + 1);
+        for bad_addr in [
+            "",
+            "   ",
+            "+++",
+            "---",
+            "123+456",
+            "+39(333)1234",
+            "abc123",
+            "123\x00456",
+            long_sms_addr.as_str(),
+        ] {
+            let d = AetherPhoneData {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                request_id: "req-sms".to_owned(),
+                payload: AetherPhoneDataPayload::SendSms {
+                    address: bad_addr.to_owned(),
+                    body: "hello".to_owned(),
+                },
+                timestamp_unix: 1,
+            };
+            assert!(
+                d.validate().is_err(),
+                "expected SendSms to reject address {bad_addr:?}"
+            );
+        }
+        let long_body = "x".repeat(MAX_AETHER_SMS_BODY_BYTES + 1);
+        for bad_body in ["", "   \n\t ", "bad\0body", "bidi\u{202E}txt", long_body.as_str()] {
+            let d = AetherPhoneData {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                request_id: "req-sms".to_owned(),
+                payload: AetherPhoneDataPayload::SendSms {
+                    address: "+39 333 1234567".to_owned(),
+                    body: bad_body.to_owned(),
+                },
+                timestamp_unix: 1,
+            };
+            assert!(
+                d.validate().is_err(),
+                "expected SendSms to reject body {bad_body:?}"
+            );
+        }
+
+        // Negative checks: PhotoListResponse caps, unsafe filenames, total thumbnail > 512 KiB
+        let long_fname = "f".repeat(MAX_AETHER_PHOTO_FILE_NAME_BYTES + 1);
+        for bad_fname in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "a..b.jpg",
+            "sub/pic.jpg",
+            "sub\\pic.jpg",
+            "C:ads.jpg",
+            "pic.jpg.",
+            " leading.jpg",
+            "bad*.jpg",
+            "bad?.jpg",
+            "bad\0.jpg",
+            "bad\n.jpg",
+            "evil\u{202E}gpj.exe",
+            long_fname.as_str(),
+        ] {
+            let d = AetherPhoneData {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                request_id: "req-fn".to_owned(),
+                payload: AetherPhoneDataPayload::PhotoListResponse {
+                    items: vec![AetherPhotoItem {
+                        photo_id: "p-1".to_owned(),
+                        file_name: bad_fname.to_owned(),
+                        album: "Camera".to_owned(),
+                        width: 100,
+                        height: 100,
+                        size_bytes: 100,
+                        timestamp_unix: 1,
+                        thumb_jpeg: Vec::new(),
+                    }],
+                    total_count: 1,
+                    permission_missing: false,
+                },
+                timestamp_unix: 1,
+            };
+            assert!(
+                d.validate().is_err(),
+                "expected PhotoListResponse to reject file_name {bad_fname:?}"
+            );
+        }
+
+        // Single thumbnail > 32 KiB rejected
+        assert!(AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "req-thumb1".to_owned(),
+            payload: AetherPhoneDataPayload::PhotoListResponse {
+                items: vec![AetherPhotoItem {
+                    photo_id: "p-1".to_owned(),
+                    file_name: "ok.jpg".to_owned(),
+                    album: "Camera".to_owned(),
+                    width: 100,
+                    height: 100,
+                    size_bytes: 100,
+                    timestamp_unix: 1,
+                    thumb_jpeg: vec![0u8; MAX_AETHER_PHOTO_THUMB_BYTES + 1],
+                }],
+                total_count: 1,
+                permission_missing: false,
+            },
+            timestamp_unix: 1,
+        }
+        .validate()
+        .is_err());
+
+        // Aggregate thumbnails > 512 KiB rejected (17 * 32 KiB = 544 KiB)
+        let over_budget_items: Vec<AetherPhotoItem> = (0..17)
+            .map(|i| AetherPhotoItem {
+                photo_id: format!("p-{i}"),
+                file_name: format!("ok_{i}.jpg"),
+                album: "Camera".to_owned(),
+                width: 100,
+                height: 100,
+                size_bytes: 100,
+                timestamp_unix: 1,
+                thumb_jpeg: vec![0u8; MAX_AETHER_PHOTO_THUMB_BYTES],
+            })
+            .collect();
+        assert!(AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "req-thumbs-over".to_owned(),
+            payload: AetherPhoneDataPayload::PhotoListResponse {
+                items: over_budget_items,
+                total_count: 17,
+                permission_missing: false,
+            },
+            timestamp_unix: 1,
+        }
+        .validate()
+        .is_err());
+
+        // PhotoFullChunk negative checks: >64 KiB data, >25 MiB total_size, offset+len > total_size, empty non-eof, bad sha256
+        let bad_chunks = [
+            AetherPhoneDataPayload::PhotoFullChunk {
+                photo_id: "p-1".to_owned(),
+                file_name: "ok.jpg".to_owned(),
+                total_size: MAX_AETHER_PHOTO_FULL_TOTAL_BYTES + 1,
+                offset: 0,
+                data: vec![1u8; 8],
+                eof: false,
+                sha256_hex: None,
+            },
+            AetherPhoneDataPayload::PhotoFullChunk {
+                photo_id: "p-1".to_owned(),
+                file_name: "ok.jpg".to_owned(),
+                total_size: 100_000,
+                offset: 0,
+                data: vec![1u8; MAX_AETHER_PHOTO_FULL_CHUNK_BYTES + 1],
+                eof: false,
+                sha256_hex: None,
+            },
+            AetherPhoneDataPayload::PhotoFullChunk {
+                photo_id: "p-1".to_owned(),
+                file_name: "ok.jpg".to_owned(),
+                total_size: 100,
+                offset: 90,
+                data: vec![1u8; 20],
+                eof: true,
+                sha256_hex: None,
+            },
+            AetherPhoneDataPayload::PhotoFullChunk {
+                photo_id: "p-1".to_owned(),
+                file_name: "ok.jpg".to_owned(),
+                total_size: 100,
+                offset: 0,
+                data: Vec::new(),
+                eof: false,
+                sha256_hex: None,
+            },
+            AetherPhoneDataPayload::PhotoFullChunk {
+                photo_id: "p-1".to_owned(),
+                file_name: "../evil.jpg".to_owned(),
+                total_size: 100,
+                offset: 0,
+                data: vec![1u8; 10],
+                eof: true,
+                sha256_hex: None,
+            },
+            AetherPhoneDataPayload::PhotoFullChunk {
+                photo_id: "p-1".to_owned(),
+                file_name: "ok.jpg".to_owned(),
+                total_size: 100,
+                offset: 0,
+                data: vec![1u8; 10],
+                eof: true,
+                sha256_hex: Some("not-a-sha256".to_owned()),
+            },
+        ];
+        for payload in bad_chunks {
+            assert!(
+                AetherPhoneData {
+                    schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                    request_id: "req-bad-chunk".to_owned(),
+                    payload,
+                    timestamp_unix: 1,
+                }
+                .validate()
+                .is_err()
+            );
+        }
+
+        // Contacts & DialPhone negative checks
+        assert!(AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "req-cnt".to_owned(),
+            payload: AetherPhoneDataPayload::RequestContacts {
+                query: "a".repeat(MAX_AETHER_CONTACTS_QUERY_BYTES + 1),
+                limit: 10,
+            },
+            timestamp_unix: 1,
+        }
+        .validate()
+        .is_err());
+        assert!(AetherPhoneData {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            request_id: "req-cnt2".to_owned(),
+            payload: AetherPhoneDataPayload::RequestContacts {
+                query: String::new(),
+                limit: 51,
+            },
+            timestamp_unix: 1,
+        }
+        .validate()
+        .is_err());
+
+        let long_dial = "9".repeat(MAX_AETHER_PHONE_NUMBER_BYTES + 1);
+        for bad_dial in ["", "   ", "()", "---", "tel:123", "123;456", "abc", long_dial.as_str()] {
+            assert!(
+                AetherPhoneData {
+                    schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                    request_id: "req-dial".to_owned(),
+                    payload: AetherPhoneDataPayload::DialPhone {
+                        phone_number: bad_dial.to_owned(),
+                    },
+                    timestamp_unix: 1,
+                }
+                .validate()
+                .is_err(),
+                "expected DialPhone to reject {bad_dial:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn aether_safe_file_name_rejects_windows_reserved_device_stems() {
+        for reserved in [
+            "CON",
+            "con",
+            "Con.jpg",
+            "CON .jpg",
+            "PRN",
+            "prn.png",
+            "AUX.heic",
+            "NUL",
+            "nul.tar.gz",
+            "COM1",
+            "com1.jpg",
+            "COM5.png",
+            "COM9.webp",
+            "LPT1",
+            "lpt1.jpg",
+            "LPT4.heic",
+            "LPT9.bin",
+        ] {
+            let chunk = AetherPhoneData {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                request_id: "req-reserved".to_owned(),
+                payload: AetherPhoneDataPayload::PhotoFullChunk {
+                    photo_id: "p-1".to_owned(),
+                    file_name: reserved.to_owned(),
+                    total_size: 10,
+                    offset: 0,
+                    data: vec![1u8; 10],
+                    eof: true,
+                    sha256_hex: None,
+                },
+                timestamp_unix: 1,
+            };
+            assert!(
+                chunk.validate().is_err(),
+                "expected PhotoFullChunk to reject Windows reserved file name {reserved:?}"
+            );
+        }
+
+        // Non-reserved stems containing similar prefixes remain valid.
+        for ok_name in ["CONSOLE.jpg", "COM10.jpg", "COM0.png", "photo_nul.heic"] {
+            let chunk = AetherPhoneData {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                request_id: "req-ok".to_owned(),
+                payload: AetherPhoneDataPayload::PhotoFullChunk {
+                    photo_id: "p-1".to_owned(),
+                    file_name: ok_name.to_owned(),
+                    total_size: 10,
+                    offset: 0,
+                    data: vec![1u8; 10],
+                    eof: true,
+                    sha256_hex: None,
+                },
+                timestamp_unix: 1,
+            };
+            assert!(
+                chunk.validate().is_ok(),
+                "expected PhotoFullChunk to allow safe file name {ok_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_wol_info_tag_36_discriminant_roundtrip_and_validation() {
+        // Confirm tag 35 remains PhoneDataV2 and tag 36 is strictly HostWolInfo.
+        let prev_wire = encode_message(&ControlMessage::PhoneDataV2(sample_aether_phone_data()))
+            .expect("encode PhoneDataV2");
+        assert_eq!(prev_wire[0], 35u8, "PhoneDataV2 tag must remain 35");
+
+        for (mac, lan_ip) in [
+            ("D8:BB:C1:12:34:56", Some("192.168.1.44")),
+            ("02-1a-2b-3c-4d-5e", Some("10.0.5.12")),
+            ("AA:BB:CC:DD:EE:FF", Some("172.16.8.9")),
+            ("AA:BB:CC:DD:EE:FF", Some("169.254.10.20")),
+            ("AA:BB:CC:DD:EE:FF", None),
+        ] {
+            let msg = ControlMessage::HostWolInfo {
+                mac_address: mac.to_owned(),
+                lan_ip: lan_ip.map(str::to_owned),
+            };
+            msg.validate().expect("valid HostWolInfo");
+            let wire = encode_message(&msg).expect("encode HostWolInfo");
+            assert_eq!(wire[0], 36u8, "HostWolInfo wire tag must be 36");
+            let decoded: ControlMessage = decode_message(&wire).expect("decode HostWolInfo");
+            decoded.validate().expect("decoded HostWolInfo valid");
+            assert_eq!(decoded, msg);
+        }
+
+        // Reject invalid, zero, broadcast, multicast, or whitespace-padded MACs.
+        for bad_mac in [
+            "",
+            "00:00:00:00:00:00",
+            "FF:FF:FF:FF:FF:FF",
+            "01:00:5E:00:00:01",
+            " AA:BB:CC:DD:EE:FF",
+            "AA:BB:CC:DD:EE:FF ",
+            "AA:BB:CC:DD:EE:FF\n",
+            "not-a-mac",
+        ] {
+            let msg = ControlMessage::HostWolInfo {
+                mac_address: bad_mac.to_owned(),
+                lan_ip: Some("192.168.1.44".to_owned()),
+            };
+            assert!(
+                msg.validate().is_err(),
+                "HostWolInfo must reject invalid mac_address {bad_mac:?}"
+            );
+        }
+
+        // Reject WAN, Tailscale CGNAT, loopback, multicast, broadcast, unspecified, IPv6, and malformed lan_ip.
+        for bad_ip in [
+            "",
+            " 192.168.1.44",
+            "192.168.1.44 ",
+            "192.168.1.44\n",
+            "8.8.8.8",
+            "203.0.113.10",
+            "100.64.0.10",
+            "127.0.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "192.168.1.44:47984",
+            "not-an-ip",
+        ] {
+            let msg = ControlMessage::HostWolInfo {
+                mac_address: "D8:BB:C1:12:34:56".to_owned(),
+                lan_ip: Some(bad_ip.to_owned()),
+            };
+            assert!(
+                msg.validate().is_err(),
+                "HostWolInfo must reject invalid lan_ip {bad_ip:?}"
+            );
         }
     }
 }

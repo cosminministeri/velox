@@ -204,8 +204,18 @@ async function checkRateLimit(store, bucket, ip, limitPerMin) {
   return true;
 }
 
+function isPeerInboxOnline(peer, now) {
+  return Boolean(
+    peer &&
+    typeof peer.last_seen === 'number' &&
+    Number.isFinite(peer.last_seen) &&
+    peer.last_seen > 0 &&
+    now - peer.last_seen <= ONLINE_WINDOW_SEC
+  );
+}
+
 function isPeerOnline(peer, now) {
-  return Boolean(peer && peer.accepting === true && typeof peer.last_seen === 'number' && now - peer.last_seen <= ONLINE_WINDOW_SEC);
+  return Boolean(peer && peer.accepting === true && isPeerInboxOnline(peer, now));
 }
 
 function publicPeerSummary(peer, now) {
@@ -215,6 +225,7 @@ function publicPeerSummary(peer, now) {
     display_name: peer.display_name,
     os: peer.os,
     online: isPeerOnline(peer, now),
+    inbox_online: isPeerInboxOnline(peer, now),
     cert_sha256: peer.cert_sha256,
     inbox_pubkey: peer.inbox_pubkey,
   };
@@ -481,11 +492,12 @@ export async function handleSignalingRequest(request, customStore = null, custom
       velox_id: veloxId,
       user_tag: userTag,
       online: accepting,
+      inbox_online: true,
       now,
     });
   }
 
-  // 3. Unregister (clean shutdown / Pronto OFF)
+  // 3. Unregister (clean shutdown / offline)
   if (method === 'POST' && path === '/api/v1/unregister') {
     if (!(await checkRateLimit(store, 'unreg', ip, 60))) {
       return jsonResponse({ ok: false, error: 'rate_limited' }, 429);
@@ -497,11 +509,15 @@ export async function handleSignalingRequest(request, customStore = null, custom
     const auth = await verifyPeerAuth(store, veloxId, ownerToken);
     if (auth.error) return jsonResponse({ ok: false, error: auth.error }, auth.status);
 
-    await store.set(
-      `peer:${veloxId}`,
-      { ...auth.peer, accepting: false, last_seen: 0 },
-      PEER_TTL_SEC
-    );
+    await Promise.all([
+      store.set(
+        `peer:${veloxId}`,
+        { ...auth.peer, accepting: false, last_seen: 0 },
+        PEER_TTL_SEC
+      ),
+      store.del(`inbox_punch:${veloxId}`),
+      store.del(`inbox_wol:${veloxId}`),
+    ]);
     return jsonResponse({ ok: true, now });
   }
 
@@ -959,7 +975,7 @@ export async function handleSignalingRequest(request, customStore = null, custom
       return jsonResponse({ ok: false, error: 'invalid_bridge' }, 400);
     }
     const bridgePeer = await store.get(`peer:${bridgeId}`);
-    if (!bridgePeer) {
+    if (!bridgePeer || !isPeerInboxOnline(bridgePeer, now)) {
       return jsonResponse({ ok: false, error: 'bridge_not_found' }, 404);
     }
 

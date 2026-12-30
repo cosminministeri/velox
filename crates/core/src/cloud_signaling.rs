@@ -965,6 +965,8 @@ pub struct CloudFriendResponsePayload {
     pub tailscale_ip: Option<String>,
     pub pub_addr: Option<String>,
     pub port: u16,
+    #[serde(default)]
+    pub mac: Option<String>,
 }
 
 /// E2E-encrypted payload inside `/api/v1/punch` and `/api/v1/punch-ack`.
@@ -995,6 +997,8 @@ pub struct CloudConnectCodePayload {
     pub pub_v6: Option<String>,
     pub port: u16,
     pub pin: String,
+    #[serde(default)]
+    pub mac: Option<String>,
 }
 
 /// E2E-encrypted payload inside Cloud Remote Wake-on-LAN relay envelopes instructing an online
@@ -1126,13 +1130,18 @@ impl CloudFriendRequestPayload {
 
 impl CloudFriendResponsePayload {
     pub fn to_json_string(&self) -> String {
-        let mut out = String::with_capacity(192);
+        let normalized_mac = self
+            .mac
+            .as_deref()
+            .and_then(crate::wol::normalize_mac_address);
+        let mut out = String::with_capacity(224);
         out.push('{');
         push_kv_str(&mut out, "granted_secret", &self.granted_secret, true);
         push_kv_opt_str(&mut out, "lan_ip", self.lan_ip.as_deref(), true);
         push_kv_opt_str(&mut out, "tailscale_ip", self.tailscale_ip.as_deref(), true);
         push_kv_opt_str(&mut out, "pub_addr", self.pub_addr.as_deref(), true);
-        push_kv_u64(&mut out, "port", u64::from(self.port), false);
+        push_kv_u64(&mut out, "port", u64::from(self.port), true);
+        push_kv_opt_str(&mut out, "mac", normalized_mac.as_deref(), false);
         out.push('}');
         out
     }
@@ -1144,6 +1153,7 @@ impl CloudFriendResponsePayload {
         let mut tailscale_ip = None;
         let mut pub_addr = None;
         let mut port = None;
+        let mut mac = None;
 
         for (k, v) in fields {
             match (k.as_str(), v) {
@@ -1155,6 +1165,8 @@ impl CloudFriendResponsePayload {
                 ("pub_addr", JsonValue::Str(s)) => pub_addr = non_empty(s),
                 ("pub_addr", JsonValue::Null) => pub_addr = None,
                 ("port", JsonValue::Int(n)) => port = u16::try_from(n).ok(),
+                ("mac", JsonValue::Str(s)) => mac = crate::wol::normalize_mac_address(&s),
+                ("mac", JsonValue::Null) => mac = None,
                 _ => {}
             }
         }
@@ -1165,6 +1177,7 @@ impl CloudFriendResponsePayload {
             tailscale_ip,
             pub_addr,
             port: port.ok_or_else(|| "missing or invalid port".to_owned())?,
+            mac,
         })
     }
 }
@@ -1226,7 +1239,11 @@ impl CloudPunchPayload {
 
 impl CloudConnectCodePayload {
     pub fn to_json_string(&self) -> String {
-        let mut out = String::with_capacity(352);
+        let normalized_mac = self
+            .mac
+            .as_deref()
+            .and_then(crate::wol::normalize_mac_address);
+        let mut out = String::with_capacity(384);
         out.push('{');
         push_kv_str(&mut out, "velox_id", &self.velox_id, true);
         push_kv_opt_str(&mut out, "user_tag", self.user_tag.as_deref(), true);
@@ -1238,7 +1255,8 @@ impl CloudConnectCodePayload {
         push_kv_opt_str(&mut out, "pub_addr", self.pub_addr.as_deref(), true);
         push_kv_opt_str(&mut out, "pub_v6", self.pub_v6.as_deref(), true);
         push_kv_u64(&mut out, "port", u64::from(self.port), true);
-        push_kv_str(&mut out, "pin", &self.pin, false);
+        push_kv_str(&mut out, "pin", &self.pin, true);
+        push_kv_opt_str(&mut out, "mac", normalized_mac.as_deref(), false);
         out.push('}');
         out
     }
@@ -1256,6 +1274,7 @@ impl CloudConnectCodePayload {
         let mut pub_v6 = None;
         let mut port = None;
         let mut pin = None;
+        let mut mac = None;
 
         for (k, v) in fields {
             match (k.as_str(), v) {
@@ -1275,6 +1294,8 @@ impl CloudConnectCodePayload {
                 ("pub_v6", JsonValue::Null) => pub_v6 = None,
                 ("port", JsonValue::Int(n)) => port = u16::try_from(n).ok(),
                 ("pin", JsonValue::Str(s)) => pin = Some(s),
+                ("mac", JsonValue::Str(s)) => mac = crate::wol::normalize_mac_address(&s),
+                ("mac", JsonValue::Null) => mac = None,
                 _ => {}
             }
         }
@@ -1291,6 +1312,7 @@ impl CloudConnectCodePayload {
             pub_v6,
             port: port.ok_or_else(|| "missing or invalid port".to_owned())?,
             pin: pin.ok_or_else(|| "missing pin".to_owned())?,
+            mac,
         })
     }
 }
@@ -2203,11 +2225,21 @@ mod tests {
             tailscale_ip: Some("100.64.0.11".to_owned()),
             pub_addr: None,
             port: 47984,
+            mac: Some("D8:BB:C1:12:34:56".to_owned()),
         };
         assert_eq!(
             CloudFriendResponsePayload::from_json_str(&fresp.to_json_string()).expect("fresp json"),
             fresp
         );
+        // Backward compatibility with v0.23 JSON omitting `mac`, plus malformed MAC sanitization.
+        let v023_fresp_json = r#"{"granted_secret":"EEEE-FFFF-2222-3333","lan_ip":null,"tailscale_ip":"100.64.0.11","pub_addr":null,"port":47984}"#;
+        let parsed_v023_fresp =
+            CloudFriendResponsePayload::from_json_str(v023_fresp_json).expect("v0.23 fresp json");
+        assert_eq!(parsed_v023_fresp.mac, None);
+        let bad_mac_fresp_json = r#"{"granted_secret":"EEEE-FFFF-2222-3333","port":47984,"mac":"FF:FF:FF:FF:FF:FF"}"#;
+        let parsed_bad_mac_fresp =
+            CloudFriendResponsePayload::from_json_str(bad_mac_fresp_json).expect("bad mac fresp");
+        assert_eq!(parsed_bad_mac_fresp.mac, None);
 
         let punch = CloudPunchPayload {
             pub_addr: Some("198.51.100.44:47984".to_owned()),
@@ -2245,12 +2277,13 @@ mod tests {
             pub_v6: Some("[2001:db8::10]:47984".to_owned()),
             port: 47984,
             pin: "WXYZ-6789".to_owned(),
+            mac: Some("AA:BB:CC:DD:EE:FF".to_owned()),
         };
         assert_eq!(
             CloudConnectCodePayload::from_json_str(&ccode.to_json_string()).expect("ccode json"),
             ccode
         );
-        // Backwards compatibility with v0.21 JSON omitting `pub_v6`.
+        // Backwards compatibility with v0.21/v0.23 JSON omitting `pub_v6` and `mac`.
         let v021_ccode_json = format!(
             r#"{{"velox_id":"{}","user_tag":"Alice#12345","host_name":"PC Casa","host_os":"windows","cert_sha256":"{}","lan_ip":"192.168.1.50","tailscale_ip":null,"pub_addr":"203.0.113.10:47984","port":47984,"pin":"WXYZ-6789"}}"#,
             derive_velox_id(&fp),
@@ -2259,6 +2292,31 @@ mod tests {
         let parsed_v021_ccode =
             CloudConnectCodePayload::from_json_str(&v021_ccode_json).expect("v0.21 ccode json");
         assert_eq!(parsed_v021_ccode.pub_v6, None);
+        assert_eq!(parsed_v021_ccode.mac, None);
+        // Lowercase/dash MAC normalizes; multicast MAC is discarded cleanly.
+        let lower_mac_ccode_json = format!(
+            r#"{{"velox_id":"{}","host_name":"PC Casa","host_os":"windows","cert_sha256":"{}","port":47984,"pin":"WXYZ-6789","mac":"02-1a-2b-3c-4d-5e"}}"#,
+            derive_velox_id(&fp),
+            fp
+        );
+        assert_eq!(
+            CloudConnectCodePayload::from_json_str(&lower_mac_ccode_json)
+                .expect("lower mac ccode")
+                .mac
+                .as_deref(),
+            Some("02:1A:2B:3C:4D:5E")
+        );
+        let mcast_mac_ccode_json = format!(
+            r#"{{"velox_id":"{}","host_name":"PC Casa","host_os":"windows","cert_sha256":"{}","port":47984,"pin":"WXYZ-6789","mac":"01:00:5E:00:00:01"}}"#,
+            derive_velox_id(&fp),
+            fp
+        );
+        assert_eq!(
+            CloudConnectCodePayload::from_json_str(&mcast_mac_ccode_json)
+                .expect("mcast mac ccode")
+                .mac,
+            None
+        );
 
         let pending = vec![PendingCloudFriendRequest {
             request_id: "0123456789abcdef01234567".to_owned(),
@@ -2316,6 +2374,7 @@ mod tests {
             tailscale_ip: None,
             port: 47984,
             user_tag: Some("Alice#12345".to_owned()),
+            mac_address: Some("D8:BB:C1:12:34:56".to_owned()),
         };
         let qr_uri = build_velox_qr_uri(&qr_target).expect("qr uri");
         assert_eq!(

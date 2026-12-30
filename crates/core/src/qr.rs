@@ -91,9 +91,10 @@ pub struct QrPairTarget {
     pub tailscale_ip: Option<String>,
     pub port: u16,
     pub user_tag: Option<String>,
+    pub mac_address: Option<String>,
 }
 
-/// Builds a compact `velox://qr?...` URI omitting empty optional parameters (`host`, `ts`, `tag`).
+/// Builds a compact `velox://qr?...` URI omitting empty optional parameters (`host`, `ts`, `tag`, `mac`).
 pub fn build_velox_qr_uri(target: &QrPairTarget) -> Result<String, QrError> {
     let id = validate_velox_id(&target.velox_id)?;
     let clean_name = sanitize_device_name(&target.name);
@@ -133,6 +134,20 @@ pub fn build_velox_qr_uri(target: &QrPairTarget) -> Result<String, QrError> {
         None => None,
     };
 
+    let mac = match target
+        .mac_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let norm = crate::wol::normalize_mac_address(raw)
+                .ok_or_else(|| QrError::InvalidUri("invalid mac_address format".to_owned()))?;
+            Some(norm)
+        }
+        None => None,
+    };
+
     let mut uri = format!(
         "velox://qr?id={}&name={}&cert={}",
         percent_encode_component(&id),
@@ -148,6 +163,9 @@ pub fn build_velox_qr_uri(target: &QrPairTarget) -> Result<String, QrError> {
     let _ = write!(&mut uri, "&port={}", target.port);
     if let Some(ref t) = tag {
         let _ = write!(&mut uri, "&tag={}", percent_encode_component(t));
+    }
+    if let Some(ref m) = mac {
+        let _ = write!(&mut uri, "&mac={m}");
     }
 
     if uri.len() > MAX_QR_BYTE_CAPACITY {
@@ -187,6 +205,7 @@ pub fn parse_velox_qr_uri(uri: &str) -> Result<QrPairTarget, QrError> {
     let mut tailscale_ip: Option<String> = None;
     let mut port: Option<u16> = None;
     let mut user_tag: Option<String> = None;
+    let mut mac_address: Option<String> = None;
     let mut seen_keys: HashSet<&str> = HashSet::new();
 
     for pair in query.split('&') {
@@ -251,6 +270,12 @@ pub fn parse_velox_qr_uri(uri: &str) -> Result<QrPairTarget, QrError> {
                     .ok_or_else(|| QrError::InvalidUri("invalid user_tag".to_owned()))?;
                 user_tag = Some(format_user_tag(&u, &c));
             }
+            "mac" => {
+                let decoded = percent_decode_component(v)?;
+                let normalized = crate::wol::normalize_mac_address(&decoded)
+                    .ok_or_else(|| QrError::InvalidUri("invalid mac value".to_owned()))?;
+                mac_address = Some(normalized);
+            }
             _ => {
                 // Validate percent encoding of unknown forward-compatible fields without failing.
                 let decoded = percent_decode_component(v)?;
@@ -289,6 +314,7 @@ pub fn parse_velox_qr_uri(uri: &str) -> Result<QrPairTarget, QrError> {
         tailscale_ip,
         port,
         user_tag,
+        mac_address,
     })
 }
 
@@ -1293,6 +1319,7 @@ mod tests {
             tailscale_ip: Some("100.64.0.10".to_owned()),
             port: 47984,
             user_tag: Some("Alice#12345".to_owned()),
+            mac_address: None,
         };
         let real_uri = build_velox_qr_uri(&target).expect("build real qr uri");
         assert!(
@@ -1341,9 +1368,11 @@ mod tests {
             tailscale_ip: Some("100.64.0.10".to_owned()),
             port: 47984,
             user_tag: Some("Alice#12345".to_owned()),
+            mac_address: Some("d8-bb-c1-12-34-56".to_owned()),
         };
         let uri = build_velox_qr_uri(&full).expect("build full uri");
         assert!(uri.starts_with("velox://qr?"));
+        assert!(uri.contains("&mac=D8:BB:C1:12:34:56"));
         let parsed = parse_velox_qr_uri(&uri).expect("parse full uri");
         assert_eq!(parsed.velox_id, full_vid);
         assert_eq!(parsed.name, "PC Fisso Casa");
@@ -1352,6 +1381,15 @@ mod tests {
         assert_eq!(parsed.tailscale_ip.as_deref(), Some("100.64.0.10"));
         assert_eq!(parsed.port, 47984);
         assert_eq!(parsed.user_tag.as_deref(), Some("Alice#12345"));
+        assert_eq!(parsed.mac_address.as_deref(), Some("D8:BB:C1:12:34:56"));
+
+        // Percent-encoded colons in &mac= also parse and normalize cleanly.
+        let encoded_mac_uri = uri.replace("D8:BB:C1:12:34:56", "d8%3Abb%3Ac1%3A12%3A34%3A56");
+        let parsed_encoded_mac = parse_velox_qr_uri(&encoded_mac_uri).expect("parse encoded mac");
+        assert_eq!(
+            parsed_encoded_mac.mac_address.as_deref(),
+            Some("D8:BB:C1:12:34:56")
+        );
 
         // Optional empty fields must be omitted for compact QR output.
         let compact_cert = "a".repeat(64);
@@ -1364,10 +1402,12 @@ mod tests {
             tailscale_ip: None,
             port: 47984,
             user_tag: None,
+            mac_address: None,
         };
         let compact_uri = build_velox_qr_uri(&compact).expect("build compact");
         assert!(!compact_uri.contains("&ts="));
         assert!(!compact_uri.contains("&tag="));
+        assert!(!compact_uri.contains("&mac="));
         assert_eq!(parse_velox_qr_uri(&compact_uri).expect("parse compact"), compact);
 
         // Bidi override characters inside encoded name are stripped by sanitization.
@@ -1415,11 +1455,21 @@ mod tests {
             &format!("velox://qr?id={vid}&name=PC&cert={fp}&host=192.168.1.1/evil&port=47984"),
             // Invalid tag
             &format!("velox://qr?id={vid}&name=PC&cert={fp}&host=192.168.1.1&port=47984&tag=bad"),
+            // Invalid/zero/broadcast/multicast MAC
+            &format!("velox://qr?id={vid}&name=PC&cert={fp}&host=192.168.1.1&port=47984&mac=not-a-mac"),
+            &format!("velox://qr?id={vid}&name=PC&cert={fp}&host=192.168.1.1&port=47984&mac=00:00:00:00:00:00"),
+            &format!("velox://qr?id={vid}&name=PC&cert={fp}&host=192.168.1.1&port=47984&mac=FF:FF:FF:FF:FF:FF"),
+            &format!("velox://qr?id={vid}&name=PC&cert={fp}&host=192.168.1.1&port=47984&mac=01:00:5E:00:00:01"),
         ] {
             assert!(
                 parse_velox_qr_uri(bad).is_err(),
                 "expected rejection for malformed URI: {bad}"
             );
         }
+
+        // build_velox_qr_uri rejects invalid mac_address as well.
+        let mut bad_mac_target = compact;
+        bad_mac_target.mac_address = Some("FF:FF:FF:FF:FF:FF".to_owned());
+        assert!(build_velox_qr_uri(&bad_mac_target).is_err());
     }
 }

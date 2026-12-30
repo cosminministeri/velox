@@ -43,6 +43,7 @@ pub struct MdnsPeerRecord {
     pub velox_id: Option<String>,
     pub user_tag: Option<String>,
     pub os: String,
+    pub mac_address: Option<String>,
 }
 
 /// Decoded Velox mDNS packet (either a service discovery query or a peer announcement).
@@ -71,7 +72,7 @@ pub fn build_mdns_query_packet() -> Vec<u8> {
 }
 
 /// Builds an RFC 6762 / RFC 6763 mDNS authoritative response (`flags = 0x8400`, TTL 120s)
-/// carrying PTR, SRV, TXT (`name`, `id`, `tag`, `os`), and A records for a Velox host.
+/// carrying PTR, SRV, TXT (`name`, `id`, `tag`, `os`, optional `mac`), and A records for a Velox host.
 pub fn build_mdns_response_packet(record: &MdnsPeerRecord) -> Vec<u8> {
     let clean_name = {
         let s = sanitize_device_name(&record.name);
@@ -87,6 +88,10 @@ pub fn build_mdns_response_packet(record: &MdnsPeerRecord) -> Vec<u8> {
         .user_tag
         .as_deref()
         .and_then(|raw| parse_user_tag(raw).map(|(u, c)| format_user_tag(&u, &c)));
+    let clean_mac = record
+        .mac_address
+        .as_deref()
+        .and_then(crate::wol::normalize_mac_address);
     let parsed_ipv4 = record
         .ipv4
         .trim()
@@ -134,8 +139,8 @@ pub fn build_mdns_response_packet(record: &MdnsPeerRecord) -> Vec<u8> {
         &srv_rdata,
     );
 
-    // 3. TXT: name=..., id=..., tag=..., os=...
-    let mut txt_rdata = Vec::with_capacity(128);
+    // 3. TXT: name=..., id=..., tag=..., os=..., mac=...
+    let mut txt_rdata = Vec::with_capacity(144);
     push_txt_entry(&mut txt_rdata, &format!("name={clean_name}"));
     if let Some(ref vid) = clean_vid {
         push_txt_entry(&mut txt_rdata, &format!("id={vid}"));
@@ -144,6 +149,9 @@ pub fn build_mdns_response_packet(record: &MdnsPeerRecord) -> Vec<u8> {
         push_txt_entry(&mut txt_rdata, &format!("tag={tag}"));
     }
     push_txt_entry(&mut txt_rdata, &format!("os={clean_os}"));
+    if let Some(ref mac) = clean_mac {
+        push_txt_entry(&mut txt_rdata, &format!("mac={mac}"));
+    }
     write_rr(
         &mut pkt,
         &[&instance_label, "_velox", "_udp", "local"],
@@ -347,6 +355,11 @@ pub fn parse_mdns_packet(buf: &[u8]) -> Option<MdnsPacket> {
             .as_deref()
             .and_then(|raw| parse_user_tag(raw).map(|(u, c)| format_user_tag(&u, &c)))
     });
+    let mac_address = txt.and_then(|t| {
+        t.mac_address
+            .as_deref()
+            .and_then(crate::wol::normalize_mac_address)
+    });
 
     Some(MdnsPacket::Announcement(MdnsPeerRecord {
         name,
@@ -355,6 +368,7 @@ pub fn parse_mdns_packet(buf: &[u8]) -> Option<MdnsPacket> {
         velox_id,
         user_tag,
         os,
+        mac_address,
     }))
 }
 
@@ -364,6 +378,7 @@ struct TxtFields {
     velox_id: Option<String>,
     user_tag: Option<String>,
     os: Option<String>,
+    mac_address: Option<String>,
 }
 
 fn parse_txt_rdata(rdata: &[u8]) -> Option<TxtFields> {
@@ -386,6 +401,8 @@ fn parse_txt_rdata(rdata: &[u8]) -> Option<TxtFields> {
                     fields.user_tag = Some(v.to_owned());
                 } else if k.eq_ignore_ascii_case("os") {
                     fields.os = Some(v.to_owned());
+                } else if k.eq_ignore_ascii_case("mac") {
+                    fields.mac_address = Some(v.to_owned());
                 }
             }
         }
@@ -584,12 +601,60 @@ mod tests {
                 velox_id: Some("VLX-7F3A-9C1B".to_owned()),
                 user_tag: Some("Alice#12345".to_owned()),
                 os: "windows".to_owned(),
+                mac_address: Some("D8:BB:C1:12:34:56".to_owned()),
             };
             let pkt = build_mdns_response_packet(&record);
             assert_eq!(u16::from_be_bytes([pkt[2], pkt[3]]), 0x8400);
             let parsed = parse_mdns_packet(&pkt).expect("announcement must parse");
             assert_eq!(parsed, MdnsPacket::Announcement(record));
         }
+
+        // Backward compatibility when mac_address is omitted, and normalization of lowercase/dash MAC.
+        let no_mac = MdnsPeerRecord {
+            name: "LegacyPC".to_owned(),
+            ipv4: "192.168.1.55".to_owned(),
+            port: 47984,
+            velox_id: None,
+            user_tag: None,
+            os: "windows".to_owned(),
+            mac_address: None,
+        };
+        let pkt_no_mac = build_mdns_response_packet(&no_mac);
+        assert_eq!(
+            parse_mdns_packet(&pkt_no_mac),
+            Some(MdnsPacket::Announcement(no_mac))
+        );
+
+        let lower_mac = MdnsPeerRecord {
+            name: "DashMacPC".to_owned(),
+            ipv4: "192.168.1.56".to_owned(),
+            port: 47984,
+            velox_id: None,
+            user_tag: None,
+            os: "windows".to_owned(),
+            mac_address: Some("aa-bb-cc-dd-ee-ff".to_owned()),
+        };
+        let pkt_lower = build_mdns_response_packet(&lower_mac);
+        assert!(matches!(
+            parse_mdns_packet(&pkt_lower),
+            Some(MdnsPacket::Announcement(rec)) if rec.mac_address.as_deref() == Some("AA:BB:CC:DD:EE:FF")
+        ));
+
+        // Invalid/broadcast MAC is omitted cleanly without breaking announcement parsing.
+        let bad_mac = MdnsPeerRecord {
+            name: "BadMacPC".to_owned(),
+            ipv4: "192.168.1.57".to_owned(),
+            port: 47984,
+            velox_id: None,
+            user_tag: None,
+            os: "windows".to_owned(),
+            mac_address: Some("FF:FF:FF:FF:FF:FF".to_owned()),
+        };
+        let pkt_bad = build_mdns_response_packet(&bad_mac);
+        assert!(matches!(
+            parse_mdns_packet(&pkt_bad),
+            Some(MdnsPacket::Announcement(rec)) if rec.mac_address.is_none()
+        ));
     }
 
     #[test]
@@ -658,6 +723,7 @@ mod tests {
             velox_id: Some("VLX-1234-ABCD".to_owned()),
             user_tag: None,
             os: "windows".to_owned(),
+            mac_address: None,
         });
         for len in 0..valid.len() {
             assert!(

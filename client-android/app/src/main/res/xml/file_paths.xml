@@ -2,6 +2,7 @@
 <paths>
     <cache-path name="velox_updates" path="updates/" />
     <cache-path name="velox_clipboard" path="clipboard/" />
+    <cache-path name="velox_camera" path="camera_capture/" />
     <external-path name="velox_downloads" path="Download/Velox/" />
     <external-files-path name="velox_app_downloads" path="Download/Velox/" />
     <files-path name="velox_internal_downloads" path="VeloxDownloads/" />

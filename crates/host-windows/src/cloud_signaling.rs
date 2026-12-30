@@ -19,7 +19,7 @@ use velox_core::cloud_signaling::{
     encrypt_to_inbox_pubkey, encrypt_with_shared_secret, generate_inbox_keypair,
     generate_owner_token, hash_connect_code, normalize_access_code, validate_inbox_pubkey_b64,
     CloudConnectCodePayload, CloudFriendRequestPayload, CloudFriendResponsePayload,
-    CloudPeerSummary, CloudPunchPayload, InboxKeypair,
+    CloudPunchPayload, InboxKeypair,
 };
 
 use crate::service::{
@@ -40,7 +40,7 @@ const CLOUD_HTTP_TIMEOUT_MS: i32 = 6_000;
 const MAX_JSON_DEPTH: usize = 16;
 
 #[cfg(windows)]
-const CLOUD_USER_AGENT: &str = "Velox-Host/0.23.0";
+const CLOUD_USER_AGENT: &str = "Velox-Host/0.24.0";
 
 /// Cryptographic HKDF context string for client->host hole-punch envelopes.
 pub const CLOUD_PUNCH_CONTEXT: &str = "velox-punch-v1";
@@ -52,6 +52,19 @@ pub const CLOUD_CONNECT_CODE_CONTEXT: &str = "velox-connect-code-v1";
 // ============================================================================
 // Wire Response Types
 // ============================================================================
+
+/// Peer summary returned by `/api/v1/search`, `/api/v1/presence`, and `/api/v1/friend-request`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudPeerSummary {
+    pub velox_id: String,
+    pub user_tag: String,
+    pub display_name: String,
+    pub os: String,
+    pub online: bool,
+    pub inbox_online: bool,
+    pub cert_sha256: String,
+    pub inbox_pubkey: String,
+}
 
 /// Raw encrypted incoming friend request entry from `GET /api/v1/inbox`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1060,6 +1073,7 @@ fn parse_peer_summary_fields(fields: Vec<(String, JsonValue)>) -> Result<CloudPe
     let mut display_name = String::new();
     let mut os = String::new();
     let mut online = false;
+    let mut inbox_online: Option<bool> = None;
     let mut cert_sha256 = None;
     let mut inbox_pubkey = String::new();
 
@@ -1070,6 +1084,7 @@ fn parse_peer_summary_fields(fields: Vec<(String, JsonValue)>) -> Result<CloudPe
             ("display_name", JsonValue::Str(s)) => display_name = s,
             ("os", JsonValue::Str(s)) => os = s,
             ("online", JsonValue::Bool(b)) => online = b,
+            ("inbox_online", JsonValue::Bool(b)) => inbox_online = Some(b),
             ("cert_sha256", JsonValue::Str(s)) => cert_sha256 = Some(s),
             ("inbox_pubkey", JsonValue::Str(s)) => inbox_pubkey = s,
             _ => {}
@@ -1082,6 +1097,7 @@ fn parse_peer_summary_fields(fields: Vec<(String, JsonValue)>) -> Result<CloudPe
         display_name,
         os,
         online,
+        inbox_online: inbox_online.unwrap_or(online),
         cert_sha256: cert_sha256.ok_or_else(|| "missing cert_sha256 in peer summary".to_owned())?,
         inbox_pubkey,
     })
@@ -1741,9 +1757,14 @@ mod tests {
         assert_eq!(peers[0].user_tag, "Alice#12345");
         assert!(peers[0].online);
 
-        let pres_json = r#"{"ok":true,"statuses":{"VLX-1111-2222":{"velox_id":"VLX-1111-2222","user_tag":"Alice#12345","display_name":"Alice PC","os":"windows","online":true,"cert_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","inbox_pubkey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}},"now":1700000000}"#;
+        let pres_json = r#"{"ok":true,"statuses":{"VLX-1111-2222":{"velox_id":"VLX-1111-2222","user_tag":"Alice#12345","display_name":"Alice PC","os":"windows","online":true,"cert_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","inbox_pubkey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},"VLX-3333-4444":{"velox_id":"VLX-3333-4444","user_tag":"Phone#99999","display_name":"Pixel 9","os":"android","online":false,"inbox_online":true,"cert_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","inbox_pubkey":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="}},"now":1700000000}"#;
         let pres = parse_presence_response(pres_json).expect("presence parse");
-        assert!(pres.get("VLX-1111-2222").is_some_and(|p| p.online));
+        assert!(pres
+            .get("VLX-1111-2222")
+            .is_some_and(|p| p.online && p.inbox_online));
+        assert!(pres
+            .get("VLX-3333-4444")
+            .is_some_and(|p| !p.online && p.inbox_online));
 
         let inbox_json = r#"{"ok":true,"friend_requests":[{"request_id":"abcdef1234567890","from_velox_id":"VLX-AAAA-BBBB","from_tag":"Bob#54321","from_name":"Bob Phone","from_os":"android","from_cert_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","from_inbox_pubkey":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=","encrypted_payload":"c29tZWNpcGhlcnRleHQ=","created_at":1700000001}],"friend_responses":[],"punches":[{"punch_id":"1122334455667788","from_velox_id":"VLX-AAAA-BBBB","encrypted_payload":"cHVuY2h0ZXN0","created_at":1700000002}],"punch_acks":[],"wol_requests":[{"wol_id":"9988776655443322","from_velox_id":"VLX-AAAA-BBBB","encrypted_payload":"d29scmVsYXk=","created_at":1700000004}],"now":1700000003}"#;
         let inbox = parse_inbox_poll_response(inbox_json).expect("inbox parse");
@@ -1799,6 +1820,7 @@ mod tests {
             tailscale_ip: Some("100.64.0.2".to_owned()),
             pub_addr: Some("198.51.100.8:47984".to_owned()),
             port: 47984,
+            mac: Some("AA:BB:CC:DD:EE:FF".to_owned()),
         };
         let ct_resp = encrypt_friend_response_payload(
             &client_kp.public_key_b64,
@@ -1858,6 +1880,7 @@ mod tests {
             pub_v6: Some("[2001:db8::10]:47984".to_owned()),
             port: 47984,
             pin: "AB23-CD45".to_owned(),
+            mac: Some("AA:BB:CC:DD:EE:FF".to_owned()),
         };
         let (code_hash, ct_cc) = encrypt_connect_code_payload("ab23cd45", &cc).expect("encrypt cc");
         assert_eq!(code_hash, hash_connect_code("AB23-CD45"));

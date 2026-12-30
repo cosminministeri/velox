@@ -17,7 +17,6 @@ import com.velox.remote.ffi.decryptWolRelayPayloadFfi
 import com.velox.remote.ffi.defaultPort
 import com.velox.remote.ffi.deriveVeloxId
 import com.velox.remote.ffi.generateFriendSecretFfi
-import com.velox.remote.ffi.sendWakeOnLanFfi
 import com.velox.remote.i18n.I18n
 import com.velox.remote.i18n.tr
 import com.velox.remote.i18n.trf
@@ -523,9 +522,11 @@ object AndroidFriendInbox {
     internal suspend fun dispatchWolRequestsIfReady(
         myVeloxId: String,
         wolRequests: List<CloudRawWolItem>,
+        context: Context? = null,
     ): Int {
         if (wolRequests.isEmpty()) return 0
-        val ctx = appContext ?: return 0
+        val ctx = (context ?: appContext)?.applicationContext ?: return 0
+        appContext = ctx
         return handleIncomingCloudWolRequests(ctx, myVeloxId, wolRequests)
     }
 
@@ -585,17 +586,36 @@ object AndroidFriendInbox {
             }
             if (alreadySeen) continue
 
-            val matchingGrants = inboundGrants.filter { grant ->
-                grant.veloxId.trim().equals(cleanFromId, ignoreCase = true) &&
-                    grant.secret.trim().isNotEmpty()
+            val invId = "INV-" + cleanFromId.removePrefix("VLX-")
+            val candidateSecrets = ArrayList<String>(32)
+            val seenSecrets = HashSet<String>()
+            fun addCandidateSecret(rawSecret: String) {
+                if (candidateSecrets.size >= 32) return
+                val cleanSecret = rawSecret.trim()
+                if (cleanSecret.isNotEmpty() && seenSecrets.add(cleanSecret)) {
+                    candidateSecrets.add(cleanSecret)
+                }
             }
-            if (matchingGrants.isEmpty()) continue
+            for (grant in inboundGrants) {
+                val grantId = grant.veloxId.trim()
+                if (grantId.equals(cleanFromId, ignoreCase = true) ||
+                    grantId.equals(invId, ignoreCase = true)
+                ) {
+                    addCandidateSecret(grant.secret)
+                }
+            }
+            // Fallback across remaining inbound grants (legacy INV-* grants), capped at 32.
+            for (grant in inboundGrants) {
+                if (candidateSecrets.size >= 32) break
+                addCandidateSecret(grant.secret)
+            }
+            if (candidateSecrets.isEmpty()) continue
 
             var targetMac: String? = null
-            for (grant in matchingGrants) {
+            for (secret in candidateSecrets) {
                 val decrypted = try {
                     decryptWolRelayPayloadFfi(
-                        sharedSecret = grant.secret.trim(),
+                        sharedSecret = secret,
                         fromId = cleanFromId,
                         bridgeId = cleanMyId,
                         wolId = cleanWolId,
@@ -636,15 +656,13 @@ object AndroidFriendInbox {
             }
             if (!acceptedForProcessing) continue
 
-            try {
-                sendWakeOnLanFfi(validatedMac, localLanHint)
-                sentCount += 1
-            } catch (_: FfiException) {
-                // Best-effort local LAN WoL relay; never crash inbox polling.
-            } catch (_: LinkageError) {
-                return@withContext sentCount
+            val lanResult = try {
+                LanWolSender.sendMagicPacket(appCtx, validatedMac, localLanHint)
             } catch (_: RuntimeException) {
-                // Best-effort local LAN WoL relay; never crash inbox polling.
+                LanWolResult(sentCount = 0, hadWifiOrLanNetwork = false, error = null)
+            }
+            if (lanResult.sent) {
+                sentCount += 1
             }
         }
         sentCount

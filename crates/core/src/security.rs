@@ -277,7 +277,7 @@ pub fn decode_pairing_uri(uri: &str) -> Result<PairingPayload, SecurityError> {
 }
 
 /// Extended `velox://pair?...` URI carrying the mandatory base [`PairingPayload`] plus
-/// optional validated reachability and identity metadata (`lan`, `ts`, `pub`, `id`, `tag`).
+/// optional validated reachability and identity metadata (`lan`, `ts`, `pub`, `id`, `tag`, `mac`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtendedPairingUri {
     pub base: PairingPayload,
@@ -286,10 +286,11 @@ pub struct ExtendedPairingUri {
     pub public_endpoint: Option<String>,
     pub velox_id: Option<String>,
     pub user_tag: Option<String>,
+    pub mac_address: Option<String>,
 }
 
 /// Parses a `velox://pair?...` URI via [`decode_pairing_uri`] for mandatory base validation and
-/// safely extracts optional `&lan=`, `&ts=`, `&pub=`, `&id=`, `&tag=` parameters. Malformed
+/// safely extracts optional `&lan=`, `&ts=`, `&pub=`, `&id=`, `&tag=`, `&mac=` parameters. Malformed
 /// optional parameters are discarded (`None`) without failing the base pairing URI.
 pub fn parse_extended_pairing_uri(uri: &str) -> Result<ExtendedPairingUri, SecurityError> {
     if uri.len() > MAX_PAIRING_URI_BYTES {
@@ -318,6 +319,7 @@ pub fn parse_extended_pairing_uri(uri: &str) -> Result<ExtendedPairingUri, Secur
     let mut public_endpoint = None;
     let mut velox_id = None;
     let mut user_tag = None;
+    let mut mac_address = None;
 
     for pair in query.split('&') {
         let Some((k, v)) = pair.split_once('=') else {
@@ -349,6 +351,11 @@ pub fn parse_extended_pairing_uri(uri: &str) -> Result<ExtendedPairingUri, Secur
                     .ok()
                     .and_then(|decoded| sanitize_opt_user_tag(&decoded));
             }
+            "mac" => {
+                mac_address = percent_decode_component(v)
+                    .ok()
+                    .and_then(|decoded| crate::wol::normalize_mac_address(&decoded));
+            }
             _ => {}
         }
     }
@@ -360,6 +367,7 @@ pub fn parse_extended_pairing_uri(uri: &str) -> Result<ExtendedPairingUri, Secur
         public_endpoint,
         velox_id,
         user_tag,
+        mac_address,
     })
 }
 
@@ -779,10 +787,11 @@ mod tests {
         assert_eq!(base_only.public_endpoint, None);
         assert_eq!(base_only.velox_id, None);
         assert_eq!(base_only.user_tag, None);
+        assert_eq!(base_only.mac_address, None);
 
-        // 2. Full extended URI with IPv4/IPv6, SocketAddr pub, lowercase vlx id, encoded tag.
+        // 2. Full extended URI with IPv4/IPv6, SocketAddr pub, lowercase vlx id, encoded tag, and MAC.
         let full_uri = format!(
-            "{base_uri}&lan=192.168.1.50&ts=%5Bfd7a%3A115c%3Aa1e0%3A%3A1%5D&pub=203.0.113.8%3A51234&id=vlx-a1b2-c3d4&tag=Alice%2312345"
+            "{base_uri}&lan=192.168.1.50&ts=%5Bfd7a%3A115c%3Aa1e0%3A%3A1%5D&pub=203.0.113.8%3A51234&id=vlx-a1b2-c3d4&tag=Alice%2312345&mac=aa%3Abb%3Acc%3Add%3Aee%3Aff"
         );
         let full = parse_extended_pairing_uri(&full_uri).expect("parse full");
         assert_eq!(full.base, base_payload);
@@ -791,6 +800,12 @@ mod tests {
         assert_eq!(full.public_endpoint.as_deref(), Some("203.0.113.8:51234"));
         assert_eq!(full.velox_id.as_deref(), Some("VLX-A1B2-C3D4"));
         assert_eq!(full.user_tag.as_deref(), Some("Alice#12345"));
+        assert_eq!(full.mac_address.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+
+        // Dash-separated raw MAC also parses and normalizes.
+        let dash_mac =
+            parse_extended_pairing_uri(&format!("{base_uri}&mac=02-1a-2B-3c-4D-5e")).expect("dash mac");
+        assert_eq!(dash_mac.mac_address.as_deref(), Some("02:1A:2B:3C:4D:5E"));
 
         // 2b. Extended URI with IPv6 SocketAddr and hostname:port pub endpoint.
         let v6_pub_uri = format!(
@@ -812,7 +827,7 @@ mod tests {
 
         // 3. Malformed optional fields are discarded cleanly without failing base parsing.
         let bad_opts_uri = format!(
-            "{base_uri}&lan=not-an-ip&ts=0.0.0.0&pub=203.0.113.8%3A0&id=VLX-ZZZZ-1234&tag=bad_tag"
+            "{base_uri}&lan=not-an-ip&ts=0.0.0.0&pub=203.0.113.8%3A0&id=VLX-ZZZZ-1234&tag=bad_tag&mac=FF:FF:FF:FF:FF:FF"
         );
         let bad_opts = parse_extended_pairing_uri(&bad_opts_uri).expect("bad optionals ignored");
         assert_eq!(bad_opts.base, base_payload);
@@ -821,10 +836,11 @@ mod tests {
         assert_eq!(bad_opts.public_endpoint, None);
         assert_eq!(bad_opts.velox_id, None);
         assert_eq!(bad_opts.user_tag, None);
+        assert_eq!(bad_opts.mac_address, None);
 
         // Broken percent escapes, invalid numeric host, and control chars in optionals also discarded.
         let broken_pct_uri = format!(
-            "{base_uri}&lan=%ZZ&ts=224.0.0.1&pub=999.999.999.999%3A47984&id=INVALID&tag=Alice%2312345%0A"
+            "{base_uri}&lan=%ZZ&ts=224.0.0.1&pub=999.999.999.999%3A47984&id=INVALID&tag=Alice%2312345%0A&mac=01:00:5E:00:00:01"
         );
         let broken_pct =
             parse_extended_pairing_uri(&broken_pct_uri).expect("broken percent optionals ignored");
@@ -834,6 +850,7 @@ mod tests {
         assert_eq!(broken_pct.public_endpoint, None);
         assert_eq!(broken_pct.velox_id, None);
         assert_eq!(broken_pct.user_tag, None);
+        assert_eq!(broken_pct.mac_address, None);
 
         // 4. Invalid base URI still fails via decode_pairing_uri validation.
         assert!(parse_extended_pairing_uri("https://example.com").is_err());

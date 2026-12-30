@@ -1436,7 +1436,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "velox-client-windows"
-version = "0.1.0"
+version = "0.24.0"
 dependencies = [
  "thiserror 2.0.23",
  "tokio",
@@ -1449,7 +1449,7 @@ dependencies = [
 
 [[package]]
 name = "velox-core"
-version = "0.1.0"
+version = "0.24.0"
 dependencies = [
  "bytes",
  "getrandom 0.2.17",
@@ -1469,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "velox-core-ffi"
-version = "0.1.0"
+version = "0.24.0"
 dependencies = [
  "thiserror 2.0.23",
  "tokio",
@@ -1480,7 +1480,7 @@ dependencies = [
 
 [[package]]
 name = "velox-host-windows"
-version = "0.1.0"
+version = "0.24.0"
 dependencies = [
  "sha2",
  "thiserror 2.0.23",
@@ -1495,7 +1495,7 @@ dependencies = [
 
 [[package]]
 name = "velox-signaling"
-version = "0.1.0"
+version = "0.24.0"
 dependencies = [
  "getrandom 0.2.17",
  "postcard",

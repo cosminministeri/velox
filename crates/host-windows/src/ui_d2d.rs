@@ -16,29 +16,37 @@
 
 #![cfg(windows)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use velox_core::protocol::ChromaMode;
+use velox_core::activity::ActivityKind;
+use velox_core::protocol::{AetherDropKind, AetherRingerMode, ChromaMode};
 use velox_core::qr::QrCode;
-use velox_core::settings::{GraphicsEngine, KvmEdge, ResolutionMode, VeloxSettings};
+use velox_core::settings::{
+    GraphicsEngine, KvmEdge, ResolutionMode, UiAccentColor, UiStyleMode, UiThemeMode,
+    VeloxSettings,
+};
 
 use crate::i18n::{pick, tr, UiLanguage};
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
-    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory,
+    ID2D1LinearGradientBrush, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
+    D2D1_DASH_STYLE_CUSTOM, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -69,11 +77,12 @@ pub const TITLEBAR_H: f32 = 40.0;
 pub const WIN_CTRL_W: f32 = 46.0;
 pub const WIN_CTRL_H: f32 = 36.0;
 
-pub const SIDEBAR_W: f32 = 204.0;
+pub const SIDEBAR_W: f32 = 224.0;
 pub const SIDEBAR_PAD_X: f32 = 14.0;
-pub const SIDEBAR_INNER_W: f32 = 176.0;
-pub const SIDEBAR_NAV_H: f32 = 40.0;
-pub const SIDEBAR_NAV_GAP: f32 = 6.0;
+pub const SIDEBAR_INNER_W: f32 = 196.0;
+pub const SIDEBAR_NAV_H: f32 = 34.0;
+pub const SIDEBAR_NAV_GAP: f32 = 4.0;
+pub const SIDEBAR_GROUP_GAP: f32 = 12.0;
 
 pub const STAGE_PAD_X: f32 = 28.0;
 pub const STAGE_HEADER_TOP: f32 = 38.0;
@@ -82,8 +91,22 @@ pub const HOME_SEARCH_H: f32 = 44.0;
 pub const HOME_GRID_TOP: f32 = 158.0;
 pub const STAGE_CONTENT_TOP: f32 = 108.0;
 
-pub const HOME_ACTIVE_BAR_H: f32 = 52.0;
+pub const HOME_ACTIVE_BAR_H: f32 = 88.0;
+pub const HOME_ACTIVE_BAR_PHONE_ROW_H: f32 = 44.0;
+pub const HOME_ACTIVE_BAR_NOW_PLAYING_H: f32 = 140.0;
 pub const HOME_ACTIVE_BAR_GAP: f32 = 14.0;
+
+/// Computes the exact height of the Connected Device Hero Card in DIPs.
+pub fn compute_active_hero_height(has_phone_controls: bool, has_now_playing: bool) -> f32 {
+    let mut h = HOME_ACTIVE_BAR_H;
+    if has_phone_controls {
+        h += HOME_ACTIVE_BAR_PHONE_ROW_H;
+    }
+    if has_now_playing {
+        h += HOME_ACTIVE_BAR_NOW_PLAYING_H - HOME_ACTIVE_BAR_H;
+    }
+    h
+}
 pub const GRID_CARD_H: f32 = 174.0;
 pub const GRID_GAP: f32 = 18.0;
 pub const CLIPBOARD_CARD_H: f32 = 86.0;
@@ -92,6 +115,32 @@ pub const REZUME_CARD_H: f32 = 82.0;
 pub const REZUME_CARD_GAP: f32 = 10.0;
 pub const NOTIFICATION_CARD_H: f32 = 108.0;
 pub const NOTIFICATION_CARD_GAP: f32 = 12.0;
+pub const ACTIVITY_FILTER_Y: f32 = 96.0;
+pub const ACTIVITY_SEARCH_H: f32 = 36.0;
+pub const ACTIVITY_LIST_TOP: f32 = 144.0;
+pub const ACTIVITY_ROW_H: f32 = 68.0;
+pub const ACTIVITY_ROW_GAP: f32 = 8.0;
+pub const DROP_BUBBLE_H: f32 = 86.0;
+pub const DROP_BUBBLE_GAP: f32 = 10.0;
+pub const DROP_INPUT_BAR_H: f32 = 52.0;
+pub const SHARE_PAIRING_CARD_H: f32 = 326.0;
+pub const SHARE_WEB_PORTAL_CARD_IDLE_H: f32 = 138.0;
+pub const SHARE_WEB_PORTAL_CARD_ACTIVE_H: f32 = 226.0;
+pub const SHARE_QR_SHARE_CARD_IDLE_H: f32 = 128.0;
+pub const SHARE_QR_SHARE_CARD_ACTIVE_H: f32 = 216.0;
+pub const SHARE_FOOTER_CARD_H: f32 = 64.0;
+pub const SHARE_CARD_GAP: f32 = 14.0;
+pub const PHONE_ACTION_BAR_H: f32 = 42.0;
+pub const PHONE_PHOTO_TILE_H: f32 = 186.0;
+pub const PHONE_PHOTO_GAP: f32 = 14.0;
+pub const PHONE_CONTACT_ROW_H: f32 = 62.0;
+pub const PHONE_CONTACT_ROW_GAP: f32 = 8.0;
+pub const PHONE_SMS_THREAD_ROW_H: f32 = 62.0;
+pub const PHONE_SMS_THREAD_GAP: f32 = 6.0;
+pub const PHONE_SMS_BUBBLE_H: f32 = 78.0;
+pub const PHONE_SMS_BUBBLE_GAP: f32 = 10.0;
+pub const PHONE_SMS_MSG_STRIDE: f32 = PHONE_SMS_BUBBLE_H + PHONE_SMS_BUBBLE_GAP;
+pub const PHONE_SMS_COMPOSER_H: f32 = 48.0;
 
 const TAG_CTA_BANNER_H: f32 = 64.0;
 const TAG_CTA_BANNER_GAP: f32 = 12.0;
@@ -103,7 +152,7 @@ const CLOUD_RESULT_ROW_GAP: f32 = 8.0;
 
 // Settings section vertical metrics
 const SETTINGS_GENERAL_ROW_H: f32 = 48.0;
-const SETTINGS_GENERAL_ROW_COUNT: usize = 7;
+const SETTINGS_GENERAL_ROW_COUNT: usize = 16;
 const SETTINGS_GENERAL_CARD_H: f32 =
     34.0 + (SETTINGS_GENERAL_ROW_COUNT as f32) * SETTINGS_GENERAL_ROW_H + 10.0;
 const SETTINGS_ADV_TOGGLE_Y: f32 = SETTINGS_GENERAL_CARD_H + 14.0;
@@ -114,7 +163,7 @@ const SETTINGS_VIDEO_ROW_COUNT: usize = 16;
 const SETTINGS_VIDEO_CARD_H: f32 = 38.0 + (SETTINGS_VIDEO_ROW_COUNT as f32) * SETTINGS_VIDEO_ROW_H;
 const SETTINGS_NET_CARD_Y: f32 = SETTINGS_VIDEO_CARD_Y + SETTINGS_VIDEO_CARD_H + 14.0;
 const SETTINGS_NET_ROW_H: f32 = 54.0;
-const SETTINGS_NET_BASE_H: f32 = 38.0 + 11.0 * SETTINGS_NET_ROW_H;
+const SETTINGS_NET_BASE_H: f32 = 38.0 + 14.0 * SETTINGS_NET_ROW_H;
 const SETTINGS_GUEST_EXTRA_H: f32 = 64.0;
 const SETTINGS_RESET_GAP_H: f32 = 52.0;
 
@@ -151,24 +200,39 @@ pub const RECT_MODAL_QUICK_REPLY_INPUT: (i32, i32, i32, i32) = (24, 90, 412, 34)
 
 // ── Responsive Layout Geometry Helpers (Single Source of Truth) ───────────────────────────────
 
-/// Extensible sidebar navigation specification (easy to add tabs in Sprints 2–4).
+/// Extensible sidebar navigation specification (7 TwinDesk × Aether Glass tabs in 3 visual groups).
 struct SidebarNavSpec {
     view: NavView,
     label_it: &'static str,
 }
 
-const SIDEBAR_NAV_ITEMS: [SidebarNavSpec; 4] = [
+const SIDEBAR_NAV_ITEMS: [SidebarNavSpec; 7] = [
+    // Group 1: Dispositivi & Activity
     SidebarNavSpec {
         view: NavView::Home,
         label_it: "Dispositivi",
+    },
+    SidebarNavSpec {
+        view: NavView::Activity,
+        label_it: "Activity",
+    },
+    // Group 2: Telefono, Appunti & Drop
+    SidebarNavSpec {
+        view: NavView::Phone,
+        label_it: "Telefono",
     },
     SidebarNavSpec {
         view: NavView::Clipboard,
         label_it: "Appunti",
     },
     SidebarNavSpec {
+        view: NavView::Drop,
+        label_it: "Drop",
+    },
+    // Group 3: Condividi & Impostazioni
+    SidebarNavSpec {
         view: NavView::Share,
-        label_it: "Condividi questo PC",
+        label_it: "Condividi",
     },
     SidebarNavSpec {
         view: NavView::Settings,
@@ -211,6 +275,259 @@ pub fn home_stage_viewport(canvas_w: f32, canvas_h: f32) -> DipRect {
 pub fn clipboard_viewport(canvas_w: f32, canvas_h: f32) -> DipRect {
     let (sx, sw) = stage_content_bounds(canvas_w);
     DipRect::new(sx, STAGE_CONTENT_TOP, sw, (canvas_h - STAGE_CONTENT_TOP - 28.0).max(280.0))
+}
+
+/// Scrollable viewport for `NavView::Activity` feed (`y: 144..canvas_h - 24`).
+pub fn activity_viewport(canvas_w: f32, canvas_h: f32) -> DipRect {
+    let (sx, sw) = stage_content_bounds(canvas_w);
+    DipRect::new(sx, ACTIVITY_LIST_TOP, sw, (canvas_h - ACTIVITY_LIST_TOP - 24.0).max(240.0))
+}
+
+/// Right-aligned Activity search pill on the filter bar (`y: 96..132`).
+pub fn activity_search_box_rect(canvas_w: f32) -> DipRect {
+    let (sx, sw) = stage_content_bounds(canvas_w);
+    let search_w = (sw * 0.34).clamp(170.0, 260.0);
+    DipRect::new(sx + sw - search_w, ACTIVITY_FILTER_Y, search_w, ACTIVITY_SEARCH_H)
+}
+
+/// Inner DIP box for the native Win32 `EDIT` control inside `NavView::Activity` search pill.
+pub fn activity_search_edit_box_dip(canvas_w: f32, has_query: bool) -> (i32, i32, i32, i32) {
+    let s_rc = activity_search_box_rect(canvas_w);
+    let right_pad = if has_query { 30.0 } else { 12.0 };
+    let ex = (s_rc.x + 30.0).round() as i32;
+    let ey = (s_rc.y + (s_rc.h - 22.0) * 0.5).round() as i32;
+    let ew = ((s_rc.w - 30.0 - right_pad).round() as i32).max(80);
+    (ex, ey, ew, 22)
+}
+
+/// Computes maximum vertical scroll offset in DIPs for `NavView::Activity`.
+pub fn compute_activity_max_scroll(item_count: usize, canvas_w: f32, canvas_h: f32) -> f32 {
+    if item_count == 0 {
+        return 0.0;
+    }
+    let cw = if canvas_w > 1.0 { canvas_w } else { DASHBOARD_W as f32 };
+    let ch = if canvas_h > 1.0 { canvas_h } else { DASHBOARD_H as f32 };
+    let total_h = (item_count as f32) * ACTIVITY_ROW_H
+        + (item_count.saturating_sub(1) as f32) * ACTIVITY_ROW_GAP
+        + 8.0;
+    (total_h - activity_viewport(cw, ch).h.max(1.0)).max(0.0)
+}
+
+/// Bottom Drop message composer bar rect inside `NavView::Drop`.
+pub fn drop_input_bar_rect(canvas_w: f32, canvas_h: f32) -> DipRect {
+    let (sx, sw) = stage_content_bounds(canvas_w);
+    let bar_y = (canvas_h - DROP_INPUT_BAR_H - 18.0).max(STAGE_CONTENT_TOP + 120.0);
+    DipRect::new(sx, bar_y, sw, DROP_INPUT_BAR_H)
+}
+
+/// Inner DIP box for the native Win32 `EDIT` control inside `NavView::Drop` composer bar.
+pub fn drop_input_edit_box_dip(canvas_w: f32, canvas_h: f32) -> (i32, i32, i32, i32) {
+    let bar = drop_input_bar_rect(canvas_w, canvas_h);
+    let file_btn_w = 88.0;
+    let send_btn_w = 92.0;
+    let input_x = bar.x + file_btn_w + 14.0;
+    let input_w = (bar.w - file_btn_w - send_btn_w - 36.0).max(120.0);
+    let ex = (input_x + 12.0).round() as i32;
+    let ey = (bar.y + (bar.h - 22.0) * 0.5).round() as i32;
+    let ew = ((input_w - 24.0).round() as i32).max(80);
+    (ex, ey, ew, 22)
+}
+
+/// Scrollable conversation viewport inside `NavView::Drop` (`y: 108..input_bar - 12`).
+pub fn drop_viewport(canvas_w: f32, canvas_h: f32) -> DipRect {
+    let (sx, sw) = stage_content_bounds(canvas_w);
+    let bar = drop_input_bar_rect(canvas_w, canvas_h);
+    DipRect::new(
+        sx,
+        STAGE_CONTENT_TOP,
+        sw,
+        (bar.y - STAGE_CONTENT_TOP - 12.0).max(160.0),
+    )
+}
+
+/// Computes maximum vertical scroll offset in DIPs for `NavView::Drop`.
+pub fn compute_drop_max_scroll(entry_count: usize, canvas_w: f32, canvas_h: f32) -> f32 {
+    if entry_count == 0 {
+        return 0.0;
+    }
+    let cw = if canvas_w > 1.0 { canvas_w } else { DASHBOARD_W as f32 };
+    let ch = if canvas_h > 1.0 { canvas_h } else { DASHBOARD_H as f32 };
+    let total_h = (entry_count as f32) * DROP_BUBBLE_H
+        + (entry_count.saturating_sub(1) as f32) * DROP_BUBBLE_GAP
+        + 10.0;
+    (total_h - drop_viewport(cw, ch).h.max(1.0)).max(0.0)
+}
+
+/// Scrollable viewport for `NavView::Share` stage (`y: 104..canvas_h - 16`).
+pub fn share_viewport(canvas_w: f32, canvas_h: f32) -> DipRect {
+    let (sx, sw) = stage_content_bounds(canvas_w);
+    DipRect::new(sx, 104.0, sw, (canvas_h - 104.0 - 16.0).max(280.0))
+}
+
+/// Computes maximum vertical scroll offset in DIPs for `NavView::Share`.
+pub fn compute_share_max_scroll(
+    qr_share_active: bool,
+    web_portal_active: bool,
+    canvas_w: f32,
+    canvas_h: f32,
+) -> f32 {
+    let cw = if canvas_w > 1.0 { canvas_w } else { DASHBOARD_W as f32 };
+    let ch = if canvas_h > 1.0 { canvas_h } else { DASHBOARD_H as f32 };
+    let web_portal_card_h = if web_portal_active {
+        SHARE_WEB_PORTAL_CARD_ACTIVE_H
+    } else {
+        SHARE_WEB_PORTAL_CARD_IDLE_H
+    };
+    let share_card_h = if qr_share_active {
+        SHARE_QR_SHARE_CARD_ACTIVE_H
+    } else {
+        SHARE_QR_SHARE_CARD_IDLE_H
+    };
+    let total_h = SHARE_PAIRING_CARD_H
+        + SHARE_CARD_GAP
+        + web_portal_card_h
+        + SHARE_CARD_GAP
+        + share_card_h
+        + SHARE_CARD_GAP
+        + SHARE_FOOTER_CARD_H
+        + 10.0;
+    (total_h - share_viewport(cw, ch).h.max(1.0)).max(0.0)
+}
+
+/// Scrollable main content viewport inside `NavView::Phone` (`y: 108..canvas_h - 20`).
+pub fn phone_viewport(canvas_w: f32, canvas_h: f32) -> DipRect {
+    let (sx, sw) = stage_content_bounds(canvas_w);
+    DipRect::new(sx, STAGE_CONTENT_TOP, sw, (canvas_h - STAGE_CONTENT_TOP - 20.0).max(260.0))
+}
+
+/// Split-pane rects `(threads_pane, chat_pane)` for `NavView::Phone` -> `Messaggi`.
+pub fn phone_sms_panes(canvas_w: f32, canvas_h: f32) -> (DipRect, DipRect) {
+    let vp = phone_viewport(canvas_w, canvas_h);
+    let left_w = (vp.w * 0.34).clamp(206.0, 268.0);
+    let gap = 12.0;
+    let right_x = vp.x + left_w + gap;
+    let right_w = (vp.w - left_w - gap).max(240.0);
+    (
+        DipRect::new(vp.x, vp.y, left_w, vp.h),
+        DipRect::new(right_x, vp.y, right_w, vp.h),
+    )
+}
+
+/// Bottom SMS composer bar rect inside the right pane of `NavView::Phone` -> `Messaggi`.
+pub fn phone_sms_composer_bar_rect(canvas_w: f32, canvas_h: f32) -> DipRect {
+    let (_, right) = phone_sms_panes(canvas_w, canvas_h);
+    DipRect::new(
+        right.x + 12.0,
+        right.y + right.h - PHONE_SMS_COMPOSER_H - 12.0,
+        (right.w - 24.0).max(160.0),
+        PHONE_SMS_COMPOSER_H,
+    )
+}
+
+/// Inner DIP box for the native Win32 `EDIT` control inside `NavView::Phone` -> `Messaggi`.
+pub fn phone_sms_edit_box_dip(canvas_w: f32, canvas_h: f32) -> (i32, i32, i32, i32) {
+    let bar = phone_sms_composer_bar_rect(canvas_w, canvas_h);
+    let send_btn_w = 84.0;
+    let input_w = (bar.w - send_btn_w - 26.0).max(100.0);
+    let ex = (bar.x + 12.0).round() as i32;
+    let ey = (bar.y + (bar.h - 22.0) * 0.5).round() as i32;
+    let ew = ((input_w - 10.0).round() as i32).max(80);
+    (ex, ey, ew, 22)
+}
+
+/// Computes maximum vertical scroll offset in DIPs for `NavView::Phone` -> `Foto`.
+pub fn compute_phone_photos_max_scroll(photo_count: usize, canvas_w: f32, canvas_h: f32) -> f32 {
+    if photo_count == 0 {
+        return 0.0;
+    }
+    let cw = if canvas_w > 1.0 { canvas_w } else { DASHBOARD_W as f32 };
+    let ch = if canvas_h > 1.0 { canvas_h } else { DASHBOARD_H as f32 };
+    let vp = phone_viewport(cw, ch);
+    let grid_vp_h = (vp.h - PHONE_ACTION_BAR_H - 12.0).max(120.0);
+    let rows = photo_count.div_ceil(3);
+    let total_h = (rows as f32) * PHONE_PHOTO_TILE_H
+        + (rows.saturating_sub(1) as f32) * PHONE_PHOTO_GAP
+        + 10.0;
+    (total_h - grid_vp_h).max(0.0)
+}
+
+/// Computes maximum vertical scroll offset in DIPs for `NavView::Phone` -> `Contatti`.
+pub fn compute_phone_contacts_max_scroll(
+    contact_count: usize,
+    canvas_w: f32,
+    canvas_h: f32,
+) -> f32 {
+    if contact_count == 0 {
+        return 0.0;
+    }
+    let cw = if canvas_w > 1.0 { canvas_w } else { DASHBOARD_W as f32 };
+    let ch = if canvas_h > 1.0 { canvas_h } else { DASHBOARD_H as f32 };
+    let vp = phone_viewport(cw, ch);
+    let total_h = (contact_count as f32) * PHONE_CONTACT_ROW_H
+        + (contact_count.saturating_sub(1) as f32) * PHONE_CONTACT_ROW_GAP
+        + 10.0;
+    (total_h - vp.h.max(1.0)).max(0.0)
+}
+
+/// Computes maximum vertical scroll offset in DIPs for `NavView::Phone` -> `Messaggi` threads list.
+pub fn compute_phone_sms_threads_max_scroll(
+    thread_count: usize,
+    canvas_w: f32,
+    canvas_h: f32,
+) -> f32 {
+    if thread_count == 0 {
+        return 0.0;
+    }
+    let cw = if canvas_w > 1.0 { canvas_w } else { DASHBOARD_W as f32 };
+    let ch = if canvas_h > 1.0 { canvas_h } else { DASHBOARD_H as f32 };
+    let (left, _) = phone_sms_panes(cw, ch);
+    let list_h = (left.h - 20.0).max(80.0);
+    let total_h = (thread_count as f32) * PHONE_SMS_THREAD_ROW_H
+        + (thread_count.saturating_sub(1) as f32) * PHONE_SMS_THREAD_GAP
+        + 8.0;
+    (total_h - list_h).max(0.0)
+}
+
+/// Shared scrollable viewport for the SMS message bubbles in `NavView::Phone` -> `Messaggi`.
+/// Used by both layout painting and scroll clamping so stride and viewport height never drift.
+pub fn phone_sms_messages_viewport(canvas_w: f32, canvas_h: f32) -> DipRect {
+    let (_, right) = phone_sms_panes(canvas_w, canvas_h);
+    let comp_bar = phone_sms_composer_bar_rect(canvas_w, canvas_h);
+    DipRect::new(
+        right.x + 12.0,
+        right.y + 56.0,
+        (right.w - 24.0).max(160.0),
+        (comp_bar.y - right.y - 66.0).max(60.0),
+    )
+}
+
+/// Computes maximum vertical scroll offset in DIPs for `NavView::Phone` -> `Messaggi` chat messages.
+pub fn compute_phone_sms_messages_max_scroll(
+    msg_count: usize,
+    canvas_w: f32,
+    canvas_h: f32,
+) -> f32 {
+    if msg_count == 0 {
+        return 0.0;
+    }
+    let cw = if canvas_w > 1.0 { canvas_w } else { DASHBOARD_W as f32 };
+    let ch = if canvas_h > 1.0 { canvas_h } else { DASHBOARD_H as f32 };
+    let msgs_vp = phone_sms_messages_viewport(cw, ch);
+    let total_h = (msg_count as f32) * PHONE_SMS_MSG_STRIDE - PHONE_SMS_BUBBLE_GAP + 10.0;
+    (total_h - msgs_vp.h).max(0.0)
+}
+
+/// WCAG 1.4.11 (`>= 3.0:1`) hardened Light Mode sidebar icon stroke RGBs.
+pub(crate) fn sidebar_nav_icon_rgb_light(view: NavView) -> (u8, u8, u8) {
+    match view {
+        NavView::Home => (0x00, 0x66, 0xCC),
+        NavView::Activity => (0x4F, 0x46, 0xE5),
+        NavView::Phone => (0x0E, 0x74, 0x90),
+        NavView::Clipboard => (0x04, 0x78, 0x57),
+        NavView::Drop => (0x7C, 0x3A, 0xED),
+        NavView::Share => (0xB4, 0x53, 0x09),
+        NavView::Settings => (0xE1, 0x1D, 0x48),
+    }
 }
 
 /// Scrollable viewport for `NavView::Settings` stage content (`y: 108..canvas_h - 16`).
@@ -259,46 +576,45 @@ pub fn search_edit_box_dip(canvas_w: f32, has_query: bool) -> (i32, i32, i32, i3
     (ex, ey, ew, eh)
 }
 
-/// Single-source-of-truth geometry for the ultra-slim Navigation-Only Sidebar (`204 DIP`).
+/// Single-source-of-truth geometry for the adaptive Navigation Sidebar (`224 DIP`).
 pub struct SidebarLayout {
     pub icon: DipRect,
     pub brand_title: DipRect,
+    pub portable_pill: DipRect,
     pub status_pill: DipRect,
+    pub active_device_pill: DipRect,
     pub nav_divider_y: f32,
-    pub nav_items: [DipRect; 4],
+    pub group_dividers_y: [f32; 2],
+    pub nav_items: [DipRect; 7],
     pub update_badge: Option<DipRect>,
     pub footer_rect: DipRect,
 }
 
 pub fn compute_sidebar_layout(canvas_h: f32, has_update_badge: bool) -> SidebarLayout {
-    let nav_start_y = 114.0;
-    let nav0 = DipRect::new(SIDEBAR_PAD_X, nav_start_y, SIDEBAR_INNER_W, SIDEBAR_NAV_H);
-    let nav1 = DipRect::new(
-        SIDEBAR_PAD_X,
-        nav0.y + SIDEBAR_NAV_H + SIDEBAR_NAV_GAP,
-        SIDEBAR_INNER_W,
-        SIDEBAR_NAV_H,
-    );
-    let nav2 = DipRect::new(
-        SIDEBAR_PAD_X,
-        nav1.y + SIDEBAR_NAV_H + SIDEBAR_NAV_GAP,
-        SIDEBAR_INNER_W,
-        SIDEBAR_NAV_H,
-    );
-    let nav3 = DipRect::new(
-        SIDEBAR_PAD_X,
-        nav2.y + SIDEBAR_NAV_H + SIDEBAR_NAV_GAP,
-        SIDEBAR_INNER_W,
-        SIDEBAR_NAV_H,
-    );
+    let step = SIDEBAR_NAV_H + SIDEBAR_NAV_GAP;
+    let g1_y = 136.0;
+    let n0 = DipRect::new(SIDEBAR_PAD_X, g1_y, SIDEBAR_INNER_W, SIDEBAR_NAV_H);
+    let n1 = DipRect::new(SIDEBAR_PAD_X, g1_y + step, SIDEBAR_INNER_W, SIDEBAR_NAV_H);
 
-    let footer_rect = DipRect::new(SIDEBAR_PAD_X, canvas_h - 34.0, SIDEBAR_INNER_W, 20.0);
+    let div1_y = n1.y + SIDEBAR_NAV_H + SIDEBAR_GROUP_GAP * 0.5;
+    let g2_y = n1.y + SIDEBAR_NAV_H + SIDEBAR_GROUP_GAP;
+    let n2 = DipRect::new(SIDEBAR_PAD_X, g2_y, SIDEBAR_INNER_W, SIDEBAR_NAV_H);
+    let n3 = DipRect::new(SIDEBAR_PAD_X, g2_y + step, SIDEBAR_INNER_W, SIDEBAR_NAV_H);
+    let n4 = DipRect::new(SIDEBAR_PAD_X, g2_y + step * 2.0, SIDEBAR_INNER_W, SIDEBAR_NAV_H);
+
+    let div2_y = n4.y + SIDEBAR_NAV_H + SIDEBAR_GROUP_GAP * 0.5;
+    let g3_y = n4.y + SIDEBAR_NAV_H + SIDEBAR_GROUP_GAP;
+    let n5 = DipRect::new(SIDEBAR_PAD_X, g3_y, SIDEBAR_INNER_W, SIDEBAR_NAV_H);
+    let n6 = DipRect::new(SIDEBAR_PAD_X, g3_y + step, SIDEBAR_INNER_W, SIDEBAR_NAV_H);
+    let nav_items = [n0, n1, n2, n3, n4, n5, n6];
+
+    let footer_rect = DipRect::new(SIDEBAR_PAD_X, canvas_h - 30.0, SIDEBAR_INNER_W, 20.0);
     let update_badge = if has_update_badge {
         Some(DipRect::new(
             SIDEBAR_PAD_X,
-            footer_rect.y - 44.0,
+            footer_rect.y - 40.0,
             SIDEBAR_INNER_W,
-            34.0,
+            32.0,
         ))
     } else {
         None
@@ -306,10 +622,13 @@ pub fn compute_sidebar_layout(canvas_h: f32, has_update_badge: bool) -> SidebarL
 
     SidebarLayout {
         icon: DipRect::new(16.0, 16.0, 32.0, 32.0),
-        brand_title: DipRect::new(56.0, 16.0, 134.0, 32.0),
-        status_pill: DipRect::new(SIDEBAR_PAD_X, 58.0, SIDEBAR_INNER_W, 30.0),
-        nav_divider_y: 100.0,
-        nav_items: [nav0, nav1, nav2, nav3],
+        brand_title: DipRect::new(56.0, 16.0, 74.0, 32.0),
+        portable_pill: DipRect::new(132.0, 22.0, 76.0, 20.0),
+        status_pill: DipRect::new(SIDEBAR_PAD_X, 54.0, SIDEBAR_INNER_W, 28.0),
+        active_device_pill: DipRect::new(SIDEBAR_PAD_X, 88.0, SIDEBAR_INNER_W, 34.0),
+        nav_divider_y: 129.0,
+        group_dividers_y: [div1_y, div2_y],
+        nav_items,
         update_badge,
         footer_rect,
     }
@@ -443,7 +762,7 @@ fn compute_pending_friend_card_layout(rc: DipRect) -> PendingFriendCardLayout {
 }
 
 fn install_virtual_display_btn_rect(vp_x: f32, vp_w: f32, net_card_y: f32) -> DipRect {
-    let row_y = net_card_y + 34.0 + 10.0 * SETTINGS_NET_ROW_H;
+    let row_y = net_card_y + 34.0 + 13.0 * SETTINGS_NET_ROW_H;
     DipRect::new(vp_x + vp_w - 220.0, row_y + 11.0, 204.0, 32.0)
 }
 
@@ -453,6 +772,8 @@ pub struct HomeScrollMetrics {
     pub canvas_w: f32,
     pub canvas_h: f32,
     pub has_active_session: bool,
+    pub has_phone_controls: bool,
+    pub has_now_playing: bool,
     pub has_universal_cta: bool,
     pub pending_friend_count: usize,
     pub cloud_search_count: usize,
@@ -465,7 +786,8 @@ pub struct HomeScrollMetrics {
 fn home_pre_grid_height(m: HomeScrollMetrics) -> f32 {
     let mut total_h = 0.0_f32;
     if m.has_active_session {
-        total_h += HOME_ACTIVE_BAR_H + HOME_ACTIVE_BAR_GAP;
+        let hero_h = compute_active_hero_height(m.has_phone_controls, m.has_now_playing);
+        total_h += hero_h + HOME_ACTIVE_BAR_GAP;
     }
     if m.has_universal_cta {
         total_h += TAG_CTA_BANNER_H + TAG_CTA_BANNER_GAP;
@@ -839,6 +1161,7 @@ struct NotificationCardLayout {
     content_w: f32,
     title_rc: DipRect,
     body_rc: DipRect,
+    mute_btn: DipRect,
     reply_btn: DipRect,
     dismiss_btn: DipRect,
 }
@@ -857,8 +1180,12 @@ fn compute_notification_card_layout(card_rc: DipRect) -> NotificationCardLayout 
     right_cursor -= gap + reply_w;
     let reply_btn = DipRect::new(right_cursor, btn_y, reply_w, btn_h);
 
+    let mute_w = 78.0;
+    right_cursor -= gap + mute_w;
+    let mute_btn = DipRect::new(right_cursor, btn_y, mute_w, btn_h);
+
     let content_x = card_rc.x + 18.0;
-    let content_w = (right_cursor - content_x - 14.0).max(160.0);
+    let content_w = (right_cursor - content_x - 14.0).max(120.0);
     let title_rc = DipRect::new(content_x, card_rc.y + 40.0, content_w, 22.0);
     let body_rc = DipRect::new(content_x, card_rc.y + 64.0, content_w, 34.0);
     NotificationCardLayout {
@@ -866,6 +1193,7 @@ fn compute_notification_card_layout(card_rc: DipRect) -> NotificationCardLayout 
         content_w,
         title_rc,
         body_rc,
+        mute_btn,
         reply_btn,
         dismiss_btn,
     }
@@ -961,13 +1289,9 @@ fn lerp_color(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
     }
 }
 
-// Continuous Aether Glass background (`#151518`) & soft radial accents (`#0A84FF` 14% / `#5E5CE6` 11%)
+// Continuous Aether Glass background (`#151518`)
 const C_AETHER_BASE_OPAQUE: D2D1_COLOR_F = rgb(0x15, 0x15, 0x18);
 const C_AETHER_BASE_GLASS: D2D1_COLOR_F = rgba(0x15, 0x15, 0x18, 0.88);
-const C_GLOW_BLUE_INNER: D2D1_COLOR_F = rgba(0x0A, 0x84, 0xFF, 0.14);
-const C_GLOW_BLUE_OUTER: D2D1_COLOR_F = rgba(0x0A, 0x84, 0xFF, 0.0);
-const C_GLOW_INDIGO_INNER: D2D1_COLOR_F = rgba(0x5E, 0x5C, 0xE6, 0.11);
-const C_GLOW_INDIGO_OUTER: D2D1_COLOR_F = rgba(0x5E, 0x5C, 0xE6, 0.0);
 
 const C_HAIRLINE: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.07);
 const C_ROW_DIVIDER: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.06);
@@ -977,8 +1301,6 @@ const C_TILE_REST: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.06);
 const C_TILE_HOVER: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.095);
 const C_TILE_BORDER: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.08);
 const C_TILE_BORDER_HOVER: D2D1_COLOR_F = rgba(0xFF, 0xFF, 0xFF, 0.14);
-const C_TILE_SELECTED: D2D1_COLOR_F = rgba(0x0A, 0x84, 0xFF, 0.18);
-const C_TILE_SELECTED_BORDER: D2D1_COLOR_F = rgba(0x6E, 0xB5, 0xFF, 0.34);
 
 // Stage Aether Glass cards (`rgba(235, 242, 255, 0.062)`)
 const C_STAGE_CARD_FILL: D2D1_COLOR_F = rgba(0xEB, 0xF2, 0xFF, 0.062);
@@ -994,13 +1316,7 @@ const C_TRACK_RECESSED: D2D1_COLOR_F = rgba(0x00, 0x00, 0x00, 0.28);
 // Accents & semantic tones
 const C_BLUE_VIVID: D2D1_COLOR_F = rgb(0x0A, 0x84, 0xFF);
 const C_INDIGO: D2D1_COLOR_F = rgb(0x5E, 0x5C, 0xE6);
-const C_ACCENT_PILL: D2D1_COLOR_F = rgb(0x6E, 0xB5, 0xFF);
-const C_ACCENT_PILL_HOVER: D2D1_COLOR_F = rgb(0x88, 0xC4, 0xFF);
-const C_ACCENT_PILL_PRESS: D2D1_COLOR_F = rgb(0x54, 0x9F, 0xF0);
 const C_ACCENT_INK: D2D1_COLOR_F = rgb(0x10, 0x11, 0x14);
-const C_ACCENT_BG: D2D1_COLOR_F = rgba(0x0A, 0x84, 0xFF, 0.14);
-const C_ACCENT_BG_HOVER: D2D1_COLOR_F = rgba(0x0A, 0x84, 0xFF, 0.22);
-const C_ACCENT_BORDER: D2D1_COLOR_F = rgba(0x0A, 0x84, 0xFF, 0.42);
 
 const C_GREEN: D2D1_COLOR_F = rgb(0x32, 0xD7, 0x4B);
 const C_GREEN_LIGHT: D2D1_COLOR_F = rgb(0x7A, 0xF0, 0x8A);
@@ -1035,6 +1351,353 @@ const C_TEXT_MUTED: D2D1_COLOR_F = rgb(0x8E, 0x8E, 0x93);
 
 const C_WHITE: D2D1_COLOR_F = rgb(0xFF, 0xFF, 0xFF);
 const C_BLACK: D2D1_COLOR_F = rgb(0x00, 0x00, 0x00);
+
+/// Dynamic Aether Glass / Simple theme palette computed from `(UiThemeMode, UiStyleMode, UiAccentColor, system_is_light)`.
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePalette {
+    pub is_light: bool,
+    pub is_glass: bool,
+    pub canvas_opaque: D2D1_COLOR_F,
+    pub canvas_glass: D2D1_COLOR_F,
+    pub bloom_primary_inner: D2D1_COLOR_F,
+    pub bloom_primary_outer: D2D1_COLOR_F,
+    pub bloom_secondary_inner: D2D1_COLOR_F,
+    pub bloom_secondary_outer: D2D1_COLOR_F,
+    pub hairline: D2D1_COLOR_F,
+    pub row_divider: D2D1_COLOR_F,
+    pub tile_rest: D2D1_COLOR_F,
+    pub tile_hover: D2D1_COLOR_F,
+    pub tile_press: D2D1_COLOR_F,
+    pub tile_border: D2D1_COLOR_F,
+    pub tile_border_hover: D2D1_COLOR_F,
+    pub tile_selected: D2D1_COLOR_F,
+    pub tile_selected_border: D2D1_COLOR_F,
+    pub card_fill: D2D1_COLOR_F,
+    pub card_hover: D2D1_COLOR_F,
+    pub card_border: D2D1_COLOR_F,
+    pub card_shadow: D2D1_COLOR_F,
+    pub input_bg: D2D1_COLOR_F,
+    pub input_border: D2D1_COLOR_F,
+    pub track_recessed: D2D1_COLOR_F,
+    pub accent: D2D1_COLOR_F,
+    pub accent_hover: D2D1_COLOR_F,
+    pub accent_press: D2D1_COLOR_F,
+    pub accent_vivid: D2D1_COLOR_F,
+    pub accent_ink: D2D1_COLOR_F,
+    pub accent_bg: D2D1_COLOR_F,
+    pub accent_bg_hover: D2D1_COLOR_F,
+    pub accent_border: D2D1_COLOR_F,
+    pub text_primary: D2D1_COLOR_F,
+    pub text_secondary: D2D1_COLOR_F,
+    pub text_muted: D2D1_COLOR_F,
+    pub nav_inactive_text: D2D1_COLOR_F,
+    pub green_text: D2D1_COLOR_F,
+    pub green_bg: D2D1_COLOR_F,
+    pub green_border: D2D1_COLOR_F,
+    pub red_text: D2D1_COLOR_F,
+    pub red_bg: D2D1_COLOR_F,
+    pub red_bg_hover: D2D1_COLOR_F,
+    pub red_bg_press: D2D1_COLOR_F,
+    pub red_border: D2D1_COLOR_F,
+    pub amber_text: D2D1_COLOR_F,
+    pub amber_bg: D2D1_COLOR_F,
+    pub amber_bg_hover: D2D1_COLOR_F,
+    pub amber_bg_press: D2D1_COLOR_F,
+    pub amber_border: D2D1_COLOR_F,
+    pub amber_vivid: D2D1_COLOR_F,
+    pub hero_bg: D2D1_COLOR_F,
+    pub modal_fill: D2D1_COLOR_F,
+    pub bubble_self_bg: D2D1_COLOR_F,
+    pub bubble_self_border: D2D1_COLOR_F,
+    pub bubble_peer_bg: D2D1_COLOR_F,
+    pub bubble_peer_border: D2D1_COLOR_F,
+}
+
+impl Default for ThemePalette {
+    fn default() -> Self {
+        Self::from_settings(UiThemeMode::Dark, UiStyleMode::Glass, UiAccentColor::Sky, false)
+    }
+}
+
+impl ThemePalette {
+    pub fn from_settings(
+        theme: UiThemeMode,
+        style: UiStyleMode,
+        accent_kind: UiAccentColor,
+        system_is_light: bool,
+    ) -> Self {
+        let is_light = match theme {
+            UiThemeMode::Dark => false,
+            UiThemeMode::Light => true,
+            UiThemeMode::System => system_is_light,
+        };
+        let is_glass = style == UiStyleMode::Glass;
+
+        // (dark_pill_rgb, light_cta_rgb, vivid_bloom_rgb, secondary_bloom_rgb)
+        let (dark_rgb, light_rgb, vivid_rgb, sec_rgb) = match accent_kind {
+            UiAccentColor::Sky => (
+                (0x6Eu8, 0xB5u8, 0xFFu8),
+                (0x00u8, 0x66u8, 0xCCu8),
+                (0x0Au8, 0x84u8, 0xFFu8),
+                (0x5Eu8, 0x5Cu8, 0xE6u8),
+            ),
+            UiAccentColor::Indigo => (
+                (0x81, 0x8C, 0xF8),
+                (0x4F, 0x46, 0xE5),
+                (0x5E, 0x5C, 0xE6),
+                (0x0A, 0x84, 0xFF),
+            ),
+            UiAccentColor::Emerald => (
+                (0x34, 0xD3, 0x99),
+                (0x04, 0x78, 0x57),
+                (0x10, 0xB9, 0x81),
+                (0x0A, 0x84, 0xFF),
+            ),
+            UiAccentColor::Amber => (
+                (0xFB, 0xBF, 0x24),
+                (0xB4, 0x53, 0x09),
+                (0xF5, 0x9E, 0x0B),
+                (0xF4, 0x3F, 0x5E),
+            ),
+            UiAccentColor::Rose => (
+                (0xFB, 0x71, 0x85),
+                (0xE1, 0x1D, 0x48),
+                (0xF4, 0x3F, 0x5E),
+                (0x8B, 0x5C, 0xF6),
+            ),
+            UiAccentColor::Violet => (
+                (0xA7, 0x8B, 0xFA),
+                (0x7C, 0x3A, 0xED),
+                (0x8B, 0x5C, 0xF6),
+                (0x0A, 0x84, 0xFF),
+            ),
+        };
+
+        let (ar, ag, ab) = if is_light { light_rgb } else { dark_rgb };
+        let (vr, vg, vb) = vivid_rgb;
+        let (sr, sg, sb) = sec_rgb;
+
+        let accent = rgb(ar, ag, ab);
+        let accent_hover = if is_light {
+            rgb(
+                ar.saturating_sub(14),
+                ag.saturating_sub(14),
+                ab.saturating_sub(14),
+            )
+        } else {
+            rgb(
+                ar.saturating_add(22),
+                ag.saturating_add(18),
+                ab.saturating_add(14),
+            )
+        };
+        let accent_press = if is_light {
+            rgb(
+                ar.saturating_sub(28),
+                ag.saturating_sub(28),
+                ab.saturating_sub(28),
+            )
+        } else {
+            rgb(
+                ar.saturating_sub(22),
+                ag.saturating_sub(20),
+                ab.saturating_sub(16),
+            )
+        };
+        let accent_vivid = rgb(vr, vg, vb);
+        let accent_ink = if is_light { C_WHITE } else { C_ACCENT_INK };
+
+        if is_light {
+            Self {
+                is_light: true,
+                is_glass,
+                canvas_opaque: if is_glass {
+                    rgb(0xF3, 0xF5, 0xFA)
+                } else {
+                    rgb(0xF2, 0xF4, 0xF8)
+                },
+                canvas_glass: if is_glass {
+                    rgba(0xF3, 0xF5, 0xFA, 0.90)
+                } else {
+                    rgb(0xF2, 0xF4, 0xF8)
+                },
+                bloom_primary_inner: rgba(vr, vg, vb, 0.095),
+                bloom_primary_outer: rgba(vr, vg, vb, 0.0),
+                bloom_secondary_inner: rgba(sr, sg, sb, 0.075),
+                bloom_secondary_outer: rgba(sr, sg, sb, 0.0),
+                hairline: rgba(0x11, 0x13, 0x18, 0.09),
+                row_divider: rgba(0x11, 0x13, 0x18, 0.08),
+                tile_rest: rgba(0x11, 0x13, 0x18, 0.045),
+                tile_hover: rgba(0x11, 0x13, 0x18, 0.085),
+                tile_press: rgba(0x11, 0x13, 0x18, 0.12),
+                tile_border: rgba(0x11, 0x13, 0x18, 0.10),
+                tile_border_hover: rgba(0x11, 0x13, 0x18, 0.18),
+                tile_selected: rgba(vr, vg, vb, 0.14),
+                tile_selected_border: rgba(ar, ag, ab, 0.38),
+                card_fill: if is_glass {
+                    rgba(0xFF, 0xFF, 0xFF, 0.82)
+                } else {
+                    rgb(0xFF, 0xFF, 0xFF)
+                },
+                card_hover: if is_glass {
+                    rgba(0xFF, 0xFF, 0xFF, 0.94)
+                } else {
+                    rgb(0xF8, 0xFA, 0xFC)
+                },
+                card_border: rgba(0x11, 0x13, 0x18, if is_glass { 0.10 } else { 0.12 }),
+                card_shadow: rgba(0x11, 0x13, 0x18, if is_glass { 0.06 } else { 0.04 }),
+                input_bg: rgb(0xFF, 0xFF, 0xFF),
+                input_border: rgba(0x11, 0x13, 0x18, 0.16),
+                track_recessed: rgba(0x11, 0x13, 0x18, 0.065),
+                accent,
+                accent_hover,
+                accent_press,
+                accent_vivid,
+                accent_ink,
+                accent_bg: rgba(vr, vg, vb, 0.12),
+                accent_bg_hover: rgba(vr, vg, vb, 0.20),
+                accent_border: rgba(ar, ag, ab, 0.40),
+                text_primary: rgb(0x11, 0x13, 0x18),
+                text_secondary: rgb(0x52, 0x5A, 0x68),
+                text_muted: rgb(0x5E, 0x67, 0x75),
+                nav_inactive_text: rgb(0x3D, 0x45, 0x54),
+                green_text: rgb(0x15, 0x80, 0x3D),
+                green_bg: rgba(0x16, 0xA3, 0x4A, 0.12),
+                green_border: rgba(0x16, 0xA3, 0x4A, 0.36),
+                red_text: rgb(0xC8, 0x1E, 0x1E),
+                red_bg: rgba(0xDC, 0x26, 0x26, 0.10),
+                red_bg_hover: rgba(0xDC, 0x26, 0x26, 0.18),
+                red_bg_press: rgba(0xDC, 0x26, 0x26, 0.24),
+                red_border: rgba(0xDC, 0x26, 0x26, 0.38),
+                amber_text: rgb(0xB4, 0x53, 0x09),
+                amber_bg: rgba(0xD9, 0x77, 0x06, 0.12),
+                amber_bg_hover: rgba(0xD9, 0x77, 0x06, 0.20),
+                amber_bg_press: rgba(0xD9, 0x77, 0x06, 0.08),
+                amber_border: rgba(0xD9, 0x77, 0x06, 0.40),
+                amber_vivid: rgb(0xD9, 0x77, 0x06),
+                hero_bg: if is_glass {
+                    rgba(0xEC, 0xFD, 0xF5, 0.88)
+                } else {
+                    rgb(0xEC, 0xFD, 0xF5)
+                },
+                modal_fill: rgb(0xFF, 0xFF, 0xFF),
+                bubble_self_bg: rgba(vr, vg, vb, 0.14),
+                bubble_self_border: rgba(ar, ag, ab, 0.34),
+                bubble_peer_bg: if is_glass {
+                    rgba(0xFF, 0xFF, 0xFF, 0.86)
+                } else {
+                    rgb(0xFF, 0xFF, 0xFF)
+                },
+                bubble_peer_border: rgba(0x11, 0x13, 0x18, 0.10),
+            }
+        } else {
+            Self {
+                is_light: false,
+                is_glass,
+                canvas_opaque: if is_glass {
+                    C_AETHER_BASE_OPAQUE
+                } else {
+                    rgb(0x14, 0x15, 0x19)
+                },
+                canvas_glass: if is_glass {
+                    C_AETHER_BASE_GLASS
+                } else {
+                    rgb(0x14, 0x15, 0x19)
+                },
+                bloom_primary_inner: rgba(vr, vg, vb, 0.14),
+                bloom_primary_outer: rgba(vr, vg, vb, 0.0),
+                bloom_secondary_inner: rgba(sr, sg, sb, 0.11),
+                bloom_secondary_outer: rgba(sr, sg, sb, 0.0),
+                hairline: C_HAIRLINE,
+                row_divider: C_ROW_DIVIDER,
+                tile_rest: C_TILE_REST,
+                tile_hover: C_TILE_HOVER,
+                tile_press: rgba(0xFF, 0xFF, 0xFF, 0.13),
+                tile_border: C_TILE_BORDER,
+                tile_border_hover: C_TILE_BORDER_HOVER,
+                tile_selected: rgba(vr, vg, vb, 0.18),
+                tile_selected_border: rgba(ar, ag, ab, 0.38),
+                card_fill: if is_glass {
+                    C_STAGE_CARD_FILL
+                } else {
+                    rgb(0x1D, 0x1F, 0x25)
+                },
+                card_hover: if is_glass {
+                    C_STAGE_CARD_HOVER
+                } else {
+                    rgb(0x24, 0x27, 0x2F)
+                },
+                card_border: if is_glass {
+                    C_STAGE_CARD_BORDER
+                } else {
+                    rgba(0xFF, 0xFF, 0xFF, 0.11)
+                },
+                card_shadow: C_STAGE_CARD_SHADOW,
+                input_bg: C_INPUT_BG,
+                input_border: C_INPUT_BORDER,
+                track_recessed: C_TRACK_RECESSED,
+                accent,
+                accent_hover,
+                accent_press,
+                accent_vivid,
+                accent_ink,
+                accent_bg: rgba(vr, vg, vb, 0.15),
+                accent_bg_hover: rgba(vr, vg, vb, 0.24),
+                accent_border: rgba(ar, ag, ab, 0.42),
+                text_primary: C_TEXT_PRIMARY,
+                text_secondary: C_TEXT_SECONDARY,
+                text_muted: C_TEXT_MUTED,
+                nav_inactive_text: rgba(0xC7, 0xC7, 0xCC, 1.0),
+                green_text: C_GREEN_LIGHT,
+                green_bg: C_GREEN_BG,
+                green_border: C_GREEN_BORDER,
+                red_text: C_RED_SOFT_TEXT,
+                red_bg: C_RED_SOFT_BG,
+                red_bg_hover: C_RED_SOFT_BG_HOVER,
+                red_bg_press: rgba(0xFF, 0x45, 0x3A, 0.30),
+                red_border: C_RED_SOFT_BORDER,
+                amber_text: C_AMBER,
+                amber_bg: C_AMBER_BG,
+                amber_bg_hover: C_AMBER_BG_HOVER,
+                amber_bg_press: C_AMBER_BG_PRESS,
+                amber_border: C_AMBER_BORDER,
+                amber_vivid: C_AMBER_WARM,
+                hero_bg: if is_glass {
+                    rgba(0x16, 0x2B, 0x22, 0.78)
+                } else {
+                    rgb(0x18, 0x29, 0x22)
+                },
+                modal_fill: rgba(0x1C, 0x1D, 0x24, 0.94),
+                bubble_self_bg: rgba(vr, vg, vb, 0.19),
+                bubble_self_border: rgba(ar, ag, ab, 0.42),
+                bubble_peer_bg: if is_glass {
+                    C_STAGE_CARD_FILL
+                } else {
+                    rgb(0x1D, 0x1F, 0x25)
+                },
+                bubble_peer_border: C_STAGE_CARD_BORDER,
+            }
+        }
+    }
+
+    /// Converts the theme-resolved `accent` (`D2D1_COLOR_F`, Light or Dark) into `0xRRGGBB`.
+    pub fn accent_rgb_u32(&self) -> u32 {
+        let r = (self.accent.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let g = (self.accent.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let b = (self.accent.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+        (r << 16) | (g << 8) | b
+    }
+
+    /// Returns the crisp swatch RGB color for an accent option circle in Settings.
+    pub const fn accent_swatch_color(accent: UiAccentColor) -> D2D1_COLOR_F {
+        let hex = accent.hex_rgb();
+        rgb(
+            ((hex >> 16) & 0xFF) as u8,
+            ((hex >> 8) & 0xFF) as u8,
+            (hex & 0xFF) as u8,
+        )
+    }
+}
 
 // ── 60 FPS Micro-Animations (Strict Quiet-When-Idle + Connected P2P Pulse) ────────────────────
 
@@ -1305,9 +1968,42 @@ impl UiAnimState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavView {
     Home,
+    Activity,
+    Phone,
     Clipboard,
+    Drop,
     Share,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PhoneSubTab {
+    #[default]
+    Photos,
+    Messages,
+    Contacts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActivityFilter {
+    #[default]
+    All,
+    Clipboard,
+    Notification,
+    File,
+    Drop,
+}
+
+impl ActivityFilter {
+    pub fn to_kind(self) -> Option<ActivityKind> {
+        match self {
+            Self::All => None,
+            Self::Clipboard => Some(ActivityKind::Clipboard),
+            Self::Notification => Some(ActivityKind::Notification),
+            Self::File => Some(ActivityKind::File),
+            Self::Drop => Some(ActivityKind::Drop),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1324,6 +2020,7 @@ pub enum DashboardHit {
     WindowClose,
     NavSelect(NavView),
     NavClipboard,
+    SidebarActiveDevice,
     ClipboardSubTabClipboard,
     ClipboardSubTabNotifications,
     RenameThisPc,
@@ -1332,10 +2029,47 @@ pub enum DashboardHit {
     QrCopyTag,
     QrCopyCode,
     QrCopyLink,
+    QrSharePickFile,
+    QrShareClipboard,
+    QrShareCopyUrl,
+    QrShareStop,
+    WebPortalToggle,
+    WebPortalCopyLink,
+    WebPortalCopyCode,
+    PhoneSubTabSelect(PhoneSubTab),
+    PhoneRefresh,
+    PhoneBackupNewPhotos,
+    PhoneTakeRemotePhoto,
+    PhoneScanDocument,
+    PhoneSavePhoto(usize),
+    PhoneSelectSmsThread(usize),
+    PhoneSmsCopyMessage(usize),
+    PhoneSmsFocusInput,
+    PhoneSmsSend,
+    PhoneDialContact(usize),
     ModalBackdropConsume,
     KickActiveClient,
+    ActiveHeroSendFiles,
+    ActiveHeroOpenDrop,
+    PhoneQuickRing,
+    PhoneQuickDnd,
+    PhoneQuickTorch,
+    PhoneQuickRingerCycle,
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
     FocusSearch,
     ClearSearch,
+    ActivityFilterSelect(ActivityFilter),
+    ActivityFocusSearch,
+    ActivityClearSearch,
+    ActivityCopyItem(usize),
+    DropFocusInput,
+    DropAttachFile,
+    DropSend,
+    DropCopyEntry(usize),
+    DropOpenLink(usize),
+    DropClearAll,
     EmptyFindFriend,
     ConnectUniversalInput,
     SearchAddByTag,
@@ -1361,14 +2095,24 @@ pub enum DashboardHit {
     CopyRezumeItem(usize),
     ReplyNotification(usize),
     DismissNotification(usize),
+    MuteNotificationApp(usize),
     CheckOrApplyUpdate,
     InstallOrElevateService,
     ToggleAdvancedSettings,
     // Settings — General
     SettingLanguage(crate::i18n::UiLanguage),
+    SettingUiTheme(UiThemeMode),
+    SettingUiStyle(UiStyleMode),
+    SettingUiAccent(UiAccentColor),
     SettingAutoStartWindows(bool),
     SettingCloseToTray(bool),
     SettingHostAudio(bool),
+    SettingAutoOtpCopy(bool),
+    SettingCallPauseMedia(bool),
+    SettingBatteryAlerts(bool),
+    SettingFollowPhoneDnd(bool),
+    SettingExplorerContextMenu(bool),
+    SettingNotchieEnabled(bool),
     // Settings — Advanced (Video & Performance)
     QualityProfile(usize), // 0 = Fluido (720p), 1 = Bilanciato (1080p), 2 = Nitido (1440p)
     CodecSelect(usize),    // 0 = H.264, 1 = HEVC, 2 = AV1
@@ -1398,6 +2142,9 @@ pub enum DashboardHit {
     ConfigureGitHubToken,
     CycleKvmEdge,
     CycleKvmTarget,
+    SettingKvmResistanceMs(u16),
+    SettingKvmArrivalGuardMs(u16),
+    SettingKvmJumpHotkey(bool),
     CycleHostMaxClients,
     ConfigureRelayServer,
     InstallVirtualDisplay,
@@ -1672,6 +2419,142 @@ pub struct BridgedNotificationVm {
     pub title: String,
     pub body: String,
     pub time_label: String,
+    pub is_app_muted: bool,
+}
+
+/// Compact TwinDesk-style phone quick controls rendered inside the Connected Device Hero Card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoneQuickStateVm {
+    pub ringing: bool,
+    pub dnd_enabled: bool,
+    pub torch_on: bool,
+    pub ringer_mode: AetherRingerMode,
+    pub storage_label: Option<String>,
+    pub call_active: bool,
+}
+
+/// Compact Now Playing media info displayed inside the Connected Device Hero Strip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NowPlayingVm {
+    pub title: String,
+    pub artist: String,
+    pub is_playing: bool,
+}
+
+/// Single row rendered in the unified `NavView::Activity` feed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityItemVm {
+    pub index: usize,
+    pub kind: ActivityKind,
+    pub title: String,
+    pub subtitle: String,
+    pub source_device: String,
+    pub time_label: String,
+    pub has_copy: bool,
+}
+
+/// Single Drop bubble rendered inside `NavView::Drop`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropMessageVm {
+    pub index: usize,
+    pub sender_device: String,
+    pub target_label: Option<String>,
+    pub kind: AetherDropKind,
+    pub text: String,
+    pub file_name: Option<String>,
+    pub file_size_label: Option<String>,
+    pub time_label: String,
+    pub from_self: bool,
+    pub is_safe_url: bool,
+}
+
+/// Zero-install LAN QR Share card state inside `NavView::Share`.
+#[derive(Debug, Clone, Default)]
+pub struct QrShareSessionVm {
+    pub active: bool,
+    pub title: String,
+    pub url: String,
+    pub qr_code: Option<QrCode>,
+    pub status_label: String,
+    pub is_file: bool,
+}
+
+/// Velox Web zero-install LAN browser portal card state inside `NavView::Share`.
+#[derive(Debug, Clone, Default)]
+pub struct WebPortalSessionVm {
+    pub active: bool,
+    pub starting: bool,
+    pub base_url: String,
+    pub pair_code_display: String,
+    pub qr_code: Option<QrCode>,
+    pub connected_clients: u32,
+    pub status_label: String,
+    pub error: Option<String>,
+}
+
+/// Single photo tile rendered inside `NavView::Phone` -> `Foto`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhonePhotoTileVm {
+    pub photo_id: String,
+    pub file_name: String,
+    pub album: String,
+    pub size_label: String,
+    pub thumb_path: Option<PathBuf>,
+    pub saved: bool,
+}
+
+/// Single SMS message bubble rendered inside `NavView::Phone` -> `Messaggi`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoneSmsMessageVm {
+    pub id: String,
+    pub body: String,
+    pub incoming: bool,
+    pub time_label: String,
+}
+
+/// Single SMS conversation thread rendered inside `NavView::Phone` -> `Messaggi`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoneSmsThreadVm {
+    pub thread_id: String,
+    pub address: String,
+    pub display_name: String,
+    pub snippet: String,
+    pub unread_count: u16,
+    pub time_label: String,
+    pub messages: Vec<PhoneSmsMessageVm>,
+}
+
+/// Single phone contact entry rendered inside `NavView::Phone` -> `Contatti`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoneContactVm {
+    pub contact_id: String,
+    pub display_name: String,
+    pub phone_number: String,
+}
+
+/// Full view model for `NavView::Phone` (`Foto` | `Messaggi` | `Contatti`).
+#[derive(Debug, Clone, Default)]
+pub struct PhoneStageVm {
+    pub connected: bool,
+    pub device_name: String,
+    pub sub_tab: PhoneSubTab,
+    pub photos: Vec<PhonePhotoTileVm>,
+    pub photos_total_count: u32,
+    pub photos_permission_missing: bool,
+    pub backup_in_progress: bool,
+    pub sms_threads: Vec<PhoneSmsThreadVm>,
+    pub sms_permission_missing: bool,
+    pub selected_thread_id: Option<String>,
+    pub sms_composer_text: String,
+    pub sms_composer_focused: bool,
+    pub contacts: Vec<PhoneContactVm>,
+    pub contacts_permission_missing: bool,
+    pub photos_scroll_y: f32,
+    pub sms_threads_scroll_y: f32,
+    pub sms_messages_scroll_y: f32,
+    pub contacts_scroll_y: f32,
+    pub feedback: String,
+    pub feedback_is_err: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1722,12 +2605,22 @@ pub struct DashboardRenderVm {
     pub canvas_w: f32,
     pub canvas_h: f32,
     pub is_maximized: bool,
+    pub theme: ThemePalette,
     pub active_view: NavView,
+    pub portable_mode: bool,
     pub version_tag: String,
     pub device_name: String,
     pub accepting_connections: bool,
     pub active_client_name: Option<String>,
     pub active_session_rtt_ms: Option<u32>,
+    pub active_device_battery_pct: Option<u8>,
+    pub active_device_charging: bool,
+    pub active_device_network_badge: Option<String>,
+    pub active_device_icon: DeviceIconKind,
+    pub phone_quick_state: Option<PhoneQuickStateVm>,
+    pub now_playing: Option<NowPlayingVm>,
+    pub drag_hover_card_index: Option<usize>,
+    pub unread_drop_count: usize,
     pub search_query: String,
     pub search_focused: bool,
     pub universal_connect_cta: Option<UniversalConnectCtaVm>,
@@ -1740,6 +2633,10 @@ pub struct DashboardRenderVm {
     pub qr_access_code: String,
     pub qr_feedback: String,
     pub qr_feedback_is_err: bool,
+    pub qr_share: QrShareSessionVm,
+    pub web_portal: WebPortalSessionVm,
+    pub phone: PhoneStageVm,
+    pub share_scroll_y: f32,
     pub pending_approval: Option<PendingApprovalVm>,
     pub header_update_label: Option<String>,
     pub header_update_clickable: bool,
@@ -1754,6 +2651,13 @@ pub struct DashboardRenderVm {
     pub grid_scroll_y: f32,
     pub home_feedback: String,
     pub home_feedback_is_err: bool,
+    pub activity_filter: ActivityFilter,
+    pub activity_query: String,
+    pub activity_search_focused: bool,
+    pub activity_items: Vec<ActivityItemVm>,
+    pub activity_scroll_y: f32,
+    pub activity_feedback: String,
+    pub activity_feedback_is_err: bool,
     pub clipboard_sub_tab: ClipboardSubTab,
     pub clipboard_entries: Vec<ClipboardEntryVm>,
     pub rezume_items: Vec<RezumeItemVm>,
@@ -1762,11 +2666,18 @@ pub struct DashboardRenderVm {
     pub notifications_scroll_y: f32,
     pub clipboard_feedback: String,
     pub clipboard_feedback_is_err: bool,
+    pub drop_entries: Vec<DropMessageVm>,
+    pub drop_input_text: String,
+    pub drop_input_focused: bool,
+    pub drop_scroll_y: f32,
+    pub drop_feedback: String,
+    pub drop_feedback_is_err: bool,
     pub show_advanced_settings: bool,
     pub settings_scroll_y: f32,
     pub selected_quality: usize, // 0 = Fluido, 1 = Bilanciato, 2 = Nitido
     pub selected_codec: usize,   // 0 = H.264, 1 = HEVC, 2 = AV1
     pub settings: VeloxSettings,
+    pub explorer_context_menu_installed: bool,
     pub settings_feedback: String,
     pub settings_feedback_is_err: bool,
     pub user_tag_display: String,
@@ -2366,6 +3277,102 @@ pub(crate) fn titlebar_opaque_row_count(dpi: u32, height_px: i32) -> i32 {
     rows.clamp(1, height_px)
 }
 
+unsafe fn decode_jpeg_thumb_to_d2d_bitmap(
+    rt: &ID2D1DCRenderTarget,
+    path: &Path,
+) -> Option<ID2D1Bitmap> {
+    use std::io::Read as _;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource,
+        IWICImagingFactory, IWICPalette, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+        WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, IStream, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+
+    const MAX_THUMB_FILE_BYTES: usize = 64 * 1024;
+    const MAX_THUMB_DIM: u32 = 1024;
+
+    if velox_core::file_sync::ensure_no_reparse_in_path_chain(path).is_err() {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_THUMB_FILE_BYTES as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take((MAX_THUMB_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() < 4 || bytes.len() > MAX_THUMB_FILE_BYTES {
+        return None;
+    }
+
+    struct ComStaGuard(bool);
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let _com = ComStaGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
+    let factory: IWICImagingFactory =
+        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+    let stream = factory.CreateStream().ok()?;
+    stream.InitializeFromMemory(&bytes).ok()?;
+    let istream: IStream = stream.cast().ok()?;
+    let decoder = factory
+        .CreateDecoderFromStream(&istream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+        .ok()?;
+    let frame = decoder.GetFrame(0).ok()?;
+    let mut w = 0u32;
+    let mut h = 0u32;
+    frame.GetSize(&mut w, &mut h).ok()?;
+    if w == 0 || h == 0 || w > MAX_THUMB_DIM || h > MAX_THUMB_DIM {
+        return None;
+    }
+    let converter = factory.CreateFormatConverter().ok()?;
+    let src: IWICBitmapSource = frame.cast().ok()?;
+    converter
+        .Initialize(
+            &src,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None::<&IWICPalette>,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .ok()?;
+
+    let stride = w.checked_mul(4)?;
+    let total = (stride as usize).checked_mul(h as usize)?;
+    let mut pixels = vec![0u8; total];
+    converter.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+
+    let props = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    rt.CreateBitmap(
+        D2D_SIZE_U {
+            width: w,
+            height: h,
+        },
+        Some(pixels.as_ptr().cast::<c_void>()),
+        stride,
+        &props,
+    )
+    .ok()
+}
+
 pub struct D2dUiRenderer {
     d2d_factory: ID2D1Factory,
     rt: ID2D1DCRenderTarget,
@@ -2373,7 +3380,9 @@ pub struct D2dUiRenderer {
     formats: TextFormats,
     dpi: u32,
     glass_backdrop: bool,
+    theme: ThemePalette,
     buf: DibDoubleBuffer,
+    photo_bitmaps: HashMap<String, (PathBuf, ID2D1Bitmap)>,
 }
 
 impl D2dUiRenderer {
@@ -2408,7 +3417,9 @@ impl D2dUiRenderer {
                 formats,
                 dpi: safe_dpi,
                 glass_backdrop,
+                theme: ThemePalette::default(),
                 buf: DibDoubleBuffer::new(),
+                photo_bitmaps: HashMap::new(),
             })
         }
     }
@@ -2419,6 +3430,47 @@ impl D2dUiRenderer {
         self.dpi = safe_dpi;
         unsafe {
             self.rt.SetDpi(safe_dpi as f32, safe_dpi as f32);
+        }
+    }
+
+    /// Updates the active Light/Dark + Glass/Simple theme palette (used by standalone modals).
+    pub fn set_theme(&mut self, theme: ThemePalette) {
+        self.theme = theme;
+    }
+
+    /// Releases all cached Direct2D photo thumbnail bitmaps immediately (called on disconnect/refresh).
+    pub fn clear_photo_bitmap_cache(&mut self) {
+        self.photo_bitmaps.clear();
+    }
+
+    unsafe fn sync_photo_bitmaps(&mut self, phone: &PhoneStageVm) {
+        if !phone.connected || phone.photos.is_empty() {
+            self.photo_bitmaps.clear();
+            return;
+        }
+        // Evict bitmaps for photos no longer in the active page (bounded <= 24 -> zero GPU leak).
+        self.photo_bitmaps.retain(|id, (cached_path, _)| {
+            phone
+                .photos
+                .iter()
+                .any(|p| p.photo_id == *id && p.thumb_path.as_ref() == Some(cached_path))
+        });
+
+        for tile in phone.photos.iter().take(24) {
+            let Some(ref path) = tile.thumb_path else {
+                continue;
+            };
+            if self
+                .photo_bitmaps
+                .get(&tile.photo_id)
+                .is_some_and(|(p, _)| p == path)
+            {
+                continue;
+            }
+            if let Some(bmp) = decode_jpeg_thumb_to_d2d_bitmap(&self.rt, path) {
+                self.photo_bitmaps
+                    .insert(tile.photo_id.clone(), (path.clone(), bmp));
+            }
         }
     }
 
@@ -2444,16 +3496,26 @@ impl D2dUiRenderer {
                     if let Ok(new_rt) =
                         create_dc_render_target(&self.d2d_factory, self.dpi, self.glass_backdrop)
                     {
+                        self.photo_bitmaps.clear();
                         self.rt = new_rt;
                         continue;
                     }
                 }
                 return None;
             }
+            if vm.phone.connected
+                && vm.active_view == NavView::Phone
+                && vm.phone.sub_tab == PhoneSubTab::Photos
+            {
+                self.sync_photo_bitmaps(&vm.phone);
+            } else if !vm.phone.connected || vm.active_view != NavView::Phone {
+                self.photo_bitmaps.clear();
+            }
             let mut hits = Vec::with_capacity(64);
+            self.theme = vm.theme;
             self.rt.BeginDraw();
             self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            if self.glass_backdrop {
+            if self.glass_backdrop && self.theme.is_glass {
                 self.rt
                     .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.rt.Clear(Some(&D2D1_COLOR_F {
@@ -2465,11 +3527,11 @@ impl D2dUiRenderer {
             } else {
                 self.rt
                     .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-                self.rt.Clear(Some(&C_AETHER_BASE_OPAQUE));
+                self.rt.Clear(Some(&self.theme.canvas_opaque));
             }
             self.draw_dashboard_scene(vm, &mut hits);
             if self.rt.EndDraw(None, None).is_ok() {
-                if !self.glass_backdrop {
+                if !(self.glass_backdrop && self.theme.is_glass) {
                     let titlebar_rows = titlebar_opaque_row_count(self.dpi, h);
                     self.buf.make_rows_opaque(titlebar_rows);
                 }
@@ -2479,6 +3541,7 @@ impl D2dUiRenderer {
             if let Ok(new_rt) =
                 create_dc_render_target(&self.d2d_factory, self.dpi, self.glass_backdrop)
             {
+                self.photo_bitmaps.clear();
                 self.rt = new_rt;
             } else {
                 return None;
@@ -2518,7 +3581,7 @@ impl D2dUiRenderer {
             let mut hits = Vec::with_capacity(14);
             self.rt.BeginDraw();
             self.rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            if self.glass_backdrop {
+            if self.glass_backdrop && self.theme.is_glass {
                 self.rt
                     .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.rt.Clear(Some(&D2D1_COLOR_F {
@@ -2530,11 +3593,11 @@ impl D2dUiRenderer {
             } else {
                 self.rt
                     .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-                self.rt.Clear(Some(&C_AETHER_BASE_OPAQUE));
+                self.rt.Clear(Some(&self.theme.canvas_opaque));
             }
             self.draw_modal_scene(vm, &mut hits);
             if self.rt.EndDraw(None, None).is_ok() {
-                if !self.glass_backdrop {
+                if !(self.glass_backdrop && self.theme.is_glass) {
                     self.buf.make_rows_opaque(1);
                 }
                 let _ = BitBlt(screen_dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
@@ -2555,32 +3618,33 @@ impl D2dUiRenderer {
 
     unsafe fn draw_aether_canvas(&self, w: f32, h: f32) {
         let full = DipRect::new(0.0, 0.0, w, h);
-        let base = if self.glass_backdrop {
-            C_AETHER_BASE_GLASS
+        let base = if self.glass_backdrop && self.theme.is_glass {
+            self.theme.canvas_glass
         } else {
-            C_AETHER_BASE_OPAQUE
+            self.theme.canvas_opaque
         };
         if let Ok(bg) = solid(&self.rt, base) {
             self.rt.FillRectangle(&full.to_d2d(), &bg);
         }
-        // Soft radial bloom top-left: #0A84FF alpha 0.14 -> 0.0 (flows across sidebar & grid)
-        self.fill_radial_glow(
-            w * 0.08,
-            h * 0.06,
-            w * 0.62,
-            h * 0.66,
-            C_GLOW_BLUE_INNER,
-            C_GLOW_BLUE_OUTER,
-        );
-        // Soft radial bloom bottom-right: #5E5CE6 alpha 0.11 -> 0.0
-        self.fill_radial_glow(
-            w * 0.92,
-            h * 0.94,
-            w * 0.60,
-            h * 0.64,
-            C_GLOW_INDIGO_INNER,
-            C_GLOW_INDIGO_OUTER,
-        );
+        // Soft radial blooms ONLY in Glass style (Simple style is crisp flat fill).
+        if self.theme.is_glass {
+            self.fill_radial_glow(
+                w * 0.08,
+                h * 0.06,
+                w * 0.62,
+                h * 0.66,
+                self.theme.bloom_primary_inner,
+                self.theme.bloom_primary_outer,
+            );
+            self.fill_radial_glow(
+                w * 0.92,
+                h * 0.94,
+                w * 0.60,
+                h * 0.64,
+                self.theme.bloom_secondary_inner,
+                self.theme.bloom_secondary_outer,
+            );
+        }
     }
 
     // ── Main Dashboard Composition ────────────────────────────────────────────────────────────
@@ -2593,16 +3657,19 @@ impl D2dUiRenderer {
         let w = vm.canvas_w.max(DASHBOARD_MIN_W as f32);
         let h = vm.canvas_h.max(DASHBOARD_MIN_H as f32);
 
-        // 1. Continuous Aether Glass canvas across entire window (ZERO seam between sidebar & stage)
+        // 1. Continuous Aether Glass / Simple canvas across entire window
         self.draw_aether_canvas(w, h);
 
-        // 2. Left Navigation-Only Sidebar (`204 DIP`) + hairline vertical divider (`rgba(255,255,255,0.07)`)
+        // 2. Left Adaptive Sidebar (`224 DIP`) + hairline vertical divider
         self.draw_sidebar(vm, h, hits);
 
-        // 3. Right Main Stage (`x: 204..w`, `28 DIP` padding)
+        // 3. Right Main Stage (`x: 224..w`, `28 DIP` padding)
         match vm.active_view {
             NavView::Home => self.draw_home_stage(vm, w, h, hits),
+            NavView::Activity => self.draw_activity_stage(vm, w, h, hits),
+            NavView::Phone => self.draw_phone_stage(vm, w, h, hits),
             NavView::Clipboard => self.draw_clipboard_stage(vm, w, h, hits),
+            NavView::Drop => self.draw_drop_stage(vm, w, h, hits),
             NavView::Share => self.draw_share_stage(vm, w, h, hits),
             NavView::Settings => self.draw_settings_stage(vm, w, h, hits),
         }
@@ -2625,21 +3692,18 @@ impl D2dUiRenderer {
         hits: &mut Vec<HitRegion<DashboardHit>>,
     ) {
         let (min_rc, max_rc, close_rc) = window_control_buttons(canvas_w);
+        let t = &self.theme;
 
         // Minimize `—`
         let min_hov = vm.hovered == Some(DashboardHit::WindowMinimize);
         let min_prs = vm.pressed == Some(DashboardHit::WindowMinimize);
         if min_hov || min_prs {
-            let bg = if min_prs {
-                rgba(0xFF, 0xFF, 0xFF, 0.05)
-            } else {
-                rgba(0xFF, 0xFF, 0xFF, 0.08)
-            };
+            let bg = if min_prs { t.tile_press } else { t.tile_hover };
             if let Ok(b) = solid(&self.rt, bg) {
                 self.rt.FillRectangle(&min_rc.to_d2d(), &b);
             }
         }
-        let min_fg = if min_hov { C_WHITE } else { C_TEXT_SECONDARY };
+        let min_fg = if min_hov { t.text_primary } else { t.text_secondary };
         if let Ok(b) = solid(&self.rt, min_fg) {
             let cx = min_rc.x + min_rc.w * 0.5;
             let cy = min_rc.y + min_rc.h * 0.5;
@@ -2660,21 +3724,16 @@ impl D2dUiRenderer {
         let max_hov = vm.hovered == Some(DashboardHit::WindowMaximizeRestore);
         let max_prs = vm.pressed == Some(DashboardHit::WindowMaximizeRestore);
         if max_hov || max_prs {
-            let bg = if max_prs {
-                rgba(0xFF, 0xFF, 0xFF, 0.05)
-            } else {
-                rgba(0xFF, 0xFF, 0xFF, 0.08)
-            };
+            let bg = if max_prs { t.tile_press } else { t.tile_hover };
             if let Ok(b) = solid(&self.rt, bg) {
                 self.rt.FillRectangle(&max_rc.to_d2d(), &b);
             }
         }
-        let max_fg = if max_hov { C_WHITE } else { C_TEXT_SECONDARY };
+        let max_fg = if max_hov { t.text_primary } else { t.text_secondary };
         if let Ok(b) = solid(&self.rt, max_fg) {
             let cx = max_rc.x + max_rc.w * 0.5;
             let cy = max_rc.y + max_rc.h * 0.5;
             if vm.is_maximized {
-                // Two overlapping restore squares
                 let front = DipRect::new(cx - 4.5, cy - 2.5, 7.5, 7.5);
                 self.rt
                     .DrawRoundedRectangle(&front.rounded(1.2), &b, 1.15, None);
@@ -2731,7 +3790,7 @@ impl D2dUiRenderer {
         let cls_fg = if cls_hov || cls_prs {
             C_WHITE
         } else {
-            C_TEXT_SECONDARY
+            t.text_secondary
         };
         if let Ok(b) = solid(&self.rt, cls_fg) {
             let cx = close_rc.x + close_rc.w * 0.5;
@@ -2770,7 +3829,7 @@ impl D2dUiRenderer {
         });
     }
 
-    // ── Left Navigation-Only Sidebar (`204 DIP`, shared canvas + hairline divider) ────────────
+    // ── Adaptive Navigation Sidebar (`224 DIP`) ───────────────────────────────────────────────
 
     unsafe fn draw_sidebar(
         &self,
@@ -2779,11 +3838,12 @@ impl D2dUiRenderer {
         hits: &mut Vec<HitRegion<DashboardHit>>,
     ) {
         let rt = &self.rt;
+        let t = &self.theme;
         let has_update = vm.header_update_label.is_some();
         let lay = compute_sidebar_layout(canvas_h, has_update);
 
-        // Subtle vertical divider on the right edge (`x = 204`, `1px rgba(255,255,255,0.07)`)
-        if let Ok(hb) = solid(rt, C_HAIRLINE) {
+        // Subtle vertical divider on the right edge
+        if let Ok(hb) = solid(rt, t.hairline) {
             rt.DrawLine(
                 D2D_POINT_2F {
                     x: SIDEBAR_W - 0.5,
@@ -2799,16 +3859,18 @@ impl D2dUiRenderer {
             );
         }
 
-        // 1. Sidebar Header: `32×32` rounded Velox icon (`#0A84FF → #5E5CE6`) + `Velox` 18pt Bold
-        self.fill_radial_glow(
-            lay.icon.x + 16.0,
-            lay.icon.y + 16.0,
-            26.0,
-            22.0,
-            rgba(0x0A, 0x84, 0xFF, 0.24),
-            rgba(0x0A, 0x84, 0xFF, 0.0),
-        );
-        if let Ok(grad) = linear_gradient(rt, lay.icon, C_BLUE_VIVID, C_INDIGO) {
+        // 1. Sidebar Header: `32×32` rounded Velox icon + `Velox` 18pt Bold
+        if t.is_glass {
+            self.fill_radial_glow(
+                lay.icon.x + 16.0,
+                lay.icon.y + 16.0,
+                26.0,
+                22.0,
+                t.bloom_primary_inner,
+                t.bloom_primary_outer,
+            );
+        }
+        if let Ok(grad) = linear_gradient(rt, lay.icon, t.accent_vivid, C_INDIGO) {
             rt.FillRoundedRectangle(&lay.icon.rounded(9.0), &grad);
         }
         self.draw_top_rim(lay.icon, 9.0, 0.36);
@@ -2817,7 +3879,12 @@ impl D2dUiRenderer {
         }
         self.draw_velox_v_emblem_32(lay.icon.x, lay.icon.y);
 
-        self.draw_text("Velox", &self.formats.brand, lay.brand_title, C_TEXT_PRIMARY);
+        self.draw_text("Velox", &self.formats.brand, lay.brand_title, t.text_primary);
+        if vm.portable_mode {
+            let p_rc = lay.portable_pill;
+            self.fill_and_stroke_rrect(p_rc, p_rc.h * 0.5, t.accent_bg, t.accent_border, 1.0);
+            self.draw_text("PORTABLE", &self.formats.pill_small, p_rc, t.accent);
+        }
 
         // Compact status toggle pill beneath title: `Online` / `Invisibile`
         let st_hov = vm.hovered == Some(DashboardHit::ToggleAcceptingConnections);
@@ -2825,46 +3892,46 @@ impl D2dUiRenderer {
         let ready_t = vm.anim.toggle_ready_t.clamp(0.0, 1.0);
         let pill_bg = lerp_color(
             if st_prs {
-                rgba(0xFF, 0xFF, 0xFF, 0.08)
+                t.tile_press
             } else if st_hov {
-                C_TILE_HOVER
+                t.tile_hover
             } else {
-                C_TILE_REST
+                t.tile_rest
             },
             if st_prs {
                 rgba(0x32, 0xD7, 0x4B, 0.16)
             } else if st_hov {
-                rgba(0x32, 0xD7, 0x4B, 0.20)
+                rgba(0x32, 0xD7, 0x4B, 0.22)
             } else {
-                C_GREEN_BG
+                t.green_bg
             },
             ready_t,
         );
         let pill_border = lerp_color(
             if st_hov {
-                C_TILE_BORDER_HOVER
+                t.tile_border_hover
             } else {
-                C_TILE_BORDER
+                t.tile_border
             },
             if st_hov {
                 rgba(0x32, 0xD7, 0x4B, 0.55)
             } else {
-                C_GREEN_BORDER
+                t.green_border
             },
             ready_t,
         );
-        self.fill_and_stroke_rrect(lay.status_pill, 15.0, pill_bg, pill_border, 1.0);
-        self.draw_top_rim(lay.status_pill, 15.0, if st_hov { 0.14 } else { 0.08 });
-        let dot_x = lay.status_pill.x + 15.0;
+        self.fill_and_stroke_rrect(lay.status_pill, 14.0, pill_bg, pill_border, 1.0);
+        self.draw_top_rim(lay.status_pill, 14.0, if st_hov { 0.14 } else { 0.08 });
+        let dot_x = lay.status_pill.x + 14.0;
         let dot_y = lay.status_pill.y + lay.status_pill.h * 0.5;
         if ready_t > 0.35 {
-            self.draw_glow_dot(dot_x, dot_y, 3.6, C_GREEN);
-        } else if let Ok(b) = solid(rt, C_TEXT_MUTED) {
+            self.draw_glow_dot(dot_x, dot_y, 3.5, C_GREEN);
+        } else if let Ok(b) = solid(rt, t.text_muted) {
             rt.DrawEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F { x: dot_x, y: dot_y },
-                    radiusX: 3.4,
-                    radiusY: 3.4,
+                    radiusX: 3.3,
+                    radiusY: 3.3,
                 },
                 &b,
                 1.4,
@@ -2876,28 +3943,35 @@ impl D2dUiRenderer {
         } else {
             tr("Invisibile")
         };
-        let status_fg = lerp_color(C_TEXT_SECONDARY, C_GREEN_LIGHT, ready_t);
+        let status_fg = lerp_color(t.text_secondary, t.green_text, ready_t);
         self.draw_text(
             status_label,
             &self.formats.setting_label,
             DipRect::new(
-                lay.status_pill.x + 27.0,
+                lay.status_pill.x + 25.0,
                 lay.status_pill.y,
-                lay.status_pill.w - 64.0,
+                lay.status_pill.w - 62.0,
                 lay.status_pill.h,
             ),
             status_fg,
         );
-        // Subtle mini toggle switch indicator on right side of status pill (`28 × 16`, full pill)
         let mini_sw = DipRect::new(
-            lay.status_pill.x + lay.status_pill.w - 36.0,
-            lay.status_pill.y + (lay.status_pill.h - 16.0) * 0.5,
-            28.0,
-            16.0,
+            lay.status_pill.x + lay.status_pill.w - 35.0,
+            lay.status_pill.y + (lay.status_pill.h - 15.0) * 0.5,
+            27.0,
+            15.0,
         );
-        let sw_track = lerp_color(rgba(0xFF, 0xFF, 0xFF, 0.16), C_GREEN, ready_t);
-        self.fill_rrect(mini_sw, 8.0, sw_track);
-        let knob_cx = lerp_f32(mini_sw.x + 8.0, mini_sw.x + mini_sw.w - 8.0, ready_t);
+        let sw_track = lerp_color(
+            if t.is_light {
+                rgba(0x11, 0x13, 0x18, 0.20)
+            } else {
+                rgba(0xFF, 0xFF, 0xFF, 0.16)
+            },
+            C_GREEN,
+            ready_t,
+        );
+        self.fill_rrect(mini_sw, 7.5, sw_track);
+        let knob_cx = lerp_f32(mini_sw.x + 7.5, mini_sw.x + mini_sw.w - 7.5, ready_t);
         if let Ok(kb) = solid(rt, C_WHITE) {
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
@@ -2905,8 +3979,8 @@ impl D2dUiRenderer {
                         x: knob_cx,
                         y: mini_sw.y + mini_sw.h * 0.5,
                     },
-                    radiusX: 6.0,
-                    radiusY: 6.0,
+                    radiusX: 5.6,
+                    radiusY: 5.6,
                 },
                 &kb,
             );
@@ -2916,8 +3990,76 @@ impl D2dUiRenderer {
             hit: DashboardHit::ToggleAcceptingConnections,
         });
 
+        // 1b. Active Device Pill below status pill (`Pixel 9 · 12 ms · 82% ⚡` or `Tutti i dispositivi`)
+        let dev_rc = lay.active_device_pill;
+        let dev_hov = vm.hovered == Some(DashboardHit::SidebarActiveDevice);
+        let dev_prs = vm.pressed == Some(DashboardHit::SidebarActiveDevice);
+        let dev_connected = vm.active_client_name.is_some();
+        let dev_bg = if dev_prs {
+            t.tile_press
+        } else if dev_hov {
+            t.tile_hover
+        } else if dev_connected {
+            t.accent_bg
+        } else {
+            t.tile_rest
+        };
+        let dev_border = if dev_connected {
+            t.accent_border
+        } else if dev_hov {
+            t.tile_border_hover
+        } else {
+            t.tile_border
+        };
+        self.fill_and_stroke_rrect(dev_rc, 11.0, dev_bg, dev_border, 1.0);
+        self.draw_top_rim(dev_rc, 11.0, if dev_hov { 0.14 } else { 0.08 });
+        let d_dot_x = dev_rc.x + 13.0;
+        let d_dot_y = dev_rc.y + dev_rc.h * 0.5;
+        if dev_connected {
+            self.draw_glow_dot(d_dot_x, d_dot_y, 3.4, C_GREEN);
+        } else if let Ok(b) = solid(rt, t.accent) {
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: d_dot_x, y: d_dot_y },
+                    radiusX: 3.2,
+                    radiusY: 3.2,
+                },
+                &b,
+            );
+        }
+        let active_dev_label = if let Some(ref name) = vm.active_client_name {
+            let mut parts = vec![name.clone()];
+            if let Some(ms) = vm.active_session_rtt_ms {
+                parts.push(format!("{ms} ms"));
+            }
+            if let Some(pct) = vm.active_device_battery_pct {
+                if vm.active_device_charging {
+                    parts.push(format!("{pct}% ⚡"));
+                } else {
+                    parts.push(format!("{pct}%"));
+                }
+            }
+            parts.join(" · ")
+        } else {
+            tr("Tutti i dispositivi").to_owned()
+        };
+        self.draw_text(
+            &active_dev_label,
+            &self.formats.small,
+            DipRect::new(dev_rc.x + 24.0, dev_rc.y, dev_rc.w - 32.0, dev_rc.h),
+            if dev_connected {
+                t.text_primary
+            } else {
+                t.text_secondary
+            },
+        );
+        hits.push(HitRegion {
+            rect: dev_rc,
+            hit: DashboardHit::SidebarActiveDevice,
+        });
+
         // Subtle horizontal hairline separating header from navigation
-        if let Ok(hb) = solid(rt, C_HAIRLINE) {
+        if let Ok(hb) = solid(rt, t.hairline) {
             rt.DrawLine(
                 D2D_POINT_2F {
                     x: SIDEBAR_PAD_X,
@@ -2933,7 +4075,32 @@ impl D2dUiRenderer {
             );
         }
 
-        // 2. Navigation Items ONLY (`Dispositivi`, `Appunti`, `Condividi questo PC`, `Impostazioni`)
+        // 2. 7 Modular Navigation Pills in 3 TwinDesk-style visual groups with 1px hairlines
+        if let Ok(hb) = solid(rt, t.hairline) {
+            for div_y in lay.group_dividers_y {
+                rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: SIDEBAR_PAD_X + 6.0,
+                        y: div_y,
+                    },
+                    D2D_POINT_2F {
+                        x: SIDEBAR_W - SIDEBAR_PAD_X - 6.0,
+                        y: div_y,
+                    },
+                    &hb,
+                    1.0,
+                    None,
+                );
+            }
+        }
+        let any_device_online =
+            vm.active_client_name.is_some() || vm.cards.iter().any(|c| c.online);
+        let unread_sms_total: usize = vm
+            .phone
+            .sms_threads
+            .iter()
+            .map(|th| usize::from(th.unread_count))
+            .sum();
         for (spec, nav_rc) in SIDEBAR_NAV_ITEMS.iter().zip(lay.nav_items.iter()) {
             let hit = match spec.view {
                 NavView::Clipboard => DashboardHit::NavClipboard,
@@ -2948,8 +4115,8 @@ impl D2dUiRenderer {
                 self.fill_and_stroke_rrect(
                     *nav_rc,
                     r,
-                    C_TILE_SELECTED,
-                    C_TILE_SELECTED_BORDER,
+                    t.tile_selected,
+                    t.tile_selected_border,
                     1.0,
                 );
                 self.draw_top_rim(*nav_rc, r, 0.16);
@@ -2957,53 +4124,108 @@ impl D2dUiRenderer {
                 self.fill_rrect(
                     *nav_rc,
                     r,
-                    if prs {
-                        rgba(0xFF, 0xFF, 0xFF, 0.09)
-                    } else {
-                        rgba(0xFF, 0xFF, 0xFF, 0.06)
-                    },
+                    if prs { t.tile_press } else { t.tile_hover },
                 );
             }
 
-            let icon_color = if active {
-                C_ACCENT_PILL
-            } else if hov {
-                C_TEXT_PRIMARY
-            } else {
-                C_TEXT_MUTED
+            // TwinDesk-style `22 × 22` colorful soft icon tile with `0.5px` inner specular rim
+            let (badge_tint_rgb, badge_fg) = match spec.view {
+                NavView::Home => ((0x0Au8, 0x84u8, 0xFFu8), t.accent),
+                NavView::Activity => ((0x5E, 0x5C, 0xE6), rgb(0x81, 0x8C, 0xF8)),
+                NavView::Phone => ((0x06, 0xB6, 0xD4), rgb(0x22, 0xD3, 0xEE)),
+                NavView::Clipboard => ((0x10, 0xB9, 0x81), rgb(0x34, 0xD3, 0x99)),
+                NavView::Drop => ((0x8B, 0x5C, 0xF6), rgb(0xA7, 0x8B, 0xFA)),
+                NavView::Share => ((0xF5, 0x9E, 0x0B), rgb(0xFB, 0xBF, 0x24)),
+                NavView::Settings => ((0xF4, 0x3F, 0x5E), rgb(0xFB, 0x71, 0x85)),
             };
-            let icon_cx = nav_rc.x + 20.0;
-            let icon_cy = nav_rc.y + nav_rc.h * 0.5;
+            let badge_rc =
+                DipRect::new(nav_rc.x + 8.0, nav_rc.y + (nav_rc.h - 22.0) * 0.5, 22.0, 22.0);
+            let badge_alpha = if active {
+                0.24
+            } else if t.is_light {
+                0.15
+            } else {
+                0.14
+            };
+            self.fill_rrect(
+                badge_rc,
+                7.0,
+                rgba(badge_tint_rgb.0, badge_tint_rgb.1, badge_tint_rgb.2, badge_alpha),
+            );
+            let rim_col = if t.is_light {
+                rgba(0xFF, 0xFF, 0xFF, 0.45)
+            } else {
+                rgba(0xFF, 0xFF, 0xFF, 0.16)
+            };
+            if let Ok(rb) = solid(rt, rim_col) {
+                let inner_rc = DipRect::new(
+                    badge_rc.x + 0.5,
+                    badge_rc.y + 0.5,
+                    badge_rc.w - 1.0,
+                    badge_rc.h - 1.0,
+                );
+                rt.DrawRoundedRectangle(&inner_rc.rounded(6.5), &rb, 0.5, None);
+            }
+
+            let icon_color = if t.is_light {
+                let (ir, ig, ib) = sidebar_nav_icon_rgb_light(spec.view);
+                rgb(ir, ig, ib)
+            } else {
+                badge_fg
+            };
+            let icon_cx = badge_rc.x + badge_rc.w * 0.5;
+            let icon_cy = badge_rc.y + badge_rc.h * 0.5;
             match spec.view {
                 NavView::Home => self.draw_icon_overview(icon_cx, icon_cy, icon_color),
+                NavView::Activity => self.draw_nav_activity_icon(icon_cx, icon_cy, icon_color),
+                NavView::Phone => self.draw_nav_phone_icon(icon_cx, icon_cy, icon_color),
                 NavView::Clipboard => self.draw_nav_clipboard_icon(icon_cx, icon_cy, icon_color),
-                NavView::Share => self.draw_icon_qr(icon_cx - 7.5, icon_cy - 7.5, icon_color),
+                NavView::Drop => self.draw_nav_drop_icon(icon_cx, icon_cy, icon_color),
+                NavView::Share => self.draw_icon_qr(icon_cx - 6.5, icon_cy - 6.5, icon_color),
                 NavView::Settings => self.draw_icon_gear(icon_cx, icon_cy, icon_color),
             }
 
-            let unread_dot = if spec.view == NavView::Clipboard {
-                compute_sidebar_clipboard_badge_dot(*nav_rc, vm.bridged_notifications.len())
-            } else {
-                None
+            // Right-side live status dot or unread badge
+            let status_dot: Option<(f32, f32, D2D1_COLOR_F)> = match spec.view {
+                NavView::Home if any_device_online => {
+                    Some((nav_rc.x + nav_rc.w - 15.0, nav_rc.y + nav_rc.h * 0.5, C_GREEN))
+                }
+                NavView::Phone if unread_sms_total > 0 => {
+                    Some((nav_rc.x + nav_rc.w - 15.0, nav_rc.y + nav_rc.h * 0.5, t.accent_vivid))
+                }
+                NavView::Phone if vm.phone.connected => {
+                    Some((nav_rc.x + nav_rc.w - 15.0, nav_rc.y + nav_rc.h * 0.5, C_GREEN))
+                }
+                NavView::Clipboard => {
+                    compute_sidebar_clipboard_badge_dot(*nav_rc, vm.bridged_notifications.len())
+                        .map(|(cx, cy)| (cx, cy, t.accent_vivid))
+                }
+                NavView::Drop if vm.unread_drop_count > 0 => {
+                    Some((nav_rc.x + nav_rc.w - 15.0, nav_rc.y + nav_rc.h * 0.5, t.accent_vivid))
+                }
+                NavView::Share if vm.qr_share.active || vm.web_portal.active => {
+                    Some((nav_rc.x + nav_rc.w - 15.0, nav_rc.y + nav_rc.h * 0.5, C_GREEN))
+                }
+                _ => None,
             };
-            let label_w = if unread_dot.is_some() {
+            let label_w = if status_dot.is_some() {
                 (nav_rc.w - 60.0).max(64.0)
             } else {
                 nav_rc.w - 46.0
             };
             let text_color = if active || hov {
-                C_TEXT_PRIMARY
+                t.text_primary
             } else {
-                rgba(0xC7, 0xC7, 0xCC, 1.0)
+                t.nav_inactive_text
             };
             self.draw_text(
                 tr(spec.label_it),
                 &self.formats.nav_item,
-                DipRect::new(nav_rc.x + 38.0, nav_rc.y, label_w, nav_rc.h),
+                DipRect::new(nav_rc.x + 37.0, nav_rc.y, label_w, nav_rc.h),
                 text_color,
             );
-            if let Some((dot_cx, dot_cy)) = unread_dot {
-                self.draw_glow_dot(dot_cx, dot_cy, 3.8, C_BLUE_VIVID);
+            if let Some((dot_cx, dot_cy, dot_color)) = status_dot {
+                self.draw_glow_dot(dot_cx, dot_cy, 3.6, dot_color);
             }
 
             hits.push(HitRegion {
@@ -3024,12 +4246,12 @@ impl D2dUiRenderer {
                     hit: DashboardHit::CheckOrApplyUpdate,
                 });
             } else {
-                self.fill_and_stroke_rrect(upd_rc, ur, C_ACCENT_BG, C_ACCENT_BORDER, 1.0);
-                self.draw_text(upd_label, &self.formats.pill_small, upd_rc, C_ACCENT_PILL);
+                self.fill_and_stroke_rrect(upd_rc, ur, t.accent_bg, t.accent_border, 1.0);
+                self.draw_text(upd_label, &self.formats.pill_small, upd_rc, t.accent);
             }
         }
 
-        // 4. Subtle Sidebar Footer (`<PC Name> · v0.22.0`)
+        // 4. Subtle Sidebar Footer (`<PC Name> · v0.24.0`)
         let footer_txt = format!("{} · {}", vm.device_name, vm.version_tag);
         self.draw_text(
             &footer_txt,
@@ -3040,7 +4262,7 @@ impl D2dUiRenderer {
                 lay.footer_rect.w - 8.0,
                 lay.footer_rect.h,
             ),
-            C_TEXT_MUTED,
+            t.text_muted,
         );
     }
 
@@ -3054,6 +4276,7 @@ impl D2dUiRenderer {
         hits: &mut Vec<HitRegion<DashboardHit>>,
     ) {
         let rt = &self.rt;
+        let t = &self.theme;
         let (sx, sw) = stage_content_bounds(canvas_w);
 
         // 1. Clean Stage Header (`y: 38..90`): Title `I miei dispositivi` + concise live count
@@ -3061,7 +4284,7 @@ impl D2dUiRenderer {
             tr("I miei dispositivi"),
             &self.formats.stage_title,
             DipRect::new(sx, STAGE_HEADER_TOP, sw - 140.0, 34.0),
-            C_TEXT_PRIMARY,
+            t.text_primary,
         );
 
         let total_count = vm.cards.len();
@@ -3095,7 +4318,7 @@ impl D2dUiRenderer {
             &subtitle,
             &self.formats.small,
             DipRect::new(sx, STAGE_HEADER_TOP + 34.0, sw - 140.0, 20.0),
-            C_TEXT_SECONDARY,
+            t.text_secondary,
         );
 
         // 2. Protagonist Full-Width Search Pill (`y: 98..142`, `h: 44 DIP`, `radius: 22`)
@@ -3106,9 +4329,9 @@ impl D2dUiRenderer {
             search_rc.x + 21.0,
             search_rc.y + search_rc.h * 0.5,
             if vm.search_focused {
-                C_ACCENT_PILL
+                t.accent
             } else {
-                C_TEXT_SECONDARY
+                t.text_secondary
             },
         );
         if vm.search_query.is_empty() && !vm.search_focused {
@@ -3121,7 +4344,7 @@ impl D2dUiRenderer {
                     search_rc.w - 104.0,
                     search_rc.h,
                 ),
-                C_TEXT_MUTED,
+                t.text_muted,
             );
             let keycap = DipRect::new(
                 search_rc.x + search_rc.w - 58.0,
@@ -3129,18 +4352,12 @@ impl D2dUiRenderer {
                 46.0,
                 24.0,
             );
-            self.fill_and_stroke_rrect(
-                keycap,
-                12.0,
-                rgba(0xFF, 0xFF, 0xFF, 0.07),
-                rgba(0xFF, 0xFF, 0xFF, 0.10),
-                0.9,
-            );
+            self.fill_and_stroke_rrect(keycap, 12.0, t.tile_rest, t.tile_border, 0.9);
             self.draw_text(
                 "Ctrl+K",
                 &self.formats.micro_center,
                 keycap,
-                C_TEXT_SECONDARY,
+                t.text_secondary,
             );
         }
         hits.push(HitRegion {
@@ -3154,19 +4371,15 @@ impl D2dUiRenderer {
             self.fill_rrect(
                 clr_rc,
                 clr_rc.h * 0.5,
-                if clr_hov {
-                    rgba(0xFF, 0xFF, 0xFF, 0.14)
-                } else {
-                    rgba(0xFF, 0xFF, 0xFF, 0.07)
-                },
+                if clr_hov { t.tile_hover } else { t.tile_rest },
             );
             self.draw_icon_close(
                 clr_rc.x + clr_rc.w * 0.5,
                 clr_rc.y + clr_rc.h * 0.5,
                 if clr_hov {
-                    C_TEXT_PRIMARY
+                    t.text_primary
                 } else {
-                    C_TEXT_SECONDARY
+                    t.text_secondary
                 },
             );
             hits.push(HitRegion {
@@ -3183,16 +4396,16 @@ impl D2dUiRenderer {
             ref_rc,
             ref_rc.h * 0.5,
             if ref_prs {
-                rgba(0xFF, 0xFF, 0xFF, 0.12)
+                t.tile_press
             } else if ref_hov {
-                C_TILE_HOVER
+                t.tile_hover
             } else {
-                C_STAGE_CARD_FILL
+                t.card_fill
             },
             if ref_hov {
-                C_TILE_BORDER_HOVER
+                t.tile_border_hover
             } else {
-                C_STAGE_CARD_BORDER
+                t.card_border
             },
             1.0,
         );
@@ -3200,11 +4413,7 @@ impl D2dUiRenderer {
         self.draw_icon_refresh(
             ref_rc.x + ref_rc.w * 0.5,
             ref_rc.y + ref_rc.h * 0.5,
-            if ref_hov {
-                C_ACCENT_PILL
-            } else {
-                C_TEXT_SECONDARY
-            },
+            if ref_hov { t.accent } else { t.text_secondary },
         );
         hits.push(HitRegion {
             rect: ref_rc,
@@ -3214,6 +4423,8 @@ impl D2dUiRenderer {
         // 3. Scrollable Parsec-Style Device Grid Viewport (`y: 158..canvas_h - 28`)
         let vp = home_stage_viewport(canvas_w, canvas_h);
         let has_active_session = vm.active_client_name.is_some();
+        let has_phone_controls = vm.phone_quick_state.is_some();
+        let has_now_playing = vm.now_playing.is_some();
         let has_universal = vm.universal_connect_cta.is_some();
         let has_pending = !vm.pending_cloud_friends.is_empty();
         let has_cloud_results = !vm.cloud_search_results.is_empty();
@@ -3229,6 +4440,8 @@ impl D2dUiRenderer {
             canvas_w,
             canvas_h,
             has_active_session,
+            has_phone_controls,
+            has_now_playing,
             has_universal_cta: has_universal,
             pending_friend_count: vm.pending_cloud_friends.len(),
             cloud_search_count: vm.cloud_search_results.len(),
@@ -3243,13 +4456,14 @@ impl D2dUiRenderer {
         rt.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         let mut cursor_y = vp.y - clamped_scroll + view_slide_y;
 
-        // 3a. Compact Active Session Pill Banner (shown ONLY while a remote peer is connected)
+        // 3a. Connected Device Hero Strip (TwinDesk-inspired + optional Phone Quick Controls & Now Playing bar)
         if let Some(ref active_name) = vm.active_client_name {
-            let bar_rc = DipRect::new(vp.x, cursor_y, vp.w, HOME_ACTIVE_BAR_H);
+            let hero_h = compute_active_hero_height(has_phone_controls, has_now_playing);
+            let bar_rc = DipRect::new(vp.x, cursor_y, vp.w, hero_h);
             if bar_rc.y + bar_rc.h >= vp.y - 2.0 && bar_rc.y <= vp.y + vp.h + 2.0 {
                 self.draw_active_session_banner(bar_rc, active_name, vm, hits, vp);
             }
-            cursor_y += HOME_ACTIVE_BAR_H + HOME_ACTIVE_BAR_GAP;
+            cursor_y += hero_h + HOME_ACTIVE_BAR_GAP;
         }
 
         // 3b. Universal Link / 8-Char Access Code Banner
@@ -3265,7 +4479,7 @@ impl D2dUiRenderer {
         if has_pending {
             let hdr_rc = DipRect::new(vp.x + 2.0, cursor_y, vp.w - 4.0, SECTION_HEADER_H);
             if hdr_rc.y + hdr_rc.h >= vp.y - 2.0 && hdr_rc.y <= vp.y + vp.h + 2.0 {
-                self.draw_glow_dot(hdr_rc.x + 6.0, hdr_rc.y + 10.0, 3.8, C_AMBER_WARM);
+                self.draw_glow_dot(hdr_rc.x + 6.0, hdr_rc.y + 10.0, 3.8, t.amber_vivid);
                 let hdr_txt = pick(
                     format!(
                         "RICHIESTE DI AMICIZIA IN ATTESA ({})",
@@ -3280,7 +4494,7 @@ impl D2dUiRenderer {
                     &hdr_txt,
                     &self.formats.section,
                     DipRect::new(hdr_rc.x + 18.0, hdr_rc.y, hdr_rc.w - 18.0, SECTION_HEADER_H),
-                    C_AMBER,
+                    t.amber_text,
                 );
             }
             cursor_y += SECTION_HEADER_H;
@@ -3306,7 +4520,7 @@ impl D2dUiRenderer {
                     tr("TROVATI NEL MONDO"),
                     &self.formats.section,
                     hdr_rc,
-                    C_ACCENT_PILL,
+                    t.accent,
                 );
             }
             cursor_y += SECTION_HEADER_H;
@@ -3329,7 +4543,7 @@ impl D2dUiRenderer {
                     tr("TROVATI NEL MONDO"),
                     &self.formats.section,
                     hdr_rc,
-                    C_ACCENT_PILL,
+                    t.accent,
                 );
             }
             cursor_y += SECTION_HEADER_H;
@@ -3340,7 +4554,7 @@ impl D2dUiRenderer {
                     tr("Ricerca nella directory globale in corso..."),
                     &self.formats.small_center,
                     load_rc,
-                    C_TEXT_SECONDARY,
+                    t.text_secondary,
                 );
             }
             cursor_y += 40.0 + TAG_CTA_BANNER_GAP;
@@ -3369,7 +4583,7 @@ impl D2dUiRenderer {
                         notice_rc.w - 168.0,
                         notice_rc.h,
                     ),
-                    C_TEXT_SECONDARY,
+                    t.text_secondary,
                 );
                 let clr_btn = DipRect::new(
                     notice_rc.x + notice_rc.w - 142.0,
@@ -3433,9 +4647,9 @@ impl D2dUiRenderer {
             let tt = vm.anim.toast_t.clamp(0.0, 1.0);
             let slide_y = (1.0 - tt) * 5.0;
             let base_c = if vm.home_feedback_is_err {
-                C_RED_SOFT_TEXT
+                t.red_text
             } else {
-                C_ACCENT_PILL
+                t.accent
             };
             let toast_c = D2D1_COLOR_F {
                 a: base_c.a * tt.clamp(0.08, 1.0),
@@ -3450,7 +4664,7 @@ impl D2dUiRenderer {
         }
     }
 
-    // ── Compact Active Session Pill Banner (only when connected) ──────────────────────────────
+    // ── Connected Device Hero Card (TwinDesk-inspired + optional Now Playing bar) ─────────────
 
     unsafe fn draw_active_session_banner(
         &self,
@@ -3460,39 +4674,101 @@ impl D2dUiRenderer {
         hits: &mut Vec<HitRegion<DashboardHit>>,
         clip_bounds: DipRect,
     ) {
-        let r = rc.h * 0.5;
+        let rt = &self.rt;
+        let t = &self.theme;
         let pulse_alpha = 0.08 + 0.06 * (vm.anim.pulse_phase * std::f32::consts::TAU).sin().abs();
         self.fill_and_stroke_rrect(
             rc,
-            r,
-            rgba(0x16, 0x2B, 0x22, 0.78),
-            rgba(0x32, 0xD7, 0x4B, 0.36 + pulse_alpha),
-            1.1,
+            20.0,
+            t.hero_bg,
+            rgba(0x32, 0xD7, 0x4B, 0.34 + pulse_alpha),
+            1.15,
         );
-        self.draw_top_rim(rc, r, 0.16);
+        self.draw_top_rim(rc, 20.0, 0.16);
 
-        let cy = rc.y + rc.h * 0.5;
-        self.draw_glow_dot(rc.x + 22.0, cy, 4.2, C_GREEN);
+        // Top hero strip (`h: 88 DIP`): Device badge + name + telemetry pills + 3 quick action pills
+        let top_h = HOME_ACTIVE_BAR_H;
+        let icon_cx = rc.x + 42.0;
+        let icon_cy = rc.y + top_h * 0.5;
+        match vm.active_device_icon {
+            DeviceIconKind::WindowsPc => self.draw_card_pc_silhouette(icon_cx, icon_cy, true, 0.72),
+            DeviceIconKind::AndroidPhone => {
+                self.draw_card_phone_silhouette(icon_cx, icon_cy, true, 0.72)
+            }
+        }
 
-        let disc_w = 122.0;
-        let disc_rc = DipRect::new(rc.x + rc.w - disc_w - 9.0, rc.y + 9.0, disc_w, rc.h - 18.0);
+        // Right-aligned 1-click quick action pills (`Invia file`, `Drop`, `Disconnetti`)
+        let btn_h = 34.0;
+        let btn_y = rc.y + (top_h - btn_h) * 0.5;
+        let disc_w = 104.0;
+        let drop_w = 68.0;
+        let file_w = 92.0;
+        let gap = 8.0;
+        let disc_rc = DipRect::new(rc.x + rc.w - 14.0 - disc_w, btn_y, disc_w, btn_h);
+        let drop_rc = DipRect::new(disc_rc.x - gap - drop_w, btn_y, drop_w, btn_h);
+        let file_rc = DipRect::new(drop_rc.x - gap - file_w, btn_y, file_w, btn_h);
 
-        let label = match vm.active_session_rtt_ms {
-            Some(ms) => pick(
-                format!("Collegato a {active_name} · P2P {ms} ms"),
-                format!("Connected to {active_name} · P2P {ms} ms"),
-            ),
-            None => pick(
-                format!("Collegato a {active_name} · Sessione attiva"),
-                format!("Connected to {active_name} · Active session"),
-            ),
-        };
+        let info_x = rc.x + 78.0;
+        let info_w = (file_rc.x - info_x - 12.0).max(120.0);
+
+        self.draw_glow_dot(info_x + 5.0, rc.y + 30.0, 4.0, C_GREEN);
         self.draw_text(
-            &label,
-            &self.formats.setting_label,
-            DipRect::new(rc.x + 36.0, rc.y, (disc_rc.x - rc.x - 46.0).max(120.0), rc.h),
-            C_GREEN_LIGHT,
+            active_name,
+            &self.formats.tile_name,
+            DipRect::new(info_x + 16.0, rc.y + 18.0, (info_w - 16.0).max(80.0), 24.0),
+            t.text_primary,
         );
+
+        let mut meta_parts: Vec<String> = Vec::with_capacity(4);
+        meta_parts.push(tr("Connesso").to_owned());
+        if let Some(ms) = vm.active_session_rtt_ms {
+            meta_parts.push(format!("{ms} ms"));
+        }
+        if let Some(ref net) = vm.active_device_network_badge {
+            if !net.trim().is_empty() {
+                meta_parts.push(net.clone());
+            }
+        }
+        if let Some(pct) = vm.active_device_battery_pct {
+            if vm.active_device_charging {
+                meta_parts.push(format!("{pct}% ⚡"));
+            } else {
+                meta_parts.push(format!("{pct}%"));
+            }
+        }
+        self.draw_text(
+            &meta_parts.join("  ·  "),
+            &self.formats.small,
+            DipRect::new(info_x, rc.y + 46.0, info_w, 20.0),
+            t.green_text,
+        );
+
+        self.draw_glass_pill_button(
+            file_rc,
+            tr("Invia file"),
+            vm.hovered == Some(DashboardHit::ActiveHeroSendFiles),
+            vm.pressed == Some(DashboardHit::ActiveHeroSendFiles),
+            btn_h * 0.5,
+        );
+        if let Some(clipped) = intersect_rects(file_rc, clip_bounds) {
+            hits.push(HitRegion {
+                rect: clipped,
+                hit: DashboardHit::ActiveHeroSendFiles,
+            });
+        }
+
+        self.draw_accent_outline_button(
+            drop_rc,
+            "Drop",
+            vm.hovered == Some(DashboardHit::ActiveHeroOpenDrop),
+            vm.pressed == Some(DashboardHit::ActiveHeroOpenDrop),
+        );
+        if let Some(clipped) = intersect_rects(drop_rc, clip_bounds) {
+            hits.push(HitRegion {
+                rect: clipped,
+                hit: DashboardHit::ActiveHeroOpenDrop,
+            });
+        }
 
         let dh = vm.hovered == Some(DashboardHit::KickActiveClient);
         let dp = vm.pressed == Some(DashboardHit::KickActiveClient);
@@ -3507,7 +4783,7 @@ impl D2dUiRenderer {
         self.draw_top_rim(disc_rc, disc_rc.h * 0.5, 0.24);
         self.draw_text(
             tr("Disconnetti"),
-            &self.formats.body_center_bold,
+            &self.formats.pill_small,
             disc_rc,
             C_WHITE,
         );
@@ -3516,6 +4792,246 @@ impl D2dUiRenderer {
                 rect: clipped,
                 hit: DashboardHit::KickActiveClient,
             });
+        }
+
+        let mut next_section_y = rc.y + top_h;
+
+        // Middle TwinDesk Phone Quick Action Strip (`Squilla`, `DND`, `Torcia`, `Suoneria/Vibra/Silenzioso` + Storage)
+        if let Some(ref phone) = vm.phone_quick_state {
+            if let Ok(db) = solid(rt, t.row_divider) {
+                rt.DrawLine(
+                    D2D_POINT_2F { x: rc.x + 16.0, y: next_section_y },
+                    D2D_POINT_2F { x: rc.x + rc.w - 16.0, y: next_section_y },
+                    &db,
+                    1.0,
+                    None,
+                );
+            }
+            let pill_h = 28.0;
+            let pill_y = next_section_y + (HOME_ACTIVE_BAR_PHONE_ROW_H - pill_h) * 0.5;
+            let mut px = rc.x + 16.0;
+            let pill_gap = 8.0;
+
+            // 1. Squilla / Ferma (RingPhone / StopRing)
+            let ring_label = if phone.ringing {
+                tr("Ferma")
+            } else {
+                tr("Squilla")
+            };
+            let ring_rc = DipRect::new(px, pill_y, 82.0, pill_h);
+            let rh = vm.hovered == Some(DashboardHit::PhoneQuickRing);
+            let rp = vm.pressed == Some(DashboardHit::PhoneQuickRing);
+            if phone.ringing {
+                self.fill_and_stroke_rrect(
+                    ring_rc,
+                    pill_h * 0.5,
+                    if rp {
+                        t.amber_bg_press
+                    } else if rh {
+                        t.amber_bg_hover
+                    } else {
+                        t.amber_bg
+                    },
+                    t.amber_vivid,
+                    1.1,
+                );
+                if t.is_glass {
+                    self.draw_top_rim(ring_rc, pill_h * 0.5, 0.16);
+                }
+                self.draw_text(ring_label, &self.formats.pill_small, ring_rc, t.amber_text);
+            } else {
+                self.draw_glass_pill_button(ring_rc, ring_label, rh, rp, pill_h * 0.5);
+            }
+            if let Some(clipped) = intersect_rects(ring_rc, clip_bounds) {
+                hits.push(HitRegion {
+                    rect: clipped,
+                    hit: DashboardHit::PhoneQuickRing,
+                });
+            }
+            px += ring_rc.w + pill_gap;
+
+            // 2. DND (active accent fill when dnd_enabled)
+            let dnd_rc = DipRect::new(px, pill_y, 64.0, pill_h);
+            let dh = vm.hovered == Some(DashboardHit::PhoneQuickDnd);
+            let dp = vm.pressed == Some(DashboardHit::PhoneQuickDnd);
+            if phone.dnd_enabled {
+                self.draw_accent_pill_button(dnd_rc, "DND", dh, dp, pill_h * 0.5);
+            } else {
+                self.draw_glass_pill_button(dnd_rc, "DND", dh, dp, pill_h * 0.5);
+            }
+            if let Some(clipped) = intersect_rects(dnd_rc, clip_bounds) {
+                hits.push(HitRegion {
+                    rect: clipped,
+                    hit: DashboardHit::PhoneQuickDnd,
+                });
+            }
+            px += dnd_rc.w + pill_gap;
+
+            // 3. Torcia (active accent fill when torch_on)
+            let torch_rc = DipRect::new(px, pill_y, 78.0, pill_h);
+            let th = vm.hovered == Some(DashboardHit::PhoneQuickTorch);
+            let tp = vm.pressed == Some(DashboardHit::PhoneQuickTorch);
+            if phone.torch_on {
+                self.draw_accent_pill_button(torch_rc, tr("Torcia"), th, tp, pill_h * 0.5);
+            } else {
+                self.draw_glass_pill_button(torch_rc, tr("Torcia"), th, tp, pill_h * 0.5);
+            }
+            if let Some(clipped) = intersect_rects(torch_rc, clip_bounds) {
+                hits.push(HitRegion {
+                    rect: clipped,
+                    hit: DashboardHit::PhoneQuickTorch,
+                });
+            }
+            px += torch_rc.w + pill_gap;
+
+            // 4. Suoneria / Vibra / Silenzioso (cycles Normal -> Vibrate -> Silent)
+            let ringer_label = match phone.ringer_mode {
+                AetherRingerMode::Normal => tr("Suoneria"),
+                AetherRingerMode::Vibrate => tr("Vibra"),
+                AetherRingerMode::Silent => tr("Silenzioso"),
+            };
+            let ringer_rc = DipRect::new(px, pill_y, 98.0, pill_h);
+            let rgh = vm.hovered == Some(DashboardHit::PhoneQuickRingerCycle);
+            let rgp = vm.pressed == Some(DashboardHit::PhoneQuickRingerCycle);
+            if phone.ringer_mode != AetherRingerMode::Normal {
+                self.fill_and_stroke_rrect(
+                    ringer_rc,
+                    pill_h * 0.5,
+                    if rgp {
+                        t.tile_press
+                    } else if rgh {
+                        t.accent_bg_hover
+                    } else {
+                        t.accent_bg
+                    },
+                    t.accent_border,
+                    1.0,
+                );
+                if t.is_glass {
+                    self.draw_top_rim(ringer_rc, pill_h * 0.5, 0.14);
+                }
+                self.draw_text(ringer_label, &self.formats.pill_small, ringer_rc, t.accent);
+            } else {
+                self.draw_glass_pill_button(ringer_rc, ringer_label, rgh, rgp, pill_h * 0.5);
+            }
+            if let Some(clipped) = intersect_rects(ringer_rc, clip_bounds) {
+                hits.push(HitRegion {
+                    rect: clipped,
+                    hit: DashboardHit::PhoneQuickRingerCycle,
+                });
+            }
+            px += ringer_rc.w + pill_gap;
+
+            // Right-aligned compact storage badge (`38/128 GB`) when reported by phone
+            if let Some(ref storage_txt) = phone.storage_label {
+                let badge_w = ((storage_txt.chars().count() as f32) * 6.8 + 20.0).clamp(84.0, 128.0);
+                let avail_w = (rc.x + rc.w - 14.0) - px;
+                if avail_w >= badge_w {
+                    let st_rc = DipRect::new(rc.x + rc.w - 14.0 - badge_w, pill_y + 2.0, badge_w, pill_h - 4.0);
+                    self.fill_and_stroke_rrect(
+                        st_rc,
+                        st_rc.h * 0.5,
+                        t.tile_rest,
+                        t.tile_border,
+                        1.0,
+                    );
+                    self.draw_text(
+                        storage_txt,
+                        &self.formats.micro_center,
+                        st_rc,
+                        t.text_secondary,
+                    );
+                }
+            }
+
+            next_section_y += HOME_ACTIVE_BAR_PHONE_ROW_H;
+        }
+
+        // Bottom compact Now Playing bar (when media playback info is active)
+        if let Some(ref np) = vm.now_playing {
+            let sep_y = next_section_y;
+            if let Ok(db) = solid(rt, t.row_divider) {
+                rt.DrawLine(
+                    D2D_POINT_2F { x: rc.x + 16.0, y: sep_y },
+                    D2D_POINT_2F { x: rc.x + rc.w - 16.0, y: sep_y },
+                    &db,
+                    1.0,
+                    None,
+                );
+            }
+            let np_y = sep_y + 8.0;
+            let np_h = 36.0;
+
+            // Decorative 5-bar accent waveform
+            let wave_x = rc.x + 20.0;
+            let wave_cy = np_y + np_h * 0.5;
+            let base_heights = [0.45_f32, 0.85, 0.62, 0.95, 0.50];
+            if let Ok(wb) = solid(rt, t.accent) {
+                for (i, &bh) in base_heights.iter().enumerate() {
+                    let frac = if np.is_playing {
+                        let phase = vm.anim.pulse_phase * std::f32::consts::TAU + (i as f32) * 1.1;
+                        (bh * 0.6 + 0.4 * phase.sin().abs()).clamp(0.22, 1.0)
+                    } else {
+                        0.28
+                    };
+                    let bar_h = 18.0 * frac;
+                    let bx = wave_x + (i as f32) * 5.0;
+                    let bar = DipRect::new(bx, wave_cy - bar_h * 0.5, 3.0, bar_h);
+                    rt.FillRoundedRectangle(&bar.rounded(1.5), &wb);
+                }
+            }
+
+            // Right media buttons (`⏮`, `⏯`, `⏭`)
+            let mb_sz = 30.0;
+            let mb_y = np_y + (np_h - mb_sz) * 0.5;
+            let next_rc = DipRect::new(rc.x + rc.w - 14.0 - mb_sz, mb_y, mb_sz, mb_sz);
+            let play_rc = DipRect::new(next_rc.x - 6.0 - mb_sz, mb_y, mb_sz, mb_sz);
+            let prev_rc = DipRect::new(play_rc.x - 6.0 - mb_sz, mb_y, mb_sz, mb_sz);
+
+            for (mrc, hit, kind) in [
+                (prev_rc, DashboardHit::MediaPrev, 0u8),
+                (play_rc, DashboardHit::MediaPlayPause, if np.is_playing { 1 } else { 2 }),
+                (next_rc, DashboardHit::MediaNext, 3u8),
+            ] {
+                let hov = vm.hovered == Some(hit);
+                let prs = vm.pressed == Some(hit);
+                self.fill_and_stroke_rrect(
+                    mrc,
+                    mrc.h * 0.5,
+                    if prs {
+                        t.tile_press
+                    } else if hov {
+                        t.accent_bg_hover
+                    } else {
+                        t.tile_rest
+                    },
+                    if hov { t.accent_border } else { t.tile_border },
+                    1.0,
+                );
+                self.draw_media_control_icon(
+                    mrc.x + mrc.w * 0.5,
+                    mrc.y + mrc.h * 0.5,
+                    kind,
+                    if hov { t.accent } else { t.text_primary },
+                );
+                if let Some(clipped) = intersect_rects(mrc, clip_bounds) {
+                    hits.push(HitRegion { rect: clipped, hit });
+                }
+            }
+
+            let np_text_x = wave_x + 34.0;
+            let np_text_w = (prev_rc.x - np_text_x - 10.0).max(100.0);
+            let track_line = if np.artist.trim().is_empty() {
+                np.title.clone()
+            } else {
+                format!("{} — {}", np.title, np.artist)
+            };
+            self.draw_text(
+                &track_line,
+                &self.formats.small,
+                DipRect::new(np_text_x, np_y, np_text_w, np_h),
+                t.text_primary,
+            );
         }
     }
 
@@ -3530,35 +5046,55 @@ impl D2dUiRenderer {
         hits: &mut Vec<HitRegion<DashboardHit>>,
     ) {
         let rt = &self.rt;
+        let t = &self.theme;
         let is_connected = vm
             .active_client_name
             .as_deref()
             .is_some_and(|active| peer_name_matches_active(active, &card.title));
         let is_online = card.online || is_connected;
-        let card_hov = matches!(
-            vm.hovered,
-            Some(DashboardHit::CardConnect(i))
-                | Some(DashboardHit::CardWake(i))
-                | Some(DashboardHit::CardMenu(i))
-                | Some(DashboardHit::CancelCardTransfer(i))
-                if i == card.index
-        );
+        let is_drag_target = vm.drag_hover_card_index == Some(card.index);
+        let card_hov = is_drag_target
+            || matches!(
+                vm.hovered,
+                Some(DashboardHit::CardConnect(i))
+                    | Some(DashboardHit::CardWake(i))
+                    | Some(DashboardHit::CardMenu(i))
+                    | Some(DashboardHit::CancelCardTransfer(i))
+                    if i == card.index
+            );
 
         self.draw_stage_glass_card(rc, 20.0, card_hov);
-        if let Some(ref tx) = card.transfer {
+        if is_drag_target {
+            // Card Drop Halo: accent glow border + `"Rilascia file qui"` pill
+            let halo = DipRect::new(rc.x - 2.0, rc.y - 2.0, rc.w + 4.0, rc.h + 4.0);
+            if let Ok(hb) = solid(rt, t.accent_bg_hover) {
+                rt.DrawRoundedRectangle(&halo.rounded(22.0), &hb, 3.0, None);
+            }
+            if let Ok(ab) = solid(rt, t.accent) {
+                rt.DrawRoundedRectangle(&rc.rounded(20.0), &ab, 1.8, None);
+            }
+            let drop_pill = DipRect::new(rc.x + rc.w - 134.0, rc.y + 10.0, 120.0, 22.0);
+            self.fill_and_stroke_rrect(drop_pill, 11.0, t.accent_bg_hover, t.accent, 1.0);
+            self.draw_text(
+                tr("Rilascia file qui"),
+                &self.formats.micro_center,
+                drop_pill,
+                t.accent,
+            );
+        } else if let Some(ref tx) = card.transfer {
             let tint_border = if tx.failed {
                 rgba(0xFF, 0x45, 0x3A, 0.48)
             } else if tx.completed {
                 rgba(0x32, 0xD7, 0x4B, 0.48)
             } else {
-                rgba(0x6E, 0xB5, 0xFF, 0.44)
+                t.accent_border
             };
             if let Ok(tb) = solid(rt, tint_border) {
-                rt.DrawRoundedRectangle(&rc.rounded(20.0), &tb, 1.2, None);
+                rt.DrawRoundedRectangle(&rc.rounded(20.0), &tb, 1.4, None);
             }
         } else if is_connected {
-            if let Ok(gb) = solid(rt, rgba(0x32, 0xD7, 0x4B, 0.42)) {
-                rt.DrawRoundedRectangle(&rc.rounded(20.0), &gb, 1.2, None);
+            if let Ok(gb) = solid(rt, rgba(0x32, 0xD7, 0x4B, 0.44)) {
+                rt.DrawRoundedRectangle(&rc.rounded(20.0), &gb, 1.25, None);
             }
         }
 
@@ -3588,12 +5124,8 @@ impl D2dUiRenderer {
             self.fill_and_stroke_rrect(
                 menu_rc,
                 menu_rc.h * 0.5,
-                if menu_prs {
-                    rgba(0xFF, 0xFF, 0xFF, 0.14)
-                } else {
-                    rgba(0xFF, 0xFF, 0xFF, 0.08)
-                },
-                rgba(0xFF, 0xFF, 0xFF, 0.12),
+                if menu_prs { t.tile_press } else { t.tile_hover },
+                t.tile_border,
                 1.0,
             );
         }
@@ -3601,9 +5133,9 @@ impl D2dUiRenderer {
             menu_rc.x + menu_rc.w * 0.5,
             menu_rc.y + menu_rc.h * 0.5,
             if menu_hov {
-                C_WHITE
+                t.text_primary
             } else {
-                C_TEXT_SECONDARY
+                t.text_secondary
             },
         );
         if let Some(clipped) = intersect_rects(menu_rc, clip_bounds) {
@@ -3623,7 +5155,7 @@ impl D2dUiRenderer {
             &card.title,
             &self.formats.tile_name,
             hdr.title_rc,
-            C_TEXT_PRIMARY,
+            t.text_primary,
         );
 
         let rtt = card
@@ -3645,19 +5177,19 @@ impl D2dUiRenderer {
         if is_online {
             self.draw_glow_dot(hdr.status_dot_cx, hdr.status_dot_cy, 3.6, C_GREEN);
             let status_color = match tone {
-                CardLatencyTone::Fast => C_GREEN_LIGHT,
-                CardLatencyTone::Slow => C_AMBER_WARM,
+                CardLatencyTone::Fast => t.green_text,
+                CardLatencyTone::Slow => t.amber_text,
                 CardLatencyTone::Neutral => {
                     if rtt.is_some() || card.network_badge.is_some() {
-                        C_TEXT_SECONDARY
+                        t.text_secondary
                     } else {
-                        C_GREEN_LIGHT
+                        t.green_text
                     }
                 }
             };
             self.draw_text(&status_txt, &self.formats.small, hdr.status_rc, status_color);
         } else {
-            if let Ok(b) = solid(rt, C_TEXT_MUTED) {
+            if let Ok(b) = solid(rt, t.text_muted) {
                 rt.DrawEllipse(
                     &D2D1_ELLIPSE {
                         point: D2D_POINT_2F {
@@ -3677,16 +5209,16 @@ impl D2dUiRenderer {
                 &self.formats.small,
                 hdr.status_rc,
                 if card.can_wake {
-                    C_TEXT_SECONDARY
+                    t.text_secondary
                 } else {
-                    C_TEXT_MUTED
+                    t.text_muted
                 },
             );
         }
 
         // Subtle inner divider separating device info from action pill
         let div_y = rc.y + 108.0;
-        if let Ok(db) = solid(rt, C_ROW_DIVIDER) {
+        if let Ok(db) = solid(rt, t.row_divider) {
             rt.DrawLine(
                 D2D_POINT_2F {
                     x: rc.x + 18.0,
@@ -3709,19 +5241,20 @@ impl D2dUiRenderer {
         let btn_w = rc.w - 36.0;
 
         if let Some(ref tx) = card.transfer {
+            let t = &self.theme;
             let tlay = compute_card_transfer_layout(rc, tx.active);
             let detail_color = if tx.failed {
-                C_RED_SOFT_TEXT
+                t.red_text
             } else if tx.completed {
-                C_GREEN_LIGHT
+                t.green_text
             } else {
-                C_ACCENT_PILL
+                t.accent
             };
             self.draw_text(
                 &tx.filename,
                 &self.formats.small,
                 tlay.filename_rc,
-                C_TEXT_PRIMARY,
+                t.text_primary,
             );
             self.draw_text(
                 &tx.detail,
@@ -3732,7 +5265,7 @@ impl D2dUiRenderer {
 
             // Pill progress track (`h: 8 DIP`, radius `4.0`)
             let track = tlay.progress_track;
-            self.fill_rrect(track, 4.0, rgba(0xFF, 0xFF, 0xFF, 0.10));
+            self.fill_rrect(track, 4.0, t.track_recessed);
 
             let clamped_p = if tx.completed {
                 1.0
@@ -3753,10 +5286,10 @@ impl D2dUiRenderer {
                 self.fill_rrect(fill_rc, 4.0, C_RED_DISCONNECT);
             } else if tx.completed {
                 self.fill_rrect(fill_rc, 4.0, C_GREEN);
-            } else if let Ok(grad) = linear_gradient(rt, track, C_ACCENT_PILL, C_GREEN) {
+            } else if let Ok(grad) = linear_gradient(rt, track, t.accent, C_GREEN) {
                 rt.FillRoundedRectangle(&fill_rc.rounded(4.0), &grad);
             } else {
-                self.fill_rrect(fill_rc, 4.0, C_ACCENT_PILL);
+                self.fill_rrect(fill_rc, 4.0, t.accent);
             }
 
             if let Some(cancel_rc) = tlay.cancel_btn {
@@ -3767,16 +5300,16 @@ impl D2dUiRenderer {
                     cancel_rc,
                     cancel_rc.h * 0.5,
                     if prs {
-                        C_RED_SOFT_BG_HOVER
+                        t.red_bg_hover
                     } else if hov {
-                        C_RED_SOFT_BG
+                        t.red_bg
                     } else {
-                        rgba(0xFF, 0xFF, 0xFF, 0.07)
+                        t.tile_rest
                     },
                     if hov {
-                        C_RED_SOFT_BORDER
+                        t.red_border
                     } else {
-                        rgba(0xFF, 0xFF, 0xFF, 0.12)
+                        t.tile_border
                     },
                     1.0,
                 );
@@ -3784,9 +5317,9 @@ impl D2dUiRenderer {
                     cancel_rc.x + cancel_rc.w * 0.5,
                     cancel_rc.y + cancel_rc.h * 0.5,
                     if hov {
-                        C_RED_SOFT_TEXT
+                        t.red_text
                     } else {
-                        C_TEXT_SECONDARY
+                        t.text_secondary
                     },
                 );
                 if let Some(clipped) = intersect_rects(cancel_rc, clip_bounds) {
@@ -3867,38 +5400,35 @@ impl D2dUiRenderer {
 
     unsafe fn draw_card_battery_pill(&self, rc: DipRect, pct: u8, charging: bool) {
         let rt = &self.rt;
+        let t = &self.theme;
         let clamped = pct.min(100);
         let tier = classify_battery_tier(clamped);
         let (fill_col, border_col, text_col) = match tier {
-            CardBatteryTier::Good => (
-                C_GREEN,
-                rgba(0xFF, 0xFF, 0xFF, 0.12),
-                C_TEXT_PRIMARY,
-            ),
-            CardBatteryTier::Warn => (
-                C_AMBER_WARM,
-                rgba(0xFF, 0x9F, 0x0A, 0.34),
-                C_AMBER,
-            ),
-            CardBatteryTier::Critical => (
-                C_RED_DISCONNECT,
-                rgba(0xFF, 0x45, 0x3A, 0.44),
-                C_RED_SOFT_TEXT,
-            ),
+            CardBatteryTier::Good => (C_GREEN, t.tile_border, t.text_primary),
+            CardBatteryTier::Warn => (t.amber_vivid, t.amber_border, t.amber_text),
+            CardBatteryTier::Critical => (C_RED_DISCONNECT, t.red_border, t.red_text),
         };
 
         let pill_r = rc.h * 0.5;
-        self.fill_and_stroke_rrect(rc, pill_r, rgba(0xFF, 0xFF, 0xFF, 0.065), border_col, 1.0);
-        self.draw_top_rim(rc, pill_r, 0.14);
+        self.fill_and_stroke_rrect(rc, pill_r, t.tile_rest, border_col, 1.0);
+        if t.is_glass {
+            self.draw_top_rim(rc, pill_r, 0.14);
+        }
 
         // Micro vector battery outline (`14 × 9 DIP`) + terminal nub (`1.8 × 4 DIP`)
         let bx = rc.x + 6.5;
         let by = rc.y + (rc.h - 9.0) * 0.5;
         let body = DipRect::new(bx, by, 14.0, 9.0);
         let shell_col = match tier {
-            CardBatteryTier::Critical => rgba(0xFF, 0x82, 0x7A, 0.80),
-            CardBatteryTier::Warn => rgba(0xFF, 0xD6, 0x0A, 0.72),
-            CardBatteryTier::Good => rgba(0xFF, 0xFF, 0xFF, 0.56),
+            CardBatteryTier::Critical => D2D1_COLOR_F { a: 0.85, ..t.red_text },
+            CardBatteryTier::Warn => D2D1_COLOR_F { a: 0.80, ..t.amber_text },
+            CardBatteryTier::Good => {
+                if t.is_light {
+                    rgba(0x11, 0x13, 0x18, 0.56)
+                } else {
+                    rgba(0xFF, 0xFF, 0xFF, 0.56)
+                }
+            }
         };
         if let Ok(sb) = solid(rt, shell_col) {
             rt.DrawRoundedRectangle(&body.rounded(2.0), &sb, 1.05, None);
@@ -3918,7 +5448,7 @@ impl D2dUiRenderer {
         let text_left = if charging {
             let lx = body.x + body.w + 4.0;
             let ly = rc.y + rc.h * 0.5;
-            if let (Ok(geo), Ok(lb)) = (self.d2d_factory.CreatePathGeometry(), solid(rt, C_AMBER)) {
+            if let (Ok(geo), Ok(lb)) = (self.d2d_factory.CreatePathGeometry(), solid(rt, t.amber_text)) {
                 if let Ok(sink) = geo.Open() {
                     sink.BeginFigure(
                         D2D_POINT_2F {
@@ -3978,21 +5508,22 @@ impl D2dUiRenderer {
         hits: &mut Vec<HitRegion<DashboardHit>>,
     ) {
         let rt = &self.rt;
+        let t = &self.theme;
         let hit = DashboardHit::EmptyFindFriend;
         let hov = vm.hovered == Some(hit);
         let prs = vm.pressed == Some(hit);
 
         let fill = if prs {
-            rgba(0xEB, 0xF2, 0xFF, 0.085)
+            t.card_hover
         } else if hov {
-            C_STAGE_CARD_FILL
+            t.card_fill
         } else {
-            rgba(0xEB, 0xF2, 0xFF, 0.026)
+            t.tile_rest
         };
         let border = if hov {
-            rgba(0x6E, 0xB5, 0xFF, 0.52)
+            t.accent_border
         } else {
-            rgba(0xFF, 0xFF, 0xFF, 0.16)
+            t.tile_border_hover
         };
         self.fill_rrect(rc, 20.0, fill);
         if let Ok(b) = solid(rt, border) {
@@ -4008,27 +5539,27 @@ impl D2dUiRenderer {
         self.fill_and_stroke_rrect(
             circle,
             22.0,
-            if hov { C_ACCENT_BG_HOVER } else { C_TILE_REST },
-            if hov { C_ACCENT_BORDER } else { C_TILE_BORDER },
+            if hov { t.accent_bg_hover } else { t.tile_rest },
+            if hov { t.accent_border } else { t.tile_border },
             1.0,
         );
         self.draw_icon_plus(
             cx,
             circle.y + 22.0,
-            if hov { C_ACCENT_PILL } else { C_TEXT_PRIMARY },
+            if hov { t.accent } else { t.text_primary },
         );
 
         self.draw_text(
             tr("Aggiungi dispositivo"),
             &self.formats.hero_device_name,
             DipRect::new(rc.x + 16.0, rc.y + 92.0, rc.w - 32.0, 24.0),
-            if hov { C_WHITE } else { C_TEXT_PRIMARY },
+            if hov { t.accent } else { t.text_primary },
         );
         self.draw_text(
             tr("Per nome, codice o QR"),
             &self.formats.small_center,
             DipRect::new(rc.x + 16.0, rc.y + 118.0, rc.w - 32.0, 20.0),
-            C_TEXT_MUTED,
+            t.text_muted,
         );
 
         if let Some(clipped) = intersect_rects(rc, clip_bounds) {
@@ -4046,6 +5577,7 @@ impl D2dUiRenderer {
         hits: &mut Vec<HitRegion<DashboardHit>>,
     ) {
         let rt = &self.rt;
+        let t = &self.theme;
         let (sx, sw) = stage_content_bounds(canvas_w);
         let slide_y = (1.0 - vm.anim.modal_t.clamp(0.0, 1.0)) * 6.0;
         let notif_count = vm.bridged_notifications.len();
@@ -4064,8 +5596,8 @@ impl D2dUiRenderer {
                 tr("Bridge notifiche Android · risposte rapide dal PC"),
             ),
         };
-        self.draw_text(stage_title, &self.formats.stage_title, hdr.title_rc, C_TEXT_PRIMARY);
-        self.draw_text(stage_sub, &self.formats.small, hdr.subtitle_rc, C_TEXT_SECONDARY);
+        self.draw_text(stage_title, &self.formats.stage_title, hdr.title_rc, t.text_primary);
+        self.draw_text(stage_sub, &self.formats.small, hdr.subtitle_rc, t.text_secondary);
 
         if let Some(clr_rc) = hdr.clear_btn {
             let hit = DashboardHit::ClearClipboardHistory;
@@ -4075,16 +5607,16 @@ impl D2dUiRenderer {
                 clr_rc,
                 clr_rc.h * 0.5,
                 if prs {
-                    C_RED_SOFT_BG_HOVER
+                    t.red_bg_hover
                 } else if hov {
-                    C_RED_SOFT_BG
+                    t.red_bg
                 } else {
-                    C_TILE_REST
+                    t.tile_rest
                 },
                 if hov {
-                    C_RED_SOFT_BORDER
+                    t.red_border
                 } else {
-                    C_TILE_BORDER
+                    t.tile_border
                 },
                 1.0,
             );
@@ -4093,7 +5625,7 @@ impl D2dUiRenderer {
                 tr("Cancella tutto"),
                 &self.formats.pill_small,
                 clr_rc,
-                if hov { C_RED_SOFT_TEXT } else { C_TEXT_SECONDARY },
+                if hov { t.red_text } else { t.text_secondary },
             );
             hits.push(HitRegion { rect: clr_rc, hit });
         }
@@ -4102,8 +5634,8 @@ impl D2dUiRenderer {
         self.fill_and_stroke_rrect(
             hdr.seg_track,
             hdr.seg_track.h * 0.5,
-            C_TRACK_RECESSED,
-            C_TILE_BORDER,
+            t.track_recessed,
+            t.tile_border,
             1.0,
         );
         self.draw_top_rim(hdr.seg_track, hdr.seg_track.h * 0.5, 0.08);
@@ -4133,29 +5665,21 @@ impl D2dUiRenderer {
                 self.fill_and_stroke_rrect(
                     rc,
                     r,
-                    if prs { C_ACCENT_BG_HOVER } else { C_ACCENT_BG },
-                    C_ACCENT_BORDER,
+                    if prs { t.accent_bg_hover } else { t.accent_bg },
+                    t.accent_border,
                     1.0,
                 );
                 self.draw_top_rim(rc, r, 0.18);
-                self.draw_text(&label, &self.formats.pill_small, rc, C_ACCENT_PILL);
+                self.draw_text(&label, &self.formats.pill_small, rc, t.accent);
             } else {
                 if hov || prs {
-                    self.fill_rrect(
-                        rc,
-                        r,
-                        if prs {
-                            rgba(0xFF, 0xFF, 0xFF, 0.10)
-                        } else {
-                            rgba(0xFF, 0xFF, 0xFF, 0.06)
-                        },
-                    );
+                    self.fill_rrect(rc, r, if prs { t.tile_press } else { t.tile_hover });
                 }
                 self.draw_text(
                     &label,
                     &self.formats.pill_small,
                     rc,
-                    if hov { C_TEXT_PRIMARY } else { C_TEXT_SECONDARY },
+                    if hov { t.text_primary } else { t.text_secondary },
                 );
             }
             hits.push(HitRegion { rect: rc, hit });
@@ -4175,25 +5699,27 @@ impl D2dUiRenderer {
 
                     let badge =
                         DipRect::new(card_x + (card_w - 48.0) * 0.5, card_y + 28.0, 48.0, 48.0);
-                    self.fill_and_stroke_rrect(badge, 24.0, C_ACCENT_BG, C_ACCENT_BORDER, 1.0);
-                    self.draw_top_rim(badge, 24.0, 0.22);
+                    self.fill_and_stroke_rrect(badge, 24.0, t.accent_bg, t.accent_border, 1.0);
+                    if t.is_glass {
+                        self.draw_top_rim(badge, 24.0, 0.22);
+                    }
                     self.draw_nav_clipboard_icon(
                         badge.x + badge.w * 0.5,
                         badge.y + badge.h * 0.5,
-                        C_ACCENT_PILL,
+                        t.accent,
                     );
 
                     self.draw_text(
                         tr("Nessun appunto recente"),
                         &self.formats.hero_device_name,
                         DipRect::new(card_x + 24.0, card_y + 92.0, card_w - 48.0, 24.0),
-                        C_TEXT_PRIMARY,
+                        t.text_primary,
                     );
                     self.draw_text(
                         tr("Copia testo su questo PC o su un dispositivo connesso per vederlo qui"),
                         &self.formats.small_center_wrap,
                         DipRect::new(card_x + 32.0, card_y + 120.0, card_w - 64.0, 44.0),
-                        C_TEXT_SECONDARY,
+                        t.text_secondary,
                     );
                 } else {
                     let max_scroll = compute_clipboard_tab_max_scroll(
@@ -4215,7 +5741,7 @@ impl D2dUiRenderer {
                                 tr("REZUME RICEVUTI"),
                                 &self.formats.section,
                                 DipRect::new(vp.x + 2.0, cursor_y, vp.w - 4.0, 18.0),
-                                C_ACCENT_PILL,
+                                t.accent,
                             );
                         }
                         cursor_y += 24.0;
@@ -4242,14 +5768,16 @@ impl D2dUiRenderer {
                                 card_rc,
                                 18.0,
                                 if card_hov {
-                                    rgba(0x0A, 0x84, 0xFF, 0.12)
+                                    t.accent_bg_hover
                                 } else {
-                                    rgba(0x0A, 0x84, 0xFF, 0.075)
+                                    t.accent_bg
                                 },
-                                C_ACCENT_BORDER,
+                                t.accent_border,
                                 1.0,
                             );
-                            self.draw_top_rim(card_rc, 18.0, if card_hov { 0.24 } else { 0.16 });
+                            if t.is_glass {
+                                self.draw_top_rim(card_rc, 18.0, if card_hov { 0.24 } else { 0.16 });
+                            }
 
                             let lay = compute_rezume_card_layout(card_rc, item.is_safe_url);
 
@@ -4257,15 +5785,15 @@ impl D2dUiRenderer {
                             self.fill_and_stroke_rrect(
                                 tag_rc,
                                 10.0,
-                                C_ACCENT_BG,
-                                C_ACCENT_BORDER,
+                                t.accent_bg,
+                                t.accent_border,
                                 1.0,
                             );
                             self.draw_text(
                                 "ReZume",
                                 &self.formats.micro_center,
                                 tag_rc,
-                                C_ACCENT_PILL,
+                                t.accent,
                             );
 
                             let meta_x = tag_rc.x + tag_rc.w + 8.0;
@@ -4279,7 +5807,7 @@ impl D2dUiRenderer {
                                 &meta_txt,
                                 &self.formats.small,
                                 DipRect::new(meta_x, card_rc.y + 12.0, meta_w, 18.0),
-                                C_TEXT_SECONDARY,
+                                t.text_secondary,
                             );
 
                             if item.payload_preview.is_empty() {
@@ -4287,20 +5815,20 @@ impl D2dUiRenderer {
                                     &item.title,
                                     &self.formats.setting_label,
                                     DipRect::new(lay.content_x, card_rc.y + 42.0, lay.content_w, 22.0),
-                                    C_TEXT_PRIMARY,
+                                    t.text_primary,
                                 );
                             } else {
                                 self.draw_text(
                                     &item.title,
                                     &self.formats.setting_label,
                                     DipRect::new(lay.content_x, card_rc.y + 36.0, lay.content_w, 20.0),
-                                    C_TEXT_PRIMARY,
+                                    t.text_primary,
                                 );
                                 self.draw_text(
                                     &item.payload_preview,
                                     &self.formats.small,
                                     DipRect::new(lay.content_x, card_rc.y + 56.0, lay.content_w, 18.0),
-                                    C_TEXT_MUTED,
+                                    t.text_muted,
                                 );
                             }
 
@@ -4378,29 +5906,29 @@ impl D2dUiRenderer {
                             self.fill_and_stroke_rrect(
                                 badge_rc,
                                 11.0,
-                                C_ACCENT_BG,
-                                C_ACCENT_BORDER,
+                                t.accent_bg,
+                                t.accent_border,
                                 1.0,
                             );
                             self.draw_text(
                                 &entry.source_label,
                                 &self.formats.micro_center,
                                 badge_rc,
-                                C_ACCENT_PILL,
+                                t.accent,
                             );
                         } else {
                             self.fill_and_stroke_rrect(
                                 badge_rc,
                                 11.0,
-                                C_TILE_REST,
-                                C_TILE_BORDER,
+                                t.tile_rest,
+                                t.tile_border,
                                 1.0,
                             );
                             self.draw_text(
                                 &entry.source_label,
                                 &self.formats.micro_center,
                                 badge_rc,
-                                C_TEXT_SECONDARY,
+                                t.text_secondary,
                             );
                         }
 
@@ -4410,7 +5938,7 @@ impl D2dUiRenderer {
                             &entry.time_label,
                             &self.formats.small,
                             DipRect::new(time_x, card_rc.y + 13.0, time_w, 20.0),
-                            C_TEXT_MUTED,
+                            t.text_muted,
                         );
 
                         // Preview text (1–2 wrapped lines, strictly clipped inside card)
@@ -4418,7 +5946,7 @@ impl D2dUiRenderer {
                             &entry.preview,
                             &self.formats.small_wrap,
                             DipRect::new(lay.content_x, card_rc.y + 40.0, lay.content_w, 34.0),
-                            C_TEXT_PRIMARY,
+                            t.text_primary,
                         );
 
                         // Right-side action pills: [Apri] [ReZume →] [Invia] [Copia]
@@ -4428,22 +5956,22 @@ impl D2dUiRenderer {
                             self.fill_and_stroke_rrect(
                                 open_rc,
                                 open_rc.h * 0.5,
-                                if op {
-                                    C_ACCENT_BG_HOVER
-                                } else if oh {
-                                    rgba(0x0A, 0x84, 0xFF, 0.28)
+                                if op || oh {
+                                    t.accent_bg_hover
                                 } else {
-                                    C_ACCENT_BG
+                                    t.accent_bg
                                 },
-                                C_ACCENT_BORDER,
+                                t.accent_border,
                                 1.0,
                             );
-                            self.draw_top_rim(open_rc, open_rc.h * 0.5, if oh { 0.20 } else { 0.12 });
+                            if t.is_glass {
+                                self.draw_top_rim(open_rc, open_rc.h * 0.5, if oh { 0.20 } else { 0.12 });
+                            }
                             self.draw_text(
                                 tr("Apri"),
                                 &self.formats.pill_small,
                                 open_rc,
-                                C_ACCENT_PILL,
+                                t.accent,
                             );
                             if let Some(clipped) = intersect_rects(open_rc, vp) {
                                 hits.push(HitRegion {
@@ -4459,22 +5987,22 @@ impl D2dUiRenderer {
                             self.fill_and_stroke_rrect(
                                 rz_rc,
                                 rz_rc.h * 0.5,
-                                if rp {
-                                    C_ACCENT_BG_HOVER
-                                } else if rh {
-                                    rgba(0x0A, 0x84, 0xFF, 0.28)
+                                if rp || rh {
+                                    t.accent_bg_hover
                                 } else {
-                                    C_ACCENT_BG
+                                    t.accent_bg
                                 },
-                                C_ACCENT_BORDER,
+                                t.accent_border,
                                 1.0,
                             );
-                            self.draw_top_rim(rz_rc, rz_rc.h * 0.5, if rh { 0.22 } else { 0.12 });
+                            if t.is_glass {
+                                self.draw_top_rim(rz_rc, rz_rc.h * 0.5, if rh { 0.22 } else { 0.12 });
+                            }
                             self.draw_text(
                                 tr("ReZume →"),
                                 &self.formats.pill_small,
                                 rz_rc,
-                                C_ACCENT_PILL,
+                                t.accent,
                             );
                             if let Some(clipped) = intersect_rects(rz_rc, vp) {
                                 hits.push(HitRegion {
@@ -4533,25 +6061,27 @@ impl D2dUiRenderer {
 
                     let badge =
                         DipRect::new(card_x + (card_w - 48.0) * 0.5, card_y + 28.0, 48.0, 48.0);
-                    self.fill_and_stroke_rrect(badge, 24.0, C_ACCENT_BG, C_ACCENT_BORDER, 1.0);
-                    self.draw_top_rim(badge, 24.0, 0.22);
+                    self.fill_and_stroke_rrect(badge, 24.0, t.accent_bg, t.accent_border, 1.0);
+                    if t.is_glass {
+                        self.draw_top_rim(badge, 24.0, 0.22);
+                    }
                     self.draw_nav_bell_icon(
                         badge.x + badge.w * 0.5,
                         badge.y + badge.h * 0.5,
-                        C_ACCENT_PILL,
+                        t.accent,
                     );
 
                     self.draw_text(
                         tr("Nessuna notifica dal telefono"),
                         &self.formats.hero_device_name,
                         DipRect::new(card_x + 24.0, card_y + 92.0, card_w - 48.0, 24.0),
-                        C_TEXT_PRIMARY,
+                        t.text_primary,
                     );
                     self.draw_text(
                         tr("Collega il tuo Android e attiva il Bridge Notifiche nelle impostazioni dell'app"),
                         &self.formats.small_center_wrap,
                         DipRect::new(card_x + 32.0, card_y + 120.0, card_w - 64.0, 48.0),
-                        C_TEXT_SECONDARY,
+                        t.text_secondary,
                     );
                 } else {
                     let max_scroll = compute_notifications_max_scroll(
@@ -4571,10 +6101,12 @@ impl D2dUiRenderer {
                             continue;
                         }
 
+                        let mute_hit = DashboardHit::MuteNotificationApp(notif.index);
                         let reply_hit = DashboardHit::ReplyNotification(notif.index);
                         let dismiss_hit = DashboardHit::DismissNotification(notif.index);
-                        let card_hov =
-                            vm.hovered == Some(reply_hit) || vm.hovered == Some(dismiss_hit);
+                        let card_hov = vm.hovered == Some(mute_hit)
+                            || vm.hovered == Some(reply_hit)
+                            || vm.hovered == Some(dismiss_hit);
 
                         self.draw_stage_glass_card(card_rc, 18.0, card_hov);
 
@@ -4588,15 +6120,15 @@ impl D2dUiRenderer {
                         self.fill_and_stroke_rrect(
                             app_rc,
                             11.0,
-                            C_ACCENT_BG,
-                            C_ACCENT_BORDER,
+                            t.accent_bg,
+                            t.accent_border,
                             1.0,
                         );
                         self.draw_text(
                             &notif.app_name,
                             &self.formats.micro_center,
                             app_rc,
-                            C_ACCENT_PILL,
+                            t.accent,
                         );
 
                         let meta_x = app_rc.x + app_rc.w + 10.0;
@@ -4612,7 +6144,7 @@ impl D2dUiRenderer {
                             &meta_txt,
                             &self.formats.small,
                             DipRect::new(meta_x, card_rc.y + 13.0, meta_w, 20.0),
-                            C_TEXT_MUTED,
+                            t.text_muted,
                         );
 
                         // Title (SemiBold) + 1-2 lines body (strictly clipped anti-overflow)
@@ -4620,18 +6152,78 @@ impl D2dUiRenderer {
                             &notif.title,
                             &self.formats.setting_label,
                             lay.title_rc,
-                            C_TEXT_PRIMARY,
+                            t.text_primary,
                         );
                         if !notif.body.is_empty() {
                             self.draw_text(
                                 &notif.body,
                                 &self.formats.small_wrap,
                                 lay.body_rc,
-                                C_TEXT_SECONDARY,
+                                t.text_secondary,
                             );
                         }
 
-                        // Action pills: [Rispondi] [Ignora]
+                        // Action pills: [Silenzia/Riattiva] [Rispondi] [Ignora]
+                        let mh = vm.hovered == Some(mute_hit);
+                        let mp = vm.pressed == Some(mute_hit);
+                        let mute_label = if notif.is_app_muted {
+                            tr("Riattiva")
+                        } else {
+                            tr("Silenzia")
+                        };
+                        self.fill_and_stroke_rrect(
+                            lay.mute_btn,
+                            lay.mute_btn.h * 0.5,
+                            if notif.is_app_muted {
+                                if mp {
+                                    t.amber_bg_press
+                                } else if mh {
+                                    t.amber_bg_hover
+                                } else {
+                                    t.amber_bg
+                                }
+                            } else if mp {
+                                t.tile_press
+                            } else if mh {
+                                t.tile_hover
+                            } else {
+                                t.tile_rest
+                            },
+                            if notif.is_app_muted {
+                                t.amber_border
+                            } else if mh {
+                                t.tile_border_hover
+                            } else {
+                                t.tile_border
+                            },
+                            1.0,
+                        );
+                        if t.is_glass {
+                            self.draw_top_rim(
+                                lay.mute_btn,
+                                lay.mute_btn.h * 0.5,
+                                if mh { 0.14 } else { 0.08 },
+                            );
+                        }
+                        self.draw_text(
+                            mute_label,
+                            &self.formats.pill_small,
+                            lay.mute_btn,
+                            if notif.is_app_muted {
+                                t.amber_text
+                            } else if mh {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            },
+                        );
+                        if let Some(clipped) = intersect_rects(lay.mute_btn, vp) {
+                            hits.push(HitRegion {
+                                rect: clipped,
+                                hit: mute_hit,
+                            });
+                        }
+
                         let rh = vm.hovered == Some(reply_hit);
                         let rp = vm.pressed == Some(reply_hit);
                         self.draw_accent_pill_button(
@@ -4654,29 +6246,31 @@ impl D2dUiRenderer {
                             lay.dismiss_btn,
                             lay.dismiss_btn.h * 0.5,
                             if dp {
-                                C_RED_SOFT_BG_HOVER
+                                t.red_bg_hover
                             } else if dh {
-                                C_RED_SOFT_BG
+                                t.red_bg
                             } else {
-                                C_TILE_REST
+                                t.tile_rest
                             },
                             if dh {
-                                C_RED_SOFT_BORDER
+                                t.red_border
                             } else {
-                                C_TILE_BORDER
+                                t.tile_border
                             },
                             1.0,
                         );
-                        self.draw_top_rim(
-                            lay.dismiss_btn,
-                            lay.dismiss_btn.h * 0.5,
-                            if dh { 0.16 } else { 0.08 },
-                        );
+                        if t.is_glass {
+                            self.draw_top_rim(
+                                lay.dismiss_btn,
+                                lay.dismiss_btn.h * 0.5,
+                                if dh { 0.16 } else { 0.08 },
+                            );
+                        }
                         self.draw_text(
                             tr("Ignora"),
                             &self.formats.pill_small,
                             lay.dismiss_btn,
-                            if dh { C_RED_SOFT_TEXT } else { C_TEXT_SECONDARY },
+                            if dh { t.red_text } else { t.text_secondary },
                         );
                         if let Some(clipped) = intersect_rects(lay.dismiss_btn, vp) {
                             hits.push(HitRegion {
@@ -4696,9 +6290,9 @@ impl D2dUiRenderer {
             let tt = vm.anim.toast_t.clamp(0.0, 1.0);
             let toast_slide = (1.0 - tt) * 5.0;
             let base_c = if vm.clipboard_feedback_is_err {
-                C_RED_SOFT_TEXT
+                t.red_text
             } else {
-                C_ACCENT_PILL
+                t.accent
             };
             let toast_c = D2D1_COLOR_F {
                 a: base_c.a * tt.clamp(0.08, 1.0),
@@ -4713,7 +6307,1248 @@ impl D2dUiRenderer {
         }
     }
 
-    // ── Main Stage: `NavView::Share` (`Condividi questo PC`) ──────────────────────────────────
+    // ── Main Stage: `NavView::Activity` (Unified Chronological Feed) ──────────────────────────
+
+    unsafe fn draw_activity_stage(
+        &self,
+        vm: &DashboardRenderVm,
+        canvas_w: f32,
+        canvas_h: f32,
+        hits: &mut Vec<HitRegion<DashboardHit>>,
+    ) {
+        let rt = &self.rt;
+        let t = &self.theme;
+        let (sx, sw) = stage_content_bounds(canvas_w);
+        let slide_y = (1.0 - vm.anim.modal_t.clamp(0.0, 1.0)) * 6.0;
+
+        // 1. Header
+        self.draw_text(
+            "Activity",
+            &self.formats.stage_title,
+            DipRect::new(sx, STAGE_HEADER_TOP, 220.0, 34.0),
+            t.text_primary,
+        );
+        self.draw_text(
+            tr("Cronologia unificata di Appunti, Notifiche, File e Drop"),
+            &self.formats.small,
+            DipRect::new(sx, STAGE_HEADER_TOP + 34.0, sw * 0.65, 20.0),
+            t.text_secondary,
+        );
+        if !vm.activity_feedback.is_empty() {
+            self.draw_text(
+                &vm.activity_feedback,
+                &self.formats.small_right,
+                DipRect::new(sx + sw * 0.48, STAGE_HEADER_TOP + 12.0, sw * 0.52, 24.0),
+                if vm.activity_feedback_is_err {
+                    t.red_text
+                } else {
+                    t.green_text
+                },
+            );
+        }
+
+        // 2. Filter Pills (`Tutti` | `Appunti` | `Notifiche` | `File` | `Drop`) + Search Pill
+        let search_rc = activity_search_box_rect(canvas_w);
+        let filters = [
+            (ActivityFilter::All, tr("Tutti")),
+            (ActivityFilter::Clipboard, tr("Appunti")),
+            (ActivityFilter::Notification, tr("Notifiche")),
+            (ActivityFilter::File, tr("File")),
+            (ActivityFilter::Drop, "Drop"),
+        ];
+        let mut fx = sx;
+        let max_fx = search_rc.x - 10.0;
+        for (filter, label) in filters {
+            let pw = (label.chars().count() as f32 * 7.2 + 24.0).clamp(58.0, 96.0);
+            if fx + pw > max_fx {
+                break;
+            }
+            let prc = DipRect::new(fx, ACTIVITY_FILTER_Y + 2.0, pw, 32.0);
+            let hit = DashboardHit::ActivityFilterSelect(filter);
+            let active = vm.activity_filter == filter;
+            let hov = vm.hovered == Some(hit);
+            self.draw_settings_pill(prc, label, active, hov);
+            hits.push(HitRegion { rect: prc, hit });
+            fx += pw + 6.0;
+        }
+
+        let has_opaque_edit = vm.activity_search_focused || !vm.activity_query.is_empty();
+        self.draw_search_pill(search_rc, vm.activity_search_focused, has_opaque_edit);
+        self.draw_icon_search(
+            search_rc.x + 16.0,
+            search_rc.y + search_rc.h * 0.5,
+            if vm.activity_search_focused {
+                t.accent
+            } else {
+                t.text_secondary
+            },
+        );
+        if vm.activity_query.is_empty() && !vm.activity_search_focused {
+            self.draw_text(
+                tr("Filtra attività..."),
+                &self.formats.small,
+                DipRect::new(search_rc.x + 30.0, search_rc.y, search_rc.w - 42.0, search_rc.h),
+                t.text_muted,
+            );
+        }
+        hits.push(HitRegion {
+            rect: search_rc,
+            hit: DashboardHit::ActivityFocusSearch,
+        });
+        if !vm.activity_query.is_empty() {
+            let clr_rc = DipRect::new(
+                search_rc.x + search_rc.w - 28.0,
+                search_rc.y + (search_rc.h - 22.0) * 0.5,
+                22.0,
+                22.0,
+            );
+            let hov = vm.hovered == Some(DashboardHit::ActivityClearSearch);
+            self.fill_rrect(
+                clr_rc,
+                11.0,
+                if hov { t.tile_hover } else { t.tile_rest },
+            );
+            self.draw_icon_close(
+                clr_rc.x + 11.0,
+                clr_rc.y + 11.0,
+                if hov { t.text_primary } else { t.text_secondary },
+            );
+            hits.push(HitRegion {
+                rect: clr_rc,
+                hit: DashboardHit::ActivityClearSearch,
+            });
+        }
+
+        // 3. Scrollable Activity Feed
+        let vp = activity_viewport(canvas_w, canvas_h);
+        if vm.activity_items.is_empty() {
+            let card_w = vp.w.min(460.0);
+            let card_h = 174.0;
+            let empty_rc = DipRect::new(
+                vp.x + (vp.w - card_w) * 0.5,
+                vp.y + ((vp.h - card_h) * 0.36).max(16.0) + slide_y,
+                card_w,
+                card_h,
+            );
+            self.draw_stage_glass_card(empty_rc, 20.0, false);
+            let badge = DipRect::new(empty_rc.x + (card_w - 46.0) * 0.5, empty_rc.y + 24.0, 46.0, 46.0);
+            self.fill_and_stroke_rrect(badge, 23.0, t.accent_bg, t.accent_border, 1.0);
+            self.draw_nav_activity_icon(badge.x + 23.0, badge.y + 23.0, t.accent);
+            self.draw_text(
+                tr("Nessuna attività recente"),
+                &self.formats.hero_device_name,
+                DipRect::new(empty_rc.x + 24.0, empty_rc.y + 84.0, card_w - 48.0, 24.0),
+                t.text_primary,
+            );
+            self.draw_text(
+                tr("Appunti, notifiche, file e messaggi Drop appariranno qui in ordine cronologico"),
+                &self.formats.small_center_wrap,
+                DipRect::new(empty_rc.x + 28.0, empty_rc.y + 112.0, card_w - 56.0, 44.0),
+                t.text_secondary,
+            );
+            return;
+        }
+
+        let max_scroll = compute_activity_max_scroll(vm.activity_items.len(), canvas_w, canvas_h);
+        let clamped_scroll = vm.activity_scroll_y.clamp(0.0, max_scroll);
+        rt.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        let mut cy = vp.y - clamped_scroll + slide_y;
+
+        for item in &vm.activity_items {
+            let row_rc = DipRect::new(vp.x, cy, vp.w, ACTIVITY_ROW_H);
+            if row_rc.y + row_rc.h >= vp.y - 4.0 && row_rc.y <= vp.y + vp.h + 4.0 {
+                let copy_hit = DashboardHit::ActivityCopyItem(item.index);
+                let hov = vm.hovered == Some(copy_hit);
+                self.draw_stage_glass_card(row_rc, 16.0, hov);
+
+                let (cat_rgb, cat_label) = match item.kind {
+                    ActivityKind::Clipboard => ((0x10u8, 0xB9u8, 0x81u8), tr("Appunti")),
+                    ActivityKind::Notification => ((0x0A, 0x84, 0xFF), tr("Notifiche")),
+                    ActivityKind::File => ((0xF5, 0x9E, 0x0B), tr("File")),
+                    ActivityKind::Drop => ((0x8B, 0x5C, 0xF6), "Drop"),
+                    ActivityKind::Call => ((0xF4, 0x3F, 0x5E), tr("Chiamata")),
+                };
+                let badge = DipRect::new(row_rc.x + 14.0, row_rc.y + 16.0, 36.0, 36.0);
+                self.fill_rrect(badge, 12.0, rgba(cat_rgb.0, cat_rgb.1, cat_rgb.2, 0.16));
+                let ic_col = rgb(cat_rgb.0, cat_rgb.1, cat_rgb.2);
+                match item.kind {
+                    ActivityKind::Clipboard => {
+                        self.draw_nav_clipboard_icon(badge.x + 18.0, badge.y + 18.0, ic_col)
+                    }
+                    ActivityKind::Notification => {
+                        self.draw_nav_bell_icon(badge.x + 18.0, badge.y + 18.0, ic_col)
+                    }
+                    ActivityKind::Drop => {
+                        self.draw_nav_drop_icon(badge.x + 18.0, badge.y + 18.0, ic_col)
+                    }
+                    _ => self.draw_nav_activity_icon(badge.x + 18.0, badge.y + 18.0, ic_col),
+                }
+
+                let right_reserved = if item.has_copy { 96.0 } else { 16.0 };
+                let text_x = row_rc.x + 62.0;
+                let text_w = (row_rc.w - 62.0 - right_reserved).max(140.0);
+                self.draw_text(
+                    &item.title,
+                    &self.formats.setting_label,
+                    DipRect::new(text_x, row_rc.y + 10.0, text_w, 20.0),
+                    t.text_primary,
+                );
+                let sub = if item.subtitle.is_empty() {
+                    format!("{cat_label} · {} · {}", item.source_device, item.time_label)
+                } else {
+                    format!(
+                        "{} · {} · {}",
+                        item.subtitle, item.source_device, item.time_label
+                    )
+                };
+                self.draw_text(
+                    &sub,
+                    &self.formats.small,
+                    DipRect::new(text_x, row_rc.y + 34.0, text_w, 20.0),
+                    t.text_secondary,
+                );
+
+                if item.has_copy {
+                    let btn_rc = DipRect::new(row_rc.x + row_rc.w - 84.0, row_rc.y + 19.0, 70.0, 30.0);
+                    self.draw_glass_pill_button(
+                        btn_rc,
+                        tr("Copia"),
+                        vm.hovered == Some(copy_hit),
+                        vm.pressed == Some(copy_hit),
+                        15.0,
+                    );
+                    if let Some(clipped) = intersect_rects(btn_rc, vp) {
+                        hits.push(HitRegion {
+                            rect: clipped,
+                            hit: copy_hit,
+                        });
+                    }
+                }
+            }
+            cy += ACTIVITY_ROW_H + ACTIVITY_ROW_GAP;
+        }
+        rt.PopAxisAlignedClip();
+        self.draw_scrollbar(vp, clamped_scroll, max_scroll);
+    }
+
+    // ── Main Stage: `NavView::Drop` (Cross-Device Unified Conversation) ───────────────────────
+
+    unsafe fn draw_drop_stage(
+        &self,
+        vm: &DashboardRenderVm,
+        canvas_w: f32,
+        canvas_h: f32,
+        hits: &mut Vec<HitRegion<DashboardHit>>,
+    ) {
+        let rt = &self.rt;
+        let t = &self.theme;
+        let (sx, sw) = stage_content_bounds(canvas_w);
+        let slide_y = (1.0 - vm.anim.modal_t.clamp(0.0, 1.0)) * 6.0;
+
+        // 1. Header: `"Drop"` + `"A: Tutti"` pill + optional `Cancella tutto`
+        self.draw_text(
+            "Drop",
+            &self.formats.stage_title,
+            DipRect::new(sx, STAGE_HEADER_TOP, 110.0, 34.0),
+            t.text_primary,
+        );
+        let target_pill = DipRect::new(sx + 104.0, STAGE_HEADER_TOP + 5.0, 96.0, 26.0);
+        self.fill_and_stroke_rrect(target_pill, 13.0, t.accent_bg, t.accent_border, 1.0);
+        self.draw_text(tr("A: Tutti"), &self.formats.pill_small, target_pill, t.accent);
+
+        self.draw_text(
+            tr("Invia note, link e file istantaneamente a tutti i tuoi dispositivi connessi"),
+            &self.formats.small,
+            DipRect::new(sx, STAGE_HEADER_TOP + 36.0, sw * 0.68, 20.0),
+            t.text_secondary,
+        );
+
+        if !vm.drop_entries.is_empty() {
+            let clr_rc = DipRect::new(sx + sw - 116.0, STAGE_HEADER_TOP + 4.0, 116.0, 30.0);
+            let hit = DashboardHit::DropClearAll;
+            let hov = vm.hovered == Some(hit);
+            let prs = vm.pressed == Some(hit);
+            self.fill_and_stroke_rrect(
+                clr_rc,
+                15.0,
+                if prs {
+                    t.red_bg_hover
+                } else if hov {
+                    t.red_bg
+                } else {
+                    t.tile_rest
+                },
+                if hov { t.red_border } else { t.tile_border },
+                1.0,
+            );
+            self.draw_text(
+                tr("Cancella tutto"),
+                &self.formats.pill_small,
+                clr_rc,
+                if hov { t.red_text } else { t.text_secondary },
+            );
+            hits.push(HitRegion { rect: clr_rc, hit });
+        }
+
+        if !vm.drop_feedback.is_empty() {
+            self.draw_text(
+                &vm.drop_feedback,
+                &self.formats.small_right,
+                DipRect::new(sx + sw * 0.45, STAGE_HEADER_TOP + 36.0, sw * 0.55, 20.0),
+                if vm.drop_feedback_is_err {
+                    t.red_text
+                } else {
+                    t.green_text
+                },
+            );
+        }
+
+        // 2. Scrollable Conversation Viewport
+        let vp = drop_viewport(canvas_w, canvas_h);
+        if vm.drop_entries.is_empty() {
+            let card_w = vp.w.min(460.0);
+            let card_h = 176.0;
+            let empty_rc = DipRect::new(
+                vp.x + (vp.w - card_w) * 0.5,
+                vp.y + ((vp.h - card_h) * 0.36).max(12.0) + slide_y,
+                card_w,
+                card_h,
+            );
+            self.draw_stage_glass_card(empty_rc, 20.0, false);
+            let badge = DipRect::new(empty_rc.x + (card_w - 46.0) * 0.5, empty_rc.y + 24.0, 46.0, 46.0);
+            self.fill_and_stroke_rrect(badge, 23.0, t.accent_bg, t.accent_border, 1.0);
+            self.draw_nav_drop_icon(badge.x + 23.0, badge.y + 23.0, t.accent);
+            self.draw_text(
+                tr("Nessun messaggio Drop"),
+                &self.formats.hero_device_name,
+                DipRect::new(empty_rc.x + 24.0, empty_rc.y + 84.0, card_w - 48.0, 24.0),
+                t.text_primary,
+            );
+            self.draw_text(
+                tr("Scrivi un messaggio qui sotto o allega un file per condividerlo con i tuoi dispositivi"),
+                &self.formats.small_center_wrap,
+                DipRect::new(empty_rc.x + 28.0, empty_rc.y + 112.0, card_w - 56.0, 44.0),
+                t.text_secondary,
+            );
+        } else {
+            let max_scroll = compute_drop_max_scroll(vm.drop_entries.len(), canvas_w, canvas_h);
+            let clamped_scroll = vm.drop_scroll_y.clamp(0.0, max_scroll);
+            rt.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let mut cy = vp.y - clamped_scroll + slide_y;
+
+            for entry in &vm.drop_entries {
+                let bubble_w = (vp.w * 0.78).clamp(320.0, 560.0);
+                let bx = if entry.from_self {
+                    vp.x + vp.w - bubble_w
+                } else {
+                    vp.x
+                };
+                let brc = DipRect::new(bx, cy, bubble_w, DROP_BUBBLE_H);
+                if brc.y + brc.h >= vp.y - 4.0 && brc.y <= vp.y + vp.h + 4.0 {
+                    let (bg, border) = if entry.from_self {
+                        (t.bubble_self_bg, t.bubble_self_border)
+                    } else {
+                        (t.bubble_peer_bg, t.bubble_peer_border)
+                    };
+                    self.fill_and_stroke_rrect(brc, 16.0, bg, border, 1.0);
+                    self.draw_top_rim(brc, 16.0, 0.12);
+
+                    let kind_tag = match entry.kind {
+                        AetherDropKind::Text => "",
+                        AetherDropKind::Link => " · Link",
+                        AetherDropKind::FileNotice => " · File",
+                        AetherDropKind::ImageNotice => " · Immagine",
+                    };
+                    let header_line = format!(
+                        "{}{} · {}",
+                        entry.sender_device, kind_tag, entry.time_label
+                    );
+                    self.draw_text(
+                        &header_line,
+                        &self.formats.small,
+                        DipRect::new(brc.x + 14.0, brc.y + 8.0, brc.w - 156.0, 18.0),
+                        if entry.from_self { t.accent } else { t.text_secondary },
+                    );
+
+                    // Action pills on top-right of bubble (`Copia` + optional `Apri`)
+                    let copy_hit = DashboardHit::DropCopyEntry(entry.index);
+                    let copy_rc = DipRect::new(brc.x + brc.w - 72.0, brc.y + 8.0, 60.0, 24.0);
+                    self.draw_glass_pill_button(
+                        copy_rc,
+                        tr("Copia"),
+                        vm.hovered == Some(copy_hit),
+                        vm.pressed == Some(copy_hit),
+                        12.0,
+                    );
+                    if let Some(clipped) = intersect_rects(copy_rc, vp) {
+                        hits.push(HitRegion {
+                            rect: clipped,
+                            hit: copy_hit,
+                        });
+                    }
+
+                    if entry.is_safe_url {
+                        let open_hit = DashboardHit::DropOpenLink(entry.index);
+                        let open_rc = DipRect::new(copy_rc.x - 62.0, brc.y + 8.0, 56.0, 24.0);
+                        self.draw_accent_outline_button(
+                            open_rc,
+                            tr("Apri"),
+                            vm.hovered == Some(open_hit),
+                            vm.pressed == Some(open_hit),
+                        );
+                        if let Some(clipped) = intersect_rects(open_rc, vp) {
+                            hits.push(HitRegion {
+                                rect: clipped,
+                                hit: open_hit,
+                            });
+                        }
+                    }
+
+                    let body_txt = match (&entry.file_name, &entry.file_size_label) {
+                        (Some(fname), Some(sz)) if entry.text.trim().is_empty() => {
+                            format!("{fname} ({sz})")
+                        }
+                        (Some(fname), Some(sz)) => format!("{fname} ({sz}) — {}", entry.text),
+                        (Some(fname), None) if entry.text.trim().is_empty() => fname.clone(),
+                        _ => entry.text.clone(),
+                    };
+                    self.draw_text(
+                        &body_txt,
+                        &self.formats.small_wrap,
+                        DipRect::new(brc.x + 14.0, brc.y + 34.0, brc.w - 28.0, brc.h - 42.0),
+                        t.text_primary,
+                    );
+                }
+                cy += DROP_BUBBLE_H + DROP_BUBBLE_GAP;
+            }
+            rt.PopAxisAlignedClip();
+            self.draw_scrollbar(vp, clamped_scroll, max_scroll);
+        }
+
+        // 3. Bottom Composer Bar (`+ File` + DPI-safe `EDIT` input box + `Invia` CTA)
+        let bar = drop_input_bar_rect(canvas_w, canvas_h);
+        self.draw_stage_glass_card(bar, 18.0, false);
+
+        let file_btn = DipRect::new(bar.x + 8.0, bar.y + 8.0, 82.0, bar.h - 16.0);
+        self.draw_glass_pill_button(
+            file_btn,
+            tr("+ File"),
+            vm.hovered == Some(DashboardHit::DropAttachFile),
+            vm.pressed == Some(DashboardHit::DropAttachFile),
+            (bar.h - 16.0) * 0.5,
+        );
+        hits.push(HitRegion {
+            rect: file_btn,
+            hit: DashboardHit::DropAttachFile,
+        });
+
+        let send_btn = DipRect::new(bar.x + bar.w - 94.0, bar.y + 8.0, 86.0, bar.h - 16.0);
+        self.draw_accent_pill_button(
+            send_btn,
+            tr("Invia"),
+            vm.hovered == Some(DashboardHit::DropSend),
+            vm.pressed == Some(DashboardHit::DropSend),
+            (bar.h - 16.0) * 0.5,
+        );
+        hits.push(HitRegion {
+            rect: send_btn,
+            hit: DashboardHit::DropSend,
+        });
+
+        let input_rc = DipRect::new(
+            file_btn.x + file_btn.w + 8.0,
+            bar.y + 8.0,
+            (send_btn.x - (file_btn.x + file_btn.w) - 16.0).max(120.0),
+            bar.h - 16.0,
+        );
+        let has_edit = vm.drop_input_focused || !vm.drop_input_text.is_empty();
+        self.draw_search_pill(input_rc, vm.drop_input_focused, has_edit);
+        if vm.drop_input_text.is_empty() && !vm.drop_input_focused {
+            self.draw_text(
+                tr("Scrivi un messaggio o incolla un link per Drop..."),
+                &self.formats.small,
+                DipRect::new(input_rc.x + 14.0, input_rc.y, input_rc.w - 28.0, input_rc.h),
+                t.text_muted,
+            );
+        }
+        hits.push(HitRegion {
+            rect: input_rc,
+            hit: DashboardHit::DropFocusInput,
+        });
+    }
+
+    // ── Main Stage: `NavView::Share` (`Condividi questo PC` + Zero-Install QR Share) ─────────
+
+    unsafe fn draw_qr_matrix(&self, qr: &QrCode, qr_x: f32, qr_y: f32, qr_size: f32) {
+        let rt = &self.rt;
+        const QUIET: usize = 4;
+        let total_mods = qr.size + QUIET * 2;
+        let mod_dip = ((qr_size as usize) / total_mods).max(2);
+        let render_px = (total_mods * mod_dip) as f32;
+        let ox = (qr_x + (qr_size - render_px) * 0.5).floor();
+        let oy = (qr_y + (qr_size - render_px) * 0.5).floor();
+
+        rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        if let Ok(white_b) = solid(rt, C_WHITE) {
+            rt.FillRectangle(
+                &D2D_RECT_F {
+                    left: ox,
+                    top: oy,
+                    right: ox + render_px,
+                    bottom: oy + render_px,
+                },
+                &white_b,
+            );
+        }
+        if let Ok(black_b) = solid(rt, C_BLACK) {
+            let m = mod_dip as f32;
+            for y in 0..qr.size {
+                let top = oy + ((y + QUIET) as f32) * m;
+                let mut x = 0usize;
+                while x < qr.size {
+                    if qr.get(x, y) {
+                        let start_x = x;
+                        while x < qr.size && qr.get(x, y) {
+                            x += 1;
+                        }
+                        let left = ox + ((start_x + QUIET) as f32) * m;
+                        let right = ox + ((x + QUIET) as f32) * m;
+                        rt.FillRectangle(
+                            &D2D_RECT_F {
+                                left,
+                                top,
+                                right,
+                                bottom: top + m,
+                            },
+                            &black_b,
+                        );
+                    } else {
+                        x += 1;
+                    }
+                }
+            }
+        }
+        rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
+
+    unsafe fn draw_phone_stage(
+        &self,
+        vm: &DashboardRenderVm,
+        canvas_w: f32,
+        canvas_h: f32,
+        hits: &mut Vec<HitRegion<DashboardHit>>,
+    ) {
+        let rt = &self.rt;
+        let t = &self.theme;
+        let (sx, sw) = stage_content_bounds(canvas_w);
+        let slide_y = (1.0 - vm.anim.modal_t.clamp(0.0, 1.0)) * 6.0;
+        let phone = &vm.phone;
+
+        // 1. Header: Title + Device subtitle + Segmented Tabs (`Foto | Messaggi | Contatti`) + `Aggiorna`
+        let refresh_w = 94.0_f32;
+        let seg_w = 276.0_f32;
+        let refresh_rc = DipRect::new(sx + sw - refresh_w, STAGE_HEADER_TOP + 6.0, refresh_w, 32.0);
+        let seg_track = DipRect::new(refresh_rc.x - seg_w - 10.0, STAGE_HEADER_TOP + 6.0, seg_w, 32.0);
+        let title_w = (seg_track.x - sx - 12.0).max(120.0);
+
+        self.draw_text(
+            tr("Telefono"),
+            &self.formats.stage_title,
+            DipRect::new(sx, STAGE_HEADER_TOP, title_w, 34.0),
+            t.text_primary,
+        );
+        let sub_text = if phone.connected {
+            if !phone.feedback.is_empty() {
+                phone.feedback.clone()
+            } else {
+                pick(
+                    format!("Collegato a {} · Foto, SMS e Contatti", phone.device_name),
+                    format!("Connected to {} · Photos, SMS & Contacts", phone.device_name),
+                )
+            }
+        } else {
+            tr("Connetti il tuo telefono Android per accedere a foto, SMS e contatti").to_owned()
+        };
+        let sub_color = if !phone.feedback.is_empty() && phone.connected {
+            if phone.feedback_is_err {
+                t.red_text
+            } else {
+                t.green_text
+            }
+        } else {
+            t.text_secondary
+        };
+        self.draw_text(
+            &sub_text,
+            &self.formats.small,
+            DipRect::new(sx, STAGE_HEADER_TOP + 34.0, sw, 20.0),
+            sub_color,
+        );
+
+        // Segmented sub-tab switcher (`Foto | Messaggi | Contatti`)
+        self.fill_and_stroke_rrect(
+            seg_track,
+            seg_track.h * 0.5,
+            t.track_recessed,
+            t.tile_border,
+            1.0,
+        );
+        self.draw_top_rim(seg_track, seg_track.h * 0.5, 0.08);
+        let tab_rects = split_pill_rects(seg_track, &[1.0, 1.15, 1.05]);
+        let tab_specs = [
+            (PhoneSubTab::Photos, tr("Foto")),
+            (PhoneSubTab::Messages, tr("Messaggi")),
+            (PhoneSubTab::Contacts, tr("Contatti")),
+        ];
+        for ((tab, label), rc) in tab_specs.into_iter().zip(tab_rects) {
+            let hit = DashboardHit::PhoneSubTabSelect(tab);
+            let active = phone.sub_tab == tab;
+            let hov = vm.hovered == Some(hit);
+            let prs = vm.pressed == Some(hit);
+            let r = rc.h * 0.5;
+            if active {
+                self.fill_and_stroke_rrect(
+                    rc,
+                    r,
+                    if prs { t.accent_bg_hover } else { t.accent_bg },
+                    t.accent_border,
+                    1.0,
+                );
+                self.draw_top_rim(rc, r, 0.16);
+                self.draw_text(label, &self.formats.pill_small, rc, t.accent);
+            } else {
+                if hov || prs {
+                    self.fill_rrect(rc, r, if prs { t.tile_press } else { t.tile_hover });
+                }
+                self.draw_text(
+                    label,
+                    &self.formats.pill_small,
+                    rc,
+                    if hov { t.text_primary } else { t.text_secondary },
+                );
+            }
+            hits.push(HitRegion { rect: rc, hit });
+        }
+
+        self.draw_glass_pill_button(
+            refresh_rc,
+            tr("Aggiorna"),
+            vm.hovered == Some(DashboardHit::PhoneRefresh),
+            vm.pressed == Some(DashboardHit::PhoneRefresh),
+            refresh_rc.h * 0.5,
+        );
+        hits.push(HitRegion {
+            rect: refresh_rc,
+            hit: DashboardHit::PhoneRefresh,
+        });
+
+        let vp = phone_viewport(canvas_w, canvas_h);
+        if !phone.connected {
+            let card_w = vp.w.min(480.0);
+            let card_h = 186.0;
+            let card_x = vp.x + (vp.w - card_w) * 0.5;
+            let card_y = vp.y + ((vp.h - card_h) * 0.36).max(20.0) + slide_y;
+            let empty_rc = DipRect::new(card_x, card_y, card_w, card_h);
+            self.draw_stage_glass_card(empty_rc, 20.0, false);
+
+            let badge = DipRect::new(card_x + (card_w - 48.0) * 0.5, card_y + 28.0, 48.0, 48.0);
+            self.fill_and_stroke_rrect(badge, 14.0, t.accent_bg, t.accent_border, 1.0);
+            self.draw_nav_phone_icon(badge.x + 24.0, badge.y + 24.0, t.accent);
+
+            self.draw_text(
+                tr("Nessun telefono collegato"),
+                &self.formats.title_center,
+                DipRect::new(card_x + 20.0, card_y + 88.0, card_w - 40.0, 26.0),
+                t.text_primary,
+            );
+            self.draw_text(
+                tr("Collega il tuo smartphone Android con Velox per sfogliare foto, inviare SMS e avviare chiamate direttamente dal PC."),
+                &self.formats.small_center_wrap,
+                DipRect::new(card_x + 24.0, card_y + 118.0, card_w - 48.0, 48.0),
+                t.text_secondary,
+            );
+            return;
+        }
+
+        match phone.sub_tab {
+            PhoneSubTab::Photos => {
+                // Action bar: `Backup nuove`, `Scatta foto`, `Scansiona doc` + count badge
+                let bar_rc = DipRect::new(vp.x, vp.y + slide_y, vp.w, PHONE_ACTION_BAR_H);
+                let backup_btn = DipRect::new(bar_rc.x, bar_rc.y + 4.0, 128.0, 34.0);
+                let snap_btn = DipRect::new(backup_btn.x + backup_btn.w + 8.0, bar_rc.y + 4.0, 118.0, 34.0);
+                let scan_btn = DipRect::new(snap_btn.x + snap_btn.w + 8.0, bar_rc.y + 4.0, 134.0, 34.0);
+
+                let backup_label = if phone.backup_in_progress {
+                    tr("Backup…")
+                } else {
+                    tr("Backup nuove")
+                };
+                self.draw_accent_pill_button(
+                    backup_btn,
+                    backup_label,
+                    vm.hovered == Some(DashboardHit::PhoneBackupNewPhotos),
+                    vm.pressed == Some(DashboardHit::PhoneBackupNewPhotos),
+                    17.0,
+                );
+                hits.push(HitRegion {
+                    rect: backup_btn,
+                    hit: DashboardHit::PhoneBackupNewPhotos,
+                });
+
+                self.draw_glass_pill_button(
+                    snap_btn,
+                    tr("Scatta foto"),
+                    vm.hovered == Some(DashboardHit::PhoneTakeRemotePhoto),
+                    vm.pressed == Some(DashboardHit::PhoneTakeRemotePhoto),
+                    17.0,
+                );
+                hits.push(HitRegion {
+                    rect: snap_btn,
+                    hit: DashboardHit::PhoneTakeRemotePhoto,
+                });
+
+                self.draw_glass_pill_button(
+                    scan_btn,
+                    tr("Scansiona doc"),
+                    vm.hovered == Some(DashboardHit::PhoneScanDocument),
+                    vm.pressed == Some(DashboardHit::PhoneScanDocument),
+                    17.0,
+                );
+                hits.push(HitRegion {
+                    rect: scan_btn,
+                    hit: DashboardHit::PhoneScanDocument,
+                });
+
+                let count_label = if phone.photos_total_count > 0 {
+                    pick(
+                        format!("{} foto sul telefono", phone.photos_total_count),
+                        format!("{} photos on phone", phone.photos_total_count),
+                    )
+                } else {
+                    String::new()
+                };
+                let count_x = scan_btn.x + scan_btn.w + 12.0;
+                if !count_label.is_empty() && count_x + 80.0 < bar_rc.x + bar_rc.w {
+                    self.draw_text(
+                        &count_label,
+                        &self.formats.small_right,
+                        DipRect::new(count_x, bar_rc.y + 4.0, bar_rc.x + bar_rc.w - count_x, 34.0),
+                        t.text_muted,
+                    );
+                }
+
+                let grid_vp = DipRect::new(
+                    vp.x,
+                    vp.y + PHONE_ACTION_BAR_H + 10.0,
+                    vp.w,
+                    (vp.h - PHONE_ACTION_BAR_H - 10.0).max(120.0),
+                );
+                if phone.photos_permission_missing {
+                    let card_w = grid_vp.w.min(480.0);
+                    let card_rc = DipRect::new(
+                        grid_vp.x + (grid_vp.w - card_w) * 0.5,
+                        grid_vp.y + 28.0,
+                        card_w,
+                        144.0,
+                    );
+                    self.draw_stage_glass_card(card_rc, 18.0, false);
+                    self.draw_text(
+                        tr("Permesso Foto richiesto sul telefono"),
+                        &self.formats.title_center,
+                        DipRect::new(card_rc.x + 20.0, card_rc.y + 28.0, card_rc.w - 40.0, 26.0),
+                        t.amber_text,
+                    );
+                    self.draw_text(
+                        tr("Apri Velox sul telefono Android e consenti l'accesso a Foto e media, poi clicca Aggiorna."),
+                        &self.formats.small_center_wrap,
+                        DipRect::new(card_rc.x + 24.0, card_rc.y + 62.0, card_rc.w - 48.0, 56.0),
+                        t.text_secondary,
+                    );
+                    return;
+                }
+
+                if phone.photos.is_empty() {
+                    let card_w = grid_vp.w.min(460.0);
+                    let card_rc = DipRect::new(
+                        grid_vp.x + (grid_vp.w - card_w) * 0.5,
+                        grid_vp.y + 28.0,
+                        card_w,
+                        136.0,
+                    );
+                    self.draw_stage_glass_card(card_rc, 18.0, false);
+                    self.draw_text(
+                        tr("Nessuna foto caricata"),
+                        &self.formats.title_center,
+                        DipRect::new(card_rc.x + 20.0, card_rc.y + 30.0, card_rc.w - 40.0, 26.0),
+                        t.text_primary,
+                    );
+                    self.draw_text(
+                        tr("Clicca Aggiorna per caricare le ultime foto dal telefono oppure usa Scatta foto."),
+                        &self.formats.small_center_wrap,
+                        DipRect::new(card_rc.x + 24.0, card_rc.y + 64.0, card_rc.w - 48.0, 48.0),
+                        t.text_secondary,
+                    );
+                    return;
+                }
+
+                let max_scroll = compute_phone_photos_max_scroll(phone.photos.len(), canvas_w, canvas_h);
+                let scroll = phone.photos_scroll_y.clamp(0.0, max_scroll);
+                rt.PushAxisAlignedClip(&grid_vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+                let cols = 3usize;
+                let tile_w = ((grid_vp.w - PHONE_PHOTO_GAP * ((cols - 1) as f32)) / (cols as f32)).max(120.0);
+                for (idx, item) in phone.photos.iter().enumerate() {
+                    let col = idx % cols;
+                    let row = idx / cols;
+                    let tx = grid_vp.x + (col as f32) * (tile_w + PHONE_PHOTO_GAP);
+                    let ty = grid_vp.y - scroll + (row as f32) * (PHONE_PHOTO_TILE_H + PHONE_PHOTO_GAP);
+                    let tile_rc = DipRect::new(tx, ty, tile_w, PHONE_PHOTO_TILE_H);
+                    if tile_rc.y + tile_rc.h < grid_vp.y - 4.0 || tile_rc.y > grid_vp.y + grid_vp.h + 4.0 {
+                        continue;
+                    }
+                    let save_hit = DashboardHit::PhoneSavePhoto(idx);
+                    self.draw_stage_glass_card(tile_rc, 16.0, vm.hovered == Some(save_hit));
+
+                    // Thumbnail preview area (`h = 118 DIP`)
+                    let img_rc = DipRect::new(tile_rc.x + 8.0, tile_rc.y + 8.0, tile_rc.w - 16.0, 118.0);
+                    self.fill_rrect(img_rc, 10.0, t.track_recessed);
+                    if let Some((_, bmp)) = self.photo_bitmaps.get(&item.photo_id) {
+                        rt.PushAxisAlignedClip(&img_rc.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        rt.DrawBitmap(
+                            bmp,
+                            Some(&img_rc.to_d2d()),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                        rt.PopAxisAlignedClip();
+                    } else {
+                        self.draw_text(
+                            &item.album,
+                            &self.formats.small_center_wrap,
+                            DipRect::new(img_rc.x + 8.0, img_rc.y + 46.0, img_rc.w - 16.0, 26.0),
+                            t.text_muted,
+                        );
+                    }
+
+                    // Footer: filename + size + `Salva` / `✓ Salvata`
+                    let btn_w = 78.0;
+                    let save_btn = DipRect::new(
+                        tile_rc.x + tile_rc.w - btn_w - 8.0,
+                        tile_rc.y + 136.0,
+                        btn_w,
+                        32.0,
+                    );
+                    let meta_w = (save_btn.x - tile_rc.x - 16.0).max(52.0);
+                    self.draw_text(
+                        &item.file_name,
+                        &self.formats.small,
+                        DipRect::new(tile_rc.x + 10.0, tile_rc.y + 132.0, meta_w, 18.0),
+                        t.text_primary,
+                    );
+                    self.draw_text(
+                        &item.size_label,
+                        &self.formats.small,
+                        DipRect::new(tile_rc.x + 10.0, tile_rc.y + 150.0, meta_w, 18.0),
+                        t.text_muted,
+                    );
+                    if item.saved {
+                        self.fill_and_stroke_rrect(save_btn, 16.0, t.green_bg, t.green_border, 1.0);
+                        self.draw_text(
+                            tr("Salvata"),
+                            &self.formats.pill_small,
+                            save_btn,
+                            t.green_text,
+                        );
+                    } else {
+                        self.draw_accent_pill_button(
+                            save_btn,
+                            tr("Salva"),
+                            vm.hovered == Some(save_hit),
+                            vm.pressed == Some(save_hit),
+                            16.0,
+                        );
+                    }
+                    if let Some(clipped) = intersect_rects(save_btn, grid_vp) {
+                        hits.push(HitRegion {
+                            rect: clipped,
+                            hit: save_hit,
+                        });
+                    }
+                }
+
+                rt.PopAxisAlignedClip();
+                self.draw_scrollbar(grid_vp, scroll, max_scroll);
+            }
+            PhoneSubTab::Messages => {
+                if phone.sms_permission_missing {
+                    let card_w = vp.w.min(480.0);
+                    let card_rc = DipRect::new(vp.x + (vp.w - card_w) * 0.5, vp.y + 32.0, card_w, 144.0);
+                    self.draw_stage_glass_card(card_rc, 18.0, false);
+                    self.draw_text(
+                        tr("Permesso SMS richiesto sul telefono"),
+                        &self.formats.title_center,
+                        DipRect::new(card_rc.x + 20.0, card_rc.y + 28.0, card_rc.w - 40.0, 26.0),
+                        t.amber_text,
+                    );
+                    self.draw_text(
+                        tr("Apri Velox sul telefono Android e consenti lettura/invio SMS, poi clicca Aggiorna."),
+                        &self.formats.small_center_wrap,
+                        DipRect::new(card_rc.x + 24.0, card_rc.y + 62.0, card_rc.w - 48.0, 56.0),
+                        t.text_secondary,
+                    );
+                    return;
+                }
+
+                let (left_pane, right_pane) = phone_sms_panes(canvas_w, canvas_h);
+                self.draw_stage_glass_card(left_pane, 18.0, false);
+                self.draw_stage_glass_card(right_pane, 18.0, false);
+
+                // Left pane: SMS threads list
+                let list_vp = DipRect::new(
+                    left_pane.x + 8.0,
+                    left_pane.y + 10.0,
+                    left_pane.w - 16.0,
+                    (left_pane.h - 20.0).max(60.0),
+                );
+                if phone.sms_threads.is_empty() {
+                    self.draw_text(
+                        tr("Nessun messaggio. Clicca Aggiorna."),
+                        &self.formats.small_center_wrap,
+                        DipRect::new(list_vp.x + 8.0, list_vp.y + 40.0, list_vp.w - 16.0, 44.0),
+                        t.text_muted,
+                    );
+                } else {
+                    let th_max = compute_phone_sms_threads_max_scroll(
+                        phone.sms_threads.len(),
+                        canvas_w,
+                        canvas_h,
+                    );
+                    let th_scroll = phone.sms_threads_scroll_y.clamp(0.0, th_max);
+                    rt.PushAxisAlignedClip(&list_vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    for (idx, th) in phone.sms_threads.iter().enumerate() {
+                        let ry = list_vp.y - th_scroll
+                            + (idx as f32) * (PHONE_SMS_THREAD_ROW_H + PHONE_SMS_THREAD_GAP);
+                        let row_rc = DipRect::new(list_vp.x, ry, list_vp.w, PHONE_SMS_THREAD_ROW_H);
+                        if row_rc.y + row_rc.h < list_vp.y - 4.0
+                            || row_rc.y > list_vp.y + list_vp.h + 4.0
+                        {
+                            continue;
+                        }
+                        let hit = DashboardHit::PhoneSelectSmsThread(idx);
+                        let selected = phone
+                            .selected_thread_id
+                            .as_deref()
+                            .is_some_and(|id| id == th.thread_id)
+                            || (phone.selected_thread_id.is_none() && idx == 0);
+                        let hov = vm.hovered == Some(hit);
+                        let bg = if selected {
+                            t.tile_selected
+                        } else if hov {
+                            t.tile_hover
+                        } else {
+                            t.tile_rest
+                        };
+                        let border = if selected {
+                            t.accent_border
+                        } else {
+                            t.tile_border
+                        };
+                        self.fill_and_stroke_rrect(row_rc, 12.0, bg, border, 1.0);
+                        self.draw_text(
+                            &th.display_name,
+                            &self.formats.setting_label,
+                            DipRect::new(row_rc.x + 10.0, row_rc.y + 8.0, row_rc.w - 58.0, 20.0),
+                            t.text_primary,
+                        );
+                        self.draw_text(
+                            &th.time_label,
+                            &self.formats.small_right,
+                            DipRect::new(row_rc.x + row_rc.w - 54.0, row_rc.y + 8.0, 44.0, 18.0),
+                            t.text_muted,
+                        );
+                        self.draw_text(
+                            &th.snippet,
+                            &self.formats.small,
+                            DipRect::new(row_rc.x + 10.0, row_rc.y + 32.0, row_rc.w - 28.0, 20.0),
+                            t.text_secondary,
+                        );
+                        if th.unread_count > 0 {
+                            self.draw_glow_dot(
+                                row_rc.x + row_rc.w - 14.0,
+                                row_rc.y + 42.0,
+                                3.4,
+                                t.accent_vivid,
+                            );
+                        }
+                        if let Some(clipped) = intersect_rects(row_rc, list_vp) {
+                            hits.push(HitRegion { rect: clipped, hit });
+                        }
+                    }
+                    rt.PopAxisAlignedClip();
+                    self.draw_scrollbar(list_vp, th_scroll, th_max);
+                }
+
+                // Right pane: active conversation bubbles + composer
+                let active_thread = phone
+                    .selected_thread_id
+                    .as_deref()
+                    .and_then(|id| phone.sms_threads.iter().find(|t| t.thread_id == id))
+                    .or_else(|| phone.sms_threads.first());
+
+                if let Some(thread) = active_thread {
+                    let hdr_rc = DipRect::new(right_pane.x + 16.0, right_pane.y + 10.0, right_pane.w - 32.0, 36.0);
+                    self.draw_text(
+                        &thread.display_name,
+                        &self.formats.card_title,
+                        DipRect::new(hdr_rc.x, hdr_rc.y, hdr_rc.w, 22.0),
+                        t.text_primary,
+                    );
+                    self.draw_text(
+                        &thread.address,
+                        &self.formats.small,
+                        DipRect::new(hdr_rc.x, hdr_rc.y + 20.0, hdr_rc.w, 16.0),
+                        t.text_muted,
+                    );
+                    if let Ok(db) = solid(rt, t.row_divider) {
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: right_pane.x + 12.0, y: right_pane.y + 50.0 },
+                            D2D_POINT_2F { x: right_pane.x + right_pane.w - 12.0, y: right_pane.y + 50.0 },
+                            &db,
+                            1.0,
+                            None,
+                        );
+                    }
+
+                    let comp_bar = phone_sms_composer_bar_rect(canvas_w, canvas_h);
+                    let msgs_vp = phone_sms_messages_viewport(canvas_w, canvas_h);
+                    let msg_max = compute_phone_sms_messages_max_scroll(
+                        thread.messages.len(),
+                        canvas_w,
+                        canvas_h,
+                    );
+                    let msg_scroll = phone.sms_messages_scroll_y.clamp(0.0, msg_max);
+                    rt.PushAxisAlignedClip(&msgs_vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    let bubble_w = (msgs_vp.w * 0.78).max(150.0);
+                    for (mi, msg) in thread.messages.iter().enumerate() {
+                        let by = msgs_vp.y - msg_scroll + (mi as f32) * PHONE_SMS_MSG_STRIDE;
+                        let bx = if msg.incoming {
+                            msgs_vp.x
+                        } else {
+                            msgs_vp.x + msgs_vp.w - bubble_w
+                        };
+                        let b_rc = DipRect::new(bx, by, bubble_w, PHONE_SMS_BUBBLE_H);
+                        if b_rc.y + b_rc.h < msgs_vp.y - 4.0 || b_rc.y > msgs_vp.y + msgs_vp.h + 4.0 {
+                            continue;
+                        }
+                        let hit = DashboardHit::PhoneSmsCopyMessage(mi);
+                        let hov = vm.hovered == Some(hit);
+                        let prs = vm.pressed == Some(hit);
+                        let (bg, border) = if msg.incoming {
+                            (
+                                if prs {
+                                    t.tile_press
+                                } else if hov {
+                                    t.tile_hover
+                                } else {
+                                    t.tile_rest
+                                },
+                                if hov { t.tile_border_hover } else { t.tile_border },
+                            )
+                        } else {
+                            (
+                                if hov || prs {
+                                    t.accent_bg_hover
+                                } else {
+                                    t.accent_bg
+                                },
+                                if hov { t.accent } else { t.accent_border },
+                            )
+                        };
+                        self.fill_and_stroke_rrect(b_rc, 14.0, bg, border, 1.0);
+                        self.draw_text(
+                            &msg.body,
+                            &self.formats.small_wrap,
+                            DipRect::new(b_rc.x + 12.0, b_rc.y + 7.0, b_rc.w - 24.0, 52.0),
+                            t.text_primary,
+                        );
+                        self.draw_text(
+                            &msg.time_label,
+                            &self.formats.small_right,
+                            DipRect::new(b_rc.x + 12.0, b_rc.y + 60.0, b_rc.w - 24.0, 14.0),
+                            t.text_muted,
+                        );
+                        if let Some(clipped) = intersect_rects(b_rc, msgs_vp) {
+                            hits.push(HitRegion { rect: clipped, hit });
+                        }
+                    }
+                    rt.PopAxisAlignedClip();
+                    self.draw_scrollbar(msgs_vp, msg_scroll, msg_max);
+
+                    // SMS Composer Bar (matches `phone_sms_edit_box_dip`!)
+                    let send_w = 84.0;
+                    let send_btn = DipRect::new(
+                        comp_bar.x + comp_bar.w - send_w,
+                        comp_bar.y + 7.0,
+                        send_w,
+                        34.0,
+                    );
+                    let input_rc = DipRect::new(
+                        comp_bar.x,
+                        comp_bar.y + 6.0,
+                        (send_btn.x - comp_bar.x - 10.0).max(100.0),
+                        36.0,
+                    );
+                    let input_border = if phone.sms_composer_focused {
+                        t.accent_border
+                    } else {
+                        t.tile_border
+                    };
+                    self.fill_and_stroke_rrect(input_rc, 18.0, t.input_bg, input_border, 1.1);
+                    if !phone.sms_composer_focused && phone.sms_composer_text.is_empty() {
+                        self.draw_text(
+                            tr("Scrivi un SMS…"),
+                            &self.formats.small,
+                            DipRect::new(input_rc.x + 14.0, input_rc.y, input_rc.w - 24.0, input_rc.h),
+                            t.text_muted,
+                        );
+                    }
+                    hits.push(HitRegion {
+                        rect: input_rc,
+                        hit: DashboardHit::PhoneSmsFocusInput,
+                    });
+                    self.draw_accent_pill_button(
+                        send_btn,
+                        tr("Invia"),
+                        vm.hovered == Some(DashboardHit::PhoneSmsSend),
+                        vm.pressed == Some(DashboardHit::PhoneSmsSend),
+                        17.0,
+                    );
+                    hits.push(HitRegion {
+                        rect: send_btn,
+                        hit: DashboardHit::PhoneSmsSend,
+                    });
+                } else {
+                    self.draw_text(
+                        tr("Seleziona una conversazione SMS a sinistra"),
+                        &self.formats.small_center_wrap,
+                        DipRect::new(
+                            right_pane.x + 24.0,
+                            right_pane.y + right_pane.h * 0.44,
+                            right_pane.w - 48.0,
+                            36.0,
+                        ),
+                        t.text_muted,
+                    );
+                }
+            }
+            PhoneSubTab::Contacts => {
+                if phone.contacts_permission_missing {
+                    let card_w = vp.w.min(480.0);
+                    let card_rc = DipRect::new(vp.x + (vp.w - card_w) * 0.5, vp.y + 32.0, card_w, 144.0);
+                    self.draw_stage_glass_card(card_rc, 18.0, false);
+                    self.draw_text(
+                        tr("Permesso Contatti richiesto sul telefono"),
+                        &self.formats.title_center,
+                        DipRect::new(card_rc.x + 20.0, card_rc.y + 28.0, card_rc.w - 40.0, 26.0),
+                        t.amber_text,
+                    );
+                    self.draw_text(
+                        tr("Apri Velox sul telefono Android e consenti l'accesso ai Contatti, poi clicca Aggiorna."),
+                        &self.formats.small_center_wrap,
+                        DipRect::new(card_rc.x + 24.0, card_rc.y + 62.0, card_rc.w - 48.0, 56.0),
+                        t.text_secondary,
+                    );
+                    return;
+                }
+
+                if phone.contacts.is_empty() {
+                    let card_w = vp.w.min(460.0);
+                    let card_rc = DipRect::new(vp.x + (vp.w - card_w) * 0.5, vp.y + 32.0, card_w, 136.0);
+                    self.draw_stage_glass_card(card_rc, 18.0, false);
+                    self.draw_text(
+                        tr("Nessun contatto caricato"),
+                        &self.formats.title_center,
+                        DipRect::new(card_rc.x + 20.0, card_rc.y + 30.0, card_rc.w - 40.0, 26.0),
+                        t.text_primary,
+                    );
+                    self.draw_text(
+                        tr("Clicca Aggiorna per sincronizzare la rubrica dal tuo telefono."),
+                        &self.formats.small_center_wrap,
+                        DipRect::new(card_rc.x + 24.0, card_rc.y + 64.0, card_rc.w - 48.0, 44.0),
+                        t.text_secondary,
+                    );
+                    return;
+                }
+
+                let max_scroll = compute_phone_contacts_max_scroll(
+                    phone.contacts.len(),
+                    canvas_w,
+                    canvas_h,
+                );
+                let scroll = phone.contacts_scroll_y.clamp(0.0, max_scroll);
+                rt.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                for (idx, ct) in phone.contacts.iter().enumerate() {
+                    let ry = vp.y - scroll
+                        + (idx as f32) * (PHONE_CONTACT_ROW_H + PHONE_CONTACT_ROW_GAP);
+                    let row_rc = DipRect::new(vp.x, ry, vp.w, PHONE_CONTACT_ROW_H);
+                    if row_rc.y + row_rc.h < vp.y - 4.0 || row_rc.y > vp.y + vp.h + 4.0 {
+                        continue;
+                    }
+                    let dial_hit = DashboardHit::PhoneDialContact(idx);
+                    self.draw_stage_glass_card(row_rc, 16.0, vm.hovered == Some(dial_hit));
+
+                    // Avatar initial pill
+                    let av_rc = DipRect::new(row_rc.x + 14.0, row_rc.y + 13.0, 36.0, 36.0);
+                    self.fill_and_stroke_rrect(av_rc, 18.0, t.accent_bg, t.accent_border, 1.0);
+                    let initial = ct
+                        .display_name
+                        .chars()
+                        .next()
+                        .map(|c| c.to_uppercase().to_string())
+                        .unwrap_or_else(|| "#".to_owned());
+                    self.draw_text(&initial, &self.formats.body_center_bold, av_rc, t.accent);
+
+                    let dial_btn = DipRect::new(
+                        row_rc.x + row_rc.w - 104.0,
+                        row_rc.y + 14.0,
+                        90.0,
+                        34.0,
+                    );
+                    let text_x = av_rc.x + av_rc.w + 14.0;
+                    let text_w = (dial_btn.x - text_x - 14.0).max(80.0);
+                    self.draw_text(
+                        &ct.display_name,
+                        &self.formats.setting_label,
+                        DipRect::new(text_x, row_rc.y + 11.0, text_w, 20.0),
+                        t.text_primary,
+                    );
+                    self.draw_text(
+                        &ct.phone_number,
+                        &self.formats.mono_small,
+                        DipRect::new(text_x, row_rc.y + 33.0, text_w, 18.0),
+                        t.text_secondary,
+                    );
+
+                    self.draw_accent_pill_button(
+                        dial_btn,
+                        tr("Chiama"),
+                        vm.hovered == Some(dial_hit),
+                        vm.pressed == Some(dial_hit),
+                        17.0,
+                    );
+                    if let Some(clipped) = intersect_rects(dial_btn, vp) {
+                        hits.push(HitRegion {
+                            rect: clipped,
+                            hit: dial_hit,
+                        });
+                    }
+                }
+                rt.PopAxisAlignedClip();
+                self.draw_scrollbar(vp, scroll, max_scroll);
+            }
+        }
+    }
 
     unsafe fn draw_share_stage(
         &self,
@@ -4723,6 +7558,7 @@ impl D2dUiRenderer {
         hits: &mut Vec<HitRegion<DashboardHit>>,
     ) {
         let rt = &self.rt;
+        let t = &self.theme;
         let (sx, sw) = stage_content_bounds(canvas_w);
         let slide_y = (1.0 - vm.anim.modal_t.clamp(0.0, 1.0)) * 6.0;
 
@@ -4731,277 +7567,562 @@ impl D2dUiRenderer {
             tr("Condividi questo PC"),
             &self.formats.stage_title,
             DipRect::new(sx, STAGE_HEADER_TOP, sw, 34.0),
-            C_TEXT_PRIMARY,
+            t.text_primary,
         );
         self.draw_text(
-            tr("Inquadra il QR dal telefono o condividi il codice rapido"),
+            tr("Inquadra il QR dal telefono o condividi file e testo senza app"),
             &self.formats.small,
             DipRect::new(sx, STAGE_HEADER_TOP + 34.0, sw, 20.0),
-            C_TEXT_SECONDARY,
+            t.text_secondary,
         );
 
-        // 2. Main Aether Glass Share Card — 1 Primary Method (QR Code + Quick Access Code)
-        let footer_h = 64.0;
-        let footer_gap = 14.0;
-        let card_h = (canvas_h - STAGE_CONTENT_TOP - footer_h - footer_gap - 24.0)
-            .clamp(334.0, 376.0);
-        let card = DipRect::new(sx, STAGE_CONTENT_TOP + slide_y, sw, card_h);
-        self.draw_stage_glass_card(card, 20.0, false);
+        let vp = share_viewport(canvas_w, canvas_h);
+        let max_scroll = compute_share_max_scroll(
+            vm.qr_share.active,
+            vm.web_portal.active,
+            canvas_w,
+            canvas_h,
+        );
+        let clamped_scroll = vm.share_scroll_y.clamp(0.0, max_scroll);
+        rt.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        let mut cursor_y = vp.y - clamped_scroll + slide_y;
 
-        // Left: Crisp `224 × 224` QR Code on white rounded tile
-        let qr_size = 224.0_f32;
-        let qr_x = (card.x + 30.0).floor();
-        let qr_y = (card.y + ((card_h - qr_size - 38.0) * 0.5).max(24.0)).floor();
-        let qr_box = DipRect::new(qr_x, qr_y, qr_size, qr_size);
-        self.fill_rrect(qr_box, 16.0, C_WHITE);
+        // 2. Main Aether Glass Pairing QR Card (subtly dimmed to alpha 0.58 when host is Invisibile)
+        let card = DipRect::new(vp.x, cursor_y, vp.w, SHARE_PAIRING_CARD_H);
+        if card.y + card.h >= vp.y - 4.0 && card.y <= vp.y + vp.h + 4.0 {
+            let dim_layer = if !vm.accepting_connections {
+                rt.CreateLayer(None).ok()
+            } else {
+                None
+            };
+            if let Some(ref layer) = dim_layer {
+                let params = D2D1_LAYER_PARAMETERS {
+                    contentBounds: card.to_d2d(),
+                    geometricMask: std::mem::ManuallyDrop::new(None),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: 0.58,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                };
+                rt.PushLayer(&params, layer);
+            }
+            self.draw_stage_glass_card(card, 20.0, false);
 
-        if let Some(ref qr) = vm.qr_code {
-            const QUIET: usize = 4;
-            let total_mods = qr.size + QUIET * 2;
-            let mod_dip = ((qr_size as usize) / total_mods).max(2);
-            let render_px = (total_mods * mod_dip) as f32;
-            let ox = (qr_x + (qr_size - render_px) * 0.5).floor();
-            let oy = (qr_y + (qr_size - render_px) * 0.5).floor();
+            let qr_size = 212.0_f32;
+            let qr_x = (card.x + 28.0).floor();
+            let qr_y = (card.y + 24.0).floor();
+            let qr_box = DipRect::new(qr_x, qr_y, qr_size, qr_size);
+            self.fill_rrect(qr_box, 16.0, C_WHITE);
 
-            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-            if let Ok(white_b) = solid(rt, C_WHITE) {
-                rt.FillRectangle(
-                    &D2D_RECT_F {
-                        left: ox,
-                        top: oy,
-                        right: ox + render_px,
-                        bottom: oy + render_px,
-                    },
-                    &white_b,
+            if let Some(ref qr) = vm.qr_code {
+                self.draw_qr_matrix(qr, qr_x, qr_y, qr_size);
+            } else {
+                let err_msg = vm
+                    .qr_error
+                    .as_deref()
+                    .unwrap_or_else(|| tr("Preparazione QR Code in corso..."));
+                self.draw_text(
+                    err_msg,
+                    &self.formats.small_center_wrap,
+                    DipRect::new(qr_x + 14.0, qr_y + 74.0, qr_size - 28.0, 64.0),
+                    t.text_muted,
                 );
             }
-            if let Ok(black_b) = solid(rt, C_BLACK) {
-                let m = mod_dip as f32;
-                for y in 0..qr.size {
-                    let top = oy + ((y + QUIET) as f32) * m;
-                    let mut x = 0usize;
-                    while x < qr.size {
-                        if qr.get(x, y) {
-                            let start_x = x;
-                            while x < qr.size && qr.get(x, y) {
-                                x += 1;
-                            }
-                            let left = ox + ((start_x + QUIET) as f32) * m;
-                            let right = ox + ((x + QUIET) as f32) * m;
-                            rt.FillRectangle(
-                                &D2D_RECT_F {
-                                    left,
-                                    top,
-                                    right,
-                                    bottom: top + m,
-                                },
-                                &black_b,
-                            );
-                        } else {
-                            x += 1;
-                        }
+
+            self.draw_text(
+                tr("Inquadra con la fotocamera o con Velox"),
+                &self.formats.small_center_wrap,
+                DipRect::new(qr_x, qr_y + qr_size + 10.0, qr_size, 36.0),
+                t.text_secondary,
+            );
+
+            let rx = qr_x + qr_size + 30.0;
+            let rw = (card.x + card.w - 28.0 - rx).max(220.0);
+            let code_card = DipRect::new(rx, qr_y + 6.0, rw, 94.0);
+            self.fill_and_stroke_rrect(code_card, 18.0, t.accent_bg, t.accent_border, 1.1);
+            self.draw_top_rim(code_card, 18.0, 0.16);
+            self.draw_text(
+                tr("CODICE DI ACCESSO RAPIDO"),
+                &self.formats.section,
+                DipRect::new(code_card.x + 18.0, code_card.y + 12.0, rw - 36.0, 14.0),
+                t.accent,
+            );
+            let code_display = if vm.qr_access_code.trim().is_empty() {
+                "---- ----"
+            } else {
+                vm.qr_access_code.as_str()
+            };
+            self.draw_text(
+                code_display,
+                &self.formats.share_code_mono,
+                DipRect::new(code_card.x + 18.0, code_card.y + 36.0, rw - 36.0, 44.0),
+                t.text_primary,
+            );
+
+            let btn_y = code_card.y + code_card.h + 16.0;
+            let btn_h = 38.0;
+            let cp_code_w = (rw * 0.52).clamp(124.0, 162.0);
+            let cp_link_w = (rw - cp_code_w - 10.0).clamp(104.0, 148.0);
+            let cp_code = DipRect::new(rx, btn_y, cp_code_w, btn_h);
+            let cp_link = DipRect::new(rx + cp_code_w + 10.0, btn_y, cp_link_w, btn_h);
+
+            self.draw_accent_pill_button(
+                cp_code,
+                tr("Copia Codice"),
+                vm.hovered == Some(DashboardHit::QrCopyCode),
+                vm.pressed == Some(DashboardHit::QrCopyCode),
+                btn_h * 0.5,
+            );
+            if let Some(clipped) = intersect_rects(cp_code, vp) {
+                hits.push(HitRegion {
+                    rect: clipped,
+                    hit: DashboardHit::QrCopyCode,
+                });
+            }
+
+            self.draw_glass_pill_button(
+                cp_link,
+                tr("Copia Link"),
+                vm.hovered == Some(DashboardHit::QrCopyLink),
+                vm.pressed == Some(DashboardHit::QrCopyLink),
+                btn_h * 0.5,
+            );
+            if let Some(clipped) = intersect_rects(cp_link, vp) {
+                hits.push(HitRegion {
+                    rect: clipped,
+                    hit: DashboardHit::QrCopyLink,
+                });
+            }
+
+            let note_y = btn_y + btn_h + 14.0;
+            let note_txt = if vm.accepting_connections {
+                tr("Chiunque abbia questo codice o inquadri il QR può richiedere l'accesso.")
+            } else {
+                tr("Modalità Invisibile attiva: riattiva Online nella barra laterale per accettare nuove connessioni.")
+            };
+            self.draw_text(
+                note_txt,
+                &self.formats.small_wrap,
+                DipRect::new(rx, note_y, rw, 36.0),
+                t.text_muted,
+            );
+
+            if !vm.qr_feedback.is_empty() {
+                self.draw_text(
+                    &vm.qr_feedback,
+                    &self.formats.small,
+                    DipRect::new(rx, note_y + 38.0, rw, 20.0),
+                    if vm.qr_feedback_is_err {
+                        t.red_text
+                    } else {
+                        t.green_text
+                    },
+                );
+            }
+            if dim_layer.is_some() {
+                rt.PopLayer();
+            }
+        }
+        cursor_y += SHARE_PAIRING_CARD_H + SHARE_CARD_GAP;
+
+        // 2b. Dedicated Velox Web Zero-Install Card ("Velox Web — iPhone, Mac & Linux (senza app)")
+        let wp_h = if vm.web_portal.active {
+            SHARE_WEB_PORTAL_CARD_ACTIVE_H
+        } else {
+            SHARE_WEB_PORTAL_CARD_IDLE_H
+        };
+        let wp_card = DipRect::new(vp.x, cursor_y, vp.w, wp_h);
+        if wp_card.y + wp_card.h >= vp.y - 4.0 && wp_card.y <= vp.y + vp.h + 4.0 {
+            self.draw_stage_glass_card(wp_card, 20.0, false);
+            if !vm.web_portal.active {
+                self.draw_text(
+                    tr("VELOX WEB — IPHONE, MAC & LINUX (SENZA APP)"),
+                    &self.formats.section,
+                    DipRect::new(wp_card.x + 22.0, wp_card.y + 16.0, wp_card.w - 44.0, 16.0),
+                    t.accent,
+                );
+                self.draw_text(
+                    tr("Apri schermo live, touchpad, audio, appunti, Drop e caricamento file da qualsiasi browser in rete LAN (zero installazione)."),
+                    &self.formats.small_wrap,
+                    DipRect::new(wp_card.x + 22.0, wp_card.y + 36.0, wp_card.w - 44.0, 34.0),
+                    t.text_secondary,
+                );
+                let start_btn = DipRect::new(wp_card.x + 22.0, wp_card.y + 82.0, 178.0, 36.0);
+                let start_lbl = if vm.web_portal.starting {
+                    tr("Avvio Velox Web…")
+                } else {
+                    tr("Avvia Velox Web")
+                };
+                self.draw_accent_pill_button(
+                    start_btn,
+                    start_lbl,
+                    vm.hovered == Some(DashboardHit::WebPortalToggle),
+                    vm.pressed == Some(DashboardHit::WebPortalToggle),
+                    18.0,
+                );
+                if let Some(clipped) = intersect_rects(start_btn, vp) {
+                    hits.push(HitRegion {
+                        rect: clipped,
+                        hit: DashboardHit::WebPortalToggle,
+                    });
+                }
+                if let Some(ref err) = vm.web_portal.error {
+                    self.draw_text(
+                        err,
+                        &self.formats.small,
+                        DipRect::new(
+                            start_btn.x + start_btn.w + 14.0,
+                            start_btn.y + 8.0,
+                            (wp_card.w - start_btn.w - 58.0).max(120.0),
+                            22.0,
+                        ),
+                        t.red_text,
+                    );
+                }
+            } else {
+                let wqr_sz = 166.0_f32;
+                let wqr_x = (wp_card.x + 22.0).floor();
+                let wqr_y = (wp_card.y + (wp_card.h - wqr_sz) * 0.5).floor();
+                self.fill_rrect(DipRect::new(wqr_x, wqr_y, wqr_sz, wqr_sz), 14.0, C_WHITE);
+                if let Some(ref qr) = vm.web_portal.qr_code {
+                    self.draw_qr_matrix(qr, wqr_x, wqr_y, wqr_sz);
+                }
+
+                let ix = wqr_x + wqr_sz + 24.0;
+                let iw = (wp_card.x + wp_card.w - 22.0 - ix).max(210.0);
+                self.draw_glow_dot(ix + 5.0, wp_card.y + 24.0, 3.8, C_GREEN);
+                self.draw_text(
+                    tr("VELOX WEB ATTIVO — IPHONE, MAC & LINUX"),
+                    &self.formats.section,
+                    DipRect::new(ix + 16.0, wp_card.y + 16.0, iw - 16.0, 16.0),
+                    t.green_text,
+                );
+                self.draw_text(
+                    &vm.web_portal.base_url,
+                    &self.formats.mono_small,
+                    DipRect::new(ix, wp_card.y + 38.0, iw, 20.0),
+                    t.accent,
+                );
+
+                // 6-digit pairing code chip (`482 910`) + connected browser clients counter
+                let pin_pill = DipRect::new(ix, wp_card.y + 66.0, 148.0, 38.0);
+                self.fill_and_stroke_rrect(pin_pill, 12.0, t.accent_bg, t.accent_border, 1.0);
+                self.draw_text(
+                    &vm.web_portal.pair_code_display,
+                    &self.formats.title_center,
+                    pin_pill,
+                    t.text_primary,
+                );
+                if let Some(clipped) = intersect_rects(pin_pill, vp) {
+                    hits.push(HitRegion {
+                        rect: clipped,
+                        hit: DashboardHit::WebPortalCopyCode,
+                    });
+                }
+
+                let cli_count = vm.web_portal.connected_clients;
+                let cli_label = match cli_count {
+                    0 => tr("Nessun browser connesso").to_owned(),
+                    1 => tr("1 browser connesso").to_owned(),
+                    n => pick(format!("{n} browser connessi"), format!("{n} browsers connected")),
+                };
+                self.draw_text(
+                    &cli_label,
+                    &self.formats.small,
+                    DipRect::new(
+                        pin_pill.x + pin_pill.w + 14.0,
+                        pin_pill.y + 9.0,
+                        (iw - pin_pill.w - 14.0).max(80.0),
+                        20.0,
+                    ),
+                    if cli_count > 0 {
+                        t.green_text
+                    } else {
+                        t.text_secondary
+                    },
+                );
+
+                self.draw_text(
+                    &vm.web_portal.status_label,
+                    &self.formats.small,
+                    DipRect::new(ix, wp_card.y + 114.0, iw, 20.0),
+                    t.text_secondary,
+                );
+
+                let ab_y = wp_card.y + 148.0;
+                let cp_link = DipRect::new(ix, ab_y, 124.0, 34.0);
+                let stop_btn = DipRect::new(cp_link.x + cp_link.w + 10.0, ab_y, 92.0, 34.0);
+                self.draw_accent_pill_button(
+                    cp_link,
+                    tr("Copia link"),
+                    vm.hovered == Some(DashboardHit::WebPortalCopyLink),
+                    vm.pressed == Some(DashboardHit::WebPortalCopyLink),
+                    17.0,
+                );
+                if let Some(clipped) = intersect_rects(cp_link, vp) {
+                    hits.push(HitRegion {
+                        rect: clipped,
+                        hit: DashboardHit::WebPortalCopyLink,
+                    });
+                }
+                self.draw_danger_button(
+                    stop_btn,
+                    tr("Ferma"),
+                    vm.hovered == Some(DashboardHit::WebPortalToggle),
+                    vm.pressed == Some(DashboardHit::WebPortalToggle),
+                );
+                if let Some(clipped) = intersect_rects(stop_btn, vp) {
+                    hits.push(HitRegion {
+                        rect: clipped,
+                        hit: DashboardHit::WebPortalToggle,
+                    });
+                }
+            }
+        }
+        cursor_y += wp_h + SHARE_CARD_GAP;
+
+        // 3. NEW Zero-Install Share by QR Card ("Condividi file o testo via QR (senza app)")
+        let qrs_h = if vm.qr_share.active {
+            SHARE_QR_SHARE_CARD_ACTIVE_H
+        } else {
+            SHARE_QR_SHARE_CARD_IDLE_H
+        };
+        let qrs_card = DipRect::new(vp.x, cursor_y, vp.w, qrs_h);
+        if qrs_card.y + qrs_card.h >= vp.y - 4.0 && qrs_card.y <= vp.y + vp.h + 4.0 {
+            self.draw_stage_glass_card(qrs_card, 20.0, false);
+            if !vm.qr_share.active {
+                self.draw_text(
+                    tr("CONDIVIDI FILE O TESTO VIA QR (SENZA APP)"),
+                    &self.formats.section,
+                    DipRect::new(qrs_card.x + 22.0, qrs_card.y + 16.0, qrs_card.w - 44.0, 16.0),
+                    t.accent,
+                );
+                self.draw_text(
+                    tr("Genera un QR temporaneo sulla tua rete LAN: qualsiasi telefono può scaricare il file o copiare il testo dal browser."),
+                    &self.formats.small_wrap,
+                    DipRect::new(qrs_card.x + 22.0, qrs_card.y + 36.0, qrs_card.w - 44.0, 32.0),
+                    t.text_secondary,
+                );
+                let b_y = qrs_card.y + 76.0;
+                let pick_btn = DipRect::new(qrs_card.x + 22.0, b_y, 152.0, 36.0);
+                let clip_btn = DipRect::new(pick_btn.x + pick_btn.w + 10.0, b_y, 168.0, 36.0);
+                self.draw_accent_pill_button(
+                    pick_btn,
+                    tr("Scegli file…"),
+                    vm.hovered == Some(DashboardHit::QrSharePickFile),
+                    vm.pressed == Some(DashboardHit::QrSharePickFile),
+                    18.0,
+                );
+                if let Some(clipped) = intersect_rects(pick_btn, vp) {
+                    hits.push(HitRegion {
+                        rect: clipped,
+                        hit: DashboardHit::QrSharePickFile,
+                    });
+                }
+                self.draw_glass_pill_button(
+                    clip_btn,
+                    tr("Condividi appunti"),
+                    vm.hovered == Some(DashboardHit::QrShareClipboard),
+                    vm.pressed == Some(DashboardHit::QrShareClipboard),
+                    18.0,
+                );
+                if let Some(clipped) = intersect_rects(clip_btn, vp) {
+                    hits.push(HitRegion {
+                        rect: clipped,
+                        hit: DashboardHit::QrShareClipboard,
+                    });
+                }
+            } else {
+                // Active Zero-Install QR Share view
+                let sqr_sz = 160.0_f32;
+                let sqr_x = (qrs_card.x + 22.0).floor();
+                let sqr_y = (qrs_card.y + (qrs_card.h - sqr_sz) * 0.5).floor();
+                self.fill_rrect(DipRect::new(sqr_x, sqr_y, sqr_sz, sqr_sz), 14.0, C_WHITE);
+                if let Some(ref qr) = vm.qr_share.qr_code {
+                    self.draw_qr_matrix(qr, sqr_x, sqr_y, sqr_sz);
+                }
+
+                let ix = sqr_x + sqr_sz + 24.0;
+                let iw = (qrs_card.x + qrs_card.w - 22.0 - ix).max(200.0);
+                self.draw_glow_dot(ix + 5.0, qrs_card.y + 24.0, 3.8, C_GREEN);
+                let share_header = if vm.qr_share.is_file {
+                    tr("CONDIVISIONE FILE VIA QR (SENZA APP)")
+                } else {
+                    tr("CONDIVISIONE QR ATTIVA (SENZA APP)")
+                };
+                self.draw_text(
+                    share_header,
+                    &self.formats.section,
+                    DipRect::new(ix + 16.0, qrs_card.y + 16.0, iw - 16.0, 16.0),
+                    t.green_text,
+                );
+                self.draw_text(
+                    &vm.qr_share.title,
+                    &self.formats.card_title,
+                    DipRect::new(ix, qrs_card.y + 38.0, iw, 24.0),
+                    t.text_primary,
+                );
+                self.draw_text(
+                    &vm.qr_share.url,
+                    &self.formats.mono_small,
+                    DipRect::new(ix, qrs_card.y + 66.0, iw, 20.0),
+                    t.accent,
+                );
+                self.draw_text(
+                    &vm.qr_share.status_label,
+                    &self.formats.small,
+                    DipRect::new(ix, qrs_card.y + 92.0, iw, 20.0),
+                    t.text_secondary,
+                );
+
+                let ab_y = qrs_card.y + 126.0;
+                let cp_url = DipRect::new(ix, ab_y, 118.0, 34.0);
+                let stop_btn = DipRect::new(cp_url.x + cp_url.w + 8.0, ab_y, 88.0, 34.0);
+                let new_btn = DipRect::new(stop_btn.x + stop_btn.w + 8.0, ab_y, 114.0, 34.0);
+                self.draw_accent_pill_button(
+                    cp_url,
+                    tr("Copia link"),
+                    vm.hovered == Some(DashboardHit::QrShareCopyUrl),
+                    vm.pressed == Some(DashboardHit::QrShareCopyUrl),
+                    17.0,
+                );
+                if let Some(clipped) = intersect_rects(cp_url, vp) {
+                    hits.push(HitRegion {
+                        rect: clipped,
+                        hit: DashboardHit::QrShareCopyUrl,
+                    });
+                }
+                self.draw_danger_button(
+                    stop_btn,
+                    tr("Ferma"),
+                    vm.hovered == Some(DashboardHit::QrShareStop),
+                    vm.pressed == Some(DashboardHit::QrShareStop),
+                );
+                if let Some(clipped) = intersect_rects(stop_btn, vp) {
+                    hits.push(HitRegion {
+                        rect: clipped,
+                        hit: DashboardHit::QrShareStop,
+                    });
+                }
+                if new_btn.x + new_btn.w <= qrs_card.x + qrs_card.w - 16.0 {
+                    self.draw_glass_pill_button(
+                        new_btn,
+                        tr("Scegli file…"),
+                        vm.hovered == Some(DashboardHit::QrSharePickFile),
+                        vm.pressed == Some(DashboardHit::QrSharePickFile),
+                        17.0,
+                    );
+                    if let Some(clipped) = intersect_rects(new_btn, vp) {
+                        hits.push(HitRegion {
+                            rect: clipped,
+                            hit: DashboardHit::QrSharePickFile,
+                        });
                     }
                 }
             }
-            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        } else {
-            let err_msg = vm
-                .qr_error
-                .as_deref()
-                .unwrap_or_else(|| tr("Preparazione QR Code in corso..."));
+        }
+        cursor_y += qrs_h + SHARE_CARD_GAP;
+
+        // 4. Quiet Secondary Footer Card (`Questo PC` + `Rinomina` | `Tag amico` + `Copia Tag`)
+        let footer = DipRect::new(vp.x, cursor_y, vp.w, SHARE_FOOTER_CARD_H);
+        if footer.y + footer.h >= vp.y - 4.0 && footer.y <= vp.y + vp.h + 4.0 {
+            self.draw_stage_glass_card(footer, 20.0, false);
+
+            let mid_x = footer.x + footer.w * 0.5;
+            if let Ok(db) = solid(rt, t.row_divider) {
+                rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: mid_x,
+                        y: footer.y + 14.0,
+                    },
+                    D2D_POINT_2F {
+                        x: mid_x,
+                        y: footer.y + footer.h - 14.0,
+                    },
+                    &db,
+                    1.0,
+                    None,
+                );
+            }
+
+            let ren_btn = DipRect::new(mid_x - 16.0 - 88.0, footer.y + 17.0, 88.0, 30.0);
             self.draw_text(
-                err_msg,
-                &self.formats.small_center_wrap,
-                DipRect::new(qr_x + 14.0, qr_y + 80.0, qr_size - 28.0, 64.0),
-                C_TEXT_MUTED,
+                tr("QUESTO PC"),
+                &self.formats.section,
+                DipRect::new(
+                    footer.x + 20.0,
+                    footer.y + 12.0,
+                    ren_btn.x - footer.x - 28.0,
+                    14.0,
+                ),
+                t.text_muted,
             );
-        }
-
-        self.draw_text(
-            tr("Inquadra con la fotocamera o con Velox"),
-            &self.formats.small_center_wrap,
-            DipRect::new(qr_x, qr_y + qr_size + 12.0, qr_size, 36.0),
-            C_TEXT_SECONDARY,
-        );
-
-        // Right column: Prominent Quick Access Code + 2 Full-Pill Buttons + Security Note
-        let rx = qr_x + qr_size + 34.0;
-        let rw = (card.x + card.w - 30.0 - rx).max(240.0);
-        let code_y = qr_y + 10.0;
-
-        let code_card = DipRect::new(rx, code_y, rw, 98.0);
-        self.fill_and_stroke_rrect(
-            code_card,
-            18.0,
-            rgba(0x0A, 0x84, 0xFF, 0.10),
-            rgba(0x6E, 0xB5, 0xFF, 0.28),
-            1.1,
-        );
-        self.draw_top_rim(code_card, 18.0, 0.16);
-        self.draw_text(
-            tr("CODICE DI ACCESSO RAPIDO"),
-            &self.formats.section,
-            DipRect::new(code_card.x + 18.0, code_card.y + 14.0, rw - 36.0, 14.0),
-            C_ACCENT_PILL,
-        );
-        let code_display = if vm.qr_access_code.trim().is_empty() {
-            "---- ----"
-        } else {
-            vm.qr_access_code.as_str()
-        };
-        self.draw_text(
-            code_display,
-            &self.formats.share_code_mono,
-            DipRect::new(code_card.x + 18.0, code_card.y + 38.0, rw - 36.0, 44.0),
-            C_TEXT_PRIMARY,
-        );
-
-        // Primary Action Pills (`Copia Codice` + `Copia Link`, `h: 40 DIP`, full pill `radius: 20`)
-        let btn_y = code_card.y + code_card.h + 18.0;
-        let btn_h = 40.0;
-        let cp_code_w = (rw * 0.52).clamp(132.0, 168.0);
-        let cp_link_w = (rw - cp_code_w - 10.0).clamp(112.0, 152.0);
-        let cp_code = DipRect::new(rx, btn_y, cp_code_w, btn_h);
-        let cp_link = DipRect::new(rx + cp_code_w + 10.0, btn_y, cp_link_w, btn_h);
-
-        self.draw_accent_pill_button(
-            cp_code,
-            tr("Copia Codice"),
-            vm.hovered == Some(DashboardHit::QrCopyCode),
-            vm.pressed == Some(DashboardHit::QrCopyCode),
-            btn_h * 0.5,
-        );
-        hits.push(HitRegion {
-            rect: cp_code,
-            hit: DashboardHit::QrCopyCode,
-        });
-
-        self.draw_glass_pill_button(
-            cp_link,
-            tr("Copia Link"),
-            vm.hovered == Some(DashboardHit::QrCopyLink),
-            vm.pressed == Some(DashboardHit::QrCopyLink),
-            btn_h * 0.5,
-        );
-        hits.push(HitRegion {
-            rect: cp_link,
-            hit: DashboardHit::QrCopyLink,
-        });
-
-        // Clean full-width security note beneath buttons
-        let note_y = btn_y + btn_h + 16.0;
-        self.draw_text(
-            tr("Chiunque abbia questo codice o inquadri il QR può richiedere l'accesso."),
-            &self.formats.small_wrap,
-            DipRect::new(rx, note_y, rw, 36.0),
-            C_TEXT_MUTED,
-        );
-
-        if !vm.qr_feedback.is_empty() {
             self.draw_text(
-                &vm.qr_feedback,
-                &self.formats.small,
-                DipRect::new(rx, note_y + 40.0, rw, 20.0),
-                if vm.qr_feedback_is_err {
-                    C_RED_SOFT_TEXT
-                } else {
-                    C_GREEN_LIGHT
-                },
+                &vm.device_name,
+                &self.formats.setting_label,
+                DipRect::new(
+                    footer.x + 20.0,
+                    footer.y + 28.0,
+                    ren_btn.x - footer.x - 28.0,
+                    22.0,
+                ),
+                t.text_primary,
             );
+            self.draw_glass_pill_button(
+                ren_btn,
+                tr("Rinomina"),
+                vm.hovered == Some(DashboardHit::RenameThisPc),
+                vm.pressed == Some(DashboardHit::RenameThisPc),
+                ren_btn.h * 0.5,
+            );
+            if let Some(clipped) = intersect_rects(ren_btn, vp) {
+                hits.push(HitRegion {
+                    rect: clipped,
+                    hit: DashboardHit::RenameThisPc,
+                });
+            }
+
+            let cp_tag = DipRect::new(footer.x + footer.w - 16.0 - 94.0, footer.y + 17.0, 94.0, 30.0);
+            self.draw_text(
+                tr("IL TUO TAG AMICO"),
+                &self.formats.section,
+                DipRect::new(
+                    mid_x + 20.0,
+                    footer.y + 12.0,
+                    cp_tag.x - mid_x - 28.0,
+                    14.0,
+                ),
+                t.text_muted,
+            );
+            self.draw_text(
+                &vm.user_tag_display,
+                &self.formats.mono_small,
+                DipRect::new(
+                    mid_x + 20.0,
+                    footer.y + 28.0,
+                    cp_tag.x - mid_x - 28.0,
+                    22.0,
+                ),
+                t.text_primary,
+            );
+            self.draw_glass_pill_button(
+                cp_tag,
+                tr("Copia Tag"),
+                vm.hovered == Some(DashboardHit::QrCopyTag),
+                vm.pressed == Some(DashboardHit::QrCopyTag),
+                cp_tag.h * 0.5,
+            );
+            if let Some(clipped) = intersect_rects(cp_tag, vp) {
+                hits.push(HitRegion {
+                    rect: clipped,
+                    hit: DashboardHit::QrCopyTag,
+                });
+            }
         }
 
-        // 3. Quiet Secondary Footer Card (`Questo PC` + `Rinomina` | `Tag amico` + `Copia Tag`)
-        let footer = DipRect::new(sx, card.y + card.h + footer_gap, sw, footer_h);
-        self.draw_stage_glass_card(footer, 20.0, false);
-
-        let mid_x = footer.x + footer.w * 0.5;
-        if let Ok(db) = solid(rt, C_ROW_DIVIDER) {
-            rt.DrawLine(
-                D2D_POINT_2F {
-                    x: mid_x,
-                    y: footer.y + 14.0,
-                },
-                D2D_POINT_2F {
-                    x: mid_x,
-                    y: footer.y + footer.h - 14.0,
-                },
-                &db,
-                1.0,
-                None,
-            );
-        }
-
-        // Left half: This PC Name + Rename pill
-        let ren_btn = DipRect::new(mid_x - 16.0 - 88.0, footer.y + 17.0, 88.0, 30.0);
-        self.draw_text(
-            tr("QUESTO PC"),
-            &self.formats.section,
-            DipRect::new(
-                footer.x + 20.0,
-                footer.y + 12.0,
-                ren_btn.x - footer.x - 28.0,
-                14.0,
-            ),
-            C_TEXT_MUTED,
-        );
-        self.draw_text(
-            &vm.device_name,
-            &self.formats.setting_label,
-            DipRect::new(
-                footer.x + 20.0,
-                footer.y + 28.0,
-                ren_btn.x - footer.x - 28.0,
-                22.0,
-            ),
-            C_TEXT_PRIMARY,
-        );
-        self.draw_glass_pill_button(
-            ren_btn,
-            tr("Rinomina"),
-            vm.hovered == Some(DashboardHit::RenameThisPc),
-            vm.pressed == Some(DashboardHit::RenameThisPc),
-            ren_btn.h * 0.5,
-        );
-        hits.push(HitRegion {
-            rect: ren_btn,
-            hit: DashboardHit::RenameThisPc,
-        });
-
-        // Right half: Secondary Friend Tag + Copy Tag pill
-        let cp_tag = DipRect::new(footer.x + footer.w - 16.0 - 94.0, footer.y + 17.0, 94.0, 30.0);
-        self.draw_text(
-            tr("IL TUO TAG AMICO"),
-            &self.formats.section,
-            DipRect::new(
-                mid_x + 20.0,
-                footer.y + 12.0,
-                cp_tag.x - mid_x - 28.0,
-                14.0,
-            ),
-            C_TEXT_MUTED,
-        );
-        self.draw_text(
-            &vm.user_tag_display,
-            &self.formats.mono_small,
-            DipRect::new(
-                mid_x + 20.0,
-                footer.y + 28.0,
-                cp_tag.x - mid_x - 28.0,
-                22.0,
-            ),
-            C_TEXT_PRIMARY,
-        );
-        self.draw_glass_pill_button(
-            cp_tag,
-            tr("Copia Tag"),
-            vm.hovered == Some(DashboardHit::QrCopyTag),
-            vm.pressed == Some(DashboardHit::QrCopyTag),
-            cp_tag.h * 0.5,
-        );
-        hits.push(HitRegion {
-            rect: cp_tag,
-            hit: DashboardHit::QrCopyTag,
-        });
+        rt.PopAxisAlignedClip();
+        self.draw_scrollbar(vp, clamped_scroll, max_scroll);
     }
 
     // ── Main Stage: `NavView::Settings` (`Impostazioni`) ──────────────────────────────────────
@@ -5014,6 +8135,7 @@ impl D2dUiRenderer {
         hits: &mut Vec<HitRegion<DashboardHit>>,
     ) {
         let rt = &self.rt;
+        let t = &self.theme;
         let (sx, sw) = stage_content_bounds(canvas_w);
 
         // 1. Stage Header
@@ -5021,7 +8143,7 @@ impl D2dUiRenderer {
             tr("Impostazioni"),
             &self.formats.stage_title,
             DipRect::new(sx, STAGE_HEADER_TOP, 260.0, 34.0),
-            C_TEXT_PRIMARY,
+            t.text_primary,
         );
         let sub = format!(
             "Velox {} · {}",
@@ -5032,7 +8154,7 @@ impl D2dUiRenderer {
             &sub,
             &self.formats.small,
             DipRect::new(sx, STAGE_HEADER_TOP + 36.0, sw * 0.60, 20.0),
-            C_TEXT_SECONDARY,
+            t.text_secondary,
         );
 
         if !vm.settings_feedback.is_empty() {
@@ -5041,9 +8163,9 @@ impl D2dUiRenderer {
                 &self.formats.small_right,
                 DipRect::new(sx + sw * 0.42, STAGE_HEADER_TOP + 12.0, sw * 0.58, 28.0),
                 if vm.settings_feedback_is_err {
-                    C_AMBER
+                    t.amber_text
                 } else {
-                    C_GREEN_LIGHT
+                    t.green_text
                 },
             );
         }
@@ -5061,7 +8183,7 @@ impl D2dUiRenderer {
         let base_y = vp.y - clamped_scroll + slide_y;
         rt.PushAxisAlignedClip(&vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-        let div_brush = solid(rt, C_ROW_DIVIDER).ok();
+        let div_brush = solid(rt, t.row_divider).ok();
         let seg_track_w = (vp.w * 0.43).clamp(242.0, 344.0);
 
         // ── Section 1: GENERALE ───────────────────────────────────────────────────────────────
@@ -5071,20 +8193,167 @@ impl D2dUiRenderer {
             tr("GENERALE"),
             &self.formats.section,
             DipRect::new(vp.x + 18.0, base_y + 12.0, 240.0, 16.0),
-            C_ACCENT_PILL,
+            t.accent,
         );
 
         let gen_row_y = |idx: usize| base_y + 34.0 + (idx as f32) * SETTINGS_GENERAL_ROW_H;
 
-        // Row 0: Qualità streaming (spostata qui dalla Home)
-        let qual_track_w = (vp.w * 0.42).clamp(242.0, 276.0);
+        // Row 0: Tema (`Scuro` / `Chiaro` / `Sistema`)
+        let theme_track_w = (vp.w * 0.42).clamp(242.0, 276.0);
         self.draw_settings_row_header(
             vp.x,
             vp.w,
             gen_row_y(0),
             SETTINGS_GENERAL_ROW_H,
-            qual_track_w + 26.0,
+            theme_track_w + 26.0,
             false,
+            &div_brush,
+            tr("Tema"),
+            tr("Aspetto chiaro, scuro o automatico con Windows"),
+        );
+        self.draw_segmented_track_clipped(
+            DipRect::new(
+                vp.x + vp.w - theme_track_w - 16.0,
+                gen_row_y(0) + 8.0,
+                theme_track_w,
+                32.0,
+            ),
+            &[
+                SettingOptionSpec {
+                    label: tr("Scuro"),
+                    weight: 1.0,
+                    hit: DashboardHit::SettingUiTheme(UiThemeMode::Dark),
+                    active: vm.settings.ui_theme_mode == UiThemeMode::Dark,
+                },
+                SettingOptionSpec {
+                    label: tr("Chiaro"),
+                    weight: 1.0,
+                    hit: DashboardHit::SettingUiTheme(UiThemeMode::Light),
+                    active: vm.settings.ui_theme_mode == UiThemeMode::Light,
+                },
+                SettingOptionSpec {
+                    label: tr("Sistema"),
+                    weight: 1.1,
+                    hit: DashboardHit::SettingUiTheme(UiThemeMode::System),
+                    active: vm.settings.ui_theme_mode == UiThemeMode::System,
+                },
+            ],
+            vm,
+            vp,
+            hits,
+        );
+
+        // Row 1: Stile (`Glass` / `Simple`)
+        self.draw_settings_row_header(
+            vp.x,
+            vp.w,
+            gen_row_y(1),
+            SETTINGS_GENERAL_ROW_H,
+            210.0,
+            true,
+            &div_brush,
+            tr("Stile"),
+            tr("Superfici Glass con aurora oppure Simple minimale"),
+        );
+        self.draw_segmented_track_clipped(
+            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(1) + 8.0, 180.0, 32.0),
+            &[
+                SettingOptionSpec {
+                    label: "Glass",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingUiStyle(UiStyleMode::Glass),
+                    active: vm.settings.ui_style_mode == UiStyleMode::Glass,
+                },
+                SettingOptionSpec {
+                    label: "Simple",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingUiStyle(UiStyleMode::Simple),
+                    active: vm.settings.ui_style_mode == UiStyleMode::Simple,
+                },
+            ],
+            vm,
+            vp,
+            hits,
+        );
+
+        // Row 2: Accento (6 swatches: Sky, Indigo, Emerald, Amber, Rose, Violet)
+        let accent_bar_w = 216.0_f32;
+        self.draw_settings_row_header(
+            vp.x,
+            vp.w,
+            gen_row_y(2),
+            SETTINGS_GENERAL_ROW_H,
+            accent_bar_w + 26.0,
+            true,
+            &div_brush,
+            tr("Accento"),
+            tr("Colore principale di pulsanti, pillole attive e Drop"),
+        );
+        let accents = [
+            UiAccentColor::Sky,
+            UiAccentColor::Indigo,
+            UiAccentColor::Emerald,
+            UiAccentColor::Amber,
+            UiAccentColor::Rose,
+            UiAccentColor::Violet,
+        ];
+        let swatch_sz = 28.0_f32;
+        let swatch_gap = 8.0_f32;
+        let total_sw_w = (accents.len() as f32) * swatch_sz
+            + ((accents.len().saturating_sub(1)) as f32) * swatch_gap;
+        let sw_start_x = vp.x + vp.w - 16.0 - total_sw_w;
+        let sw_y = gen_row_y(2) + (SETTINGS_GENERAL_ROW_H - swatch_sz) * 0.5;
+        for (idx, accent) in accents.into_iter().enumerate() {
+            let sw_rc = DipRect::new(
+                sw_start_x + (idx as f32) * (swatch_sz + swatch_gap),
+                sw_y,
+                swatch_sz,
+                swatch_sz,
+            );
+            let hit = DashboardHit::SettingUiAccent(accent);
+            let selected = vm.settings.ui_accent_color == accent;
+            let hov = vm.hovered == Some(hit);
+            let col = ThemePalette::accent_swatch_color(accent);
+            let cx = sw_rc.x + sw_rc.w * 0.5;
+            let cy = sw_rc.y + sw_rc.h * 0.5;
+            if selected || hov {
+                if let Ok(rb) = solid(rt, if selected { t.text_primary } else { t.tile_border_hover }) {
+                    rt.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: 13.0,
+                            radiusY: 13.0,
+                        },
+                        &rb,
+                        if selected { 2.0 } else { 1.3 },
+                        None,
+                    );
+                }
+            }
+            if let Ok(cb) = solid(rt, col) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: 9.5,
+                        radiusY: 9.5,
+                    },
+                    &cb,
+                );
+            }
+            if let Some(clipped) = intersect_rects(sw_rc, vp) {
+                hits.push(HitRegion { rect: clipped, hit });
+            }
+        }
+
+        // Row 3: Qualità streaming
+        let qual_track_w = (vp.w * 0.42).clamp(242.0, 276.0);
+        self.draw_settings_row_header(
+            vp.x,
+            vp.w,
+            gen_row_y(3),
+            SETTINGS_GENERAL_ROW_H,
+            qual_track_w + 26.0,
+            true,
             &div_brush,
             tr("Qualità streaming"),
             tr("Profilo risoluzione e banda del viewer"),
@@ -5092,7 +8361,7 @@ impl D2dUiRenderer {
         self.draw_segmented_track_clipped(
             DipRect::new(
                 vp.x + vp.w - qual_track_w - 16.0,
-                gen_row_y(0) + 8.0,
+                gen_row_y(3) + 8.0,
                 qual_track_w,
                 32.0,
             ),
@@ -5121,11 +8390,11 @@ impl D2dUiRenderer {
             hits,
         );
 
-        // Row 1: Lingua
+        // Row 4: Lingua
         self.draw_settings_row_header(
             vp.x,
             vp.w,
-            gen_row_y(1),
+            gen_row_y(4),
             SETTINGS_GENERAL_ROW_H,
             210.0,
             true,
@@ -5134,7 +8403,7 @@ impl D2dUiRenderer {
             tr("Lingua dell'interfaccia"),
         );
         self.draw_segmented_track_clipped(
-            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(1) + 8.0, 180.0, 32.0),
+            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(4) + 8.0, 180.0, 32.0),
             &[
                 SettingOptionSpec {
                     label: "Italiano",
@@ -5154,45 +8423,59 @@ impl D2dUiRenderer {
             hits,
         );
 
-        // Row 2: Avvio automatico con Windows
+        // Row 5: Avvio automatico con Windows (disabled/muted in Portable mode)
+        let autostart_sub = if vm.portable_mode {
+            pick(
+                "Non disponibile in modalità Portable".to_owned(),
+                "Unavailable in Portable mode".to_owned(),
+            )
+        } else {
+            tr("Avvia Velox automaticamente all'accensione (senza UAC)").to_owned()
+        };
         self.draw_settings_row_header(
             vp.x,
             vp.w,
-            gen_row_y(2),
+            gen_row_y(5),
             SETTINGS_GENERAL_ROW_H,
             210.0,
             true,
             &div_brush,
             tr("Avvio automatico con Windows"),
-            tr("Avvia Velox automaticamente all'accensione (senza UAC)"),
+            &autostart_sub,
         );
-        self.draw_segmented_track_clipped(
-            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(2) + 8.0, 180.0, 32.0),
-            &[
-                SettingOptionSpec {
-                    label: "ON",
-                    weight: 1.0,
-                    hit: DashboardHit::SettingAutoStartWindows(true),
-                    active: vm.settings.auto_start_windows,
-                },
-                SettingOptionSpec {
-                    label: "OFF",
-                    weight: 1.0,
-                    hit: DashboardHit::SettingAutoStartWindows(false),
-                    active: !vm.settings.auto_start_windows,
-                },
-            ],
-            vm,
-            vp,
-            hits,
-        );
+        let autostart_rc = DipRect::new(vp.x + vp.w - 196.0, gen_row_y(5) + 8.0, 180.0, 32.0);
+        if vm.portable_mode {
+            let lbl = pick("Non disponibile".to_owned(), "Unavailable".to_owned());
+            self.draw_disabled_setting_pill(autostart_rc, &lbl);
+        } else {
+            self.draw_segmented_track_clipped(
+                autostart_rc,
+                &[
+                    SettingOptionSpec {
+                        label: "ON",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingAutoStartWindows(true),
+                        active: vm.settings.auto_start_windows,
+                    },
+                    SettingOptionSpec {
+                        label: "OFF",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingAutoStartWindows(false),
+                        active: !vm.settings.auto_start_windows,
+                    },
+                ],
+                vm,
+                vp,
+                hits,
+            );
+        }
 
-        // Row 3: Quando chiudi la finestra (X)
+        // Row 6: Quando chiudi la finestra (X)
         let close_track_w = (vp.w * 0.42).clamp(242.0, 276.0);
         self.draw_settings_row_header(
             vp.x,
             vp.w,
-            gen_row_y(3),
+            gen_row_y(6),
             SETTINGS_GENERAL_ROW_H,
             close_track_w + 26.0,
             true,
@@ -5203,7 +8486,7 @@ impl D2dUiRenderer {
         self.draw_segmented_track_clipped(
             DipRect::new(
                 vp.x + vp.w - close_track_w - 16.0,
-                gen_row_y(3) + 8.0,
+                gen_row_y(6) + 8.0,
                 close_track_w,
                 32.0,
             ),
@@ -5226,11 +8509,11 @@ impl D2dUiRenderer {
             hits,
         );
 
-        // Row 4: Audio del PC
+        // Row 7: Audio del PC
         self.draw_settings_row_header(
             vp.x,
             vp.w,
-            gen_row_y(4),
+            gen_row_y(7),
             SETTINGS_GENERAL_ROW_H,
             210.0,
             true,
@@ -5239,7 +8522,7 @@ impl D2dUiRenderer {
             tr("Trasmetti l'audio di questo PC durante la connessione"),
         );
         self.draw_segmented_track_clipped(
-            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(4) + 8.0, 180.0, 32.0),
+            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(7) + 8.0, 180.0, 32.0),
             &[
                 SettingOptionSpec {
                     label: "ON",
@@ -5259,11 +8542,223 @@ impl D2dUiRenderer {
             hits,
         );
 
-        // Row 5: Aggiornamenti
+        // Row 8: Auto-OTP 2FA
         self.draw_settings_row_header(
             vp.x,
             vp.w,
-            gen_row_y(5),
+            gen_row_y(8),
+            SETTINGS_GENERAL_ROW_H,
+            210.0,
+            true,
+            &div_brush,
+            tr("Auto-OTP 2FA"),
+            tr("Copia automaticamente i codici 2FA ricevuti dal telefono negli appunti"),
+        );
+        self.draw_segmented_track_clipped(
+            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(8) + 8.0, 180.0, 32.0),
+            &[
+                SettingOptionSpec {
+                    label: "ON",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingAutoOtpCopy(true),
+                    active: vm.settings.auto_otp_copy,
+                },
+                SettingOptionSpec {
+                    label: "OFF",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingAutoOtpCopy(false),
+                    active: !vm.settings.auto_otp_copy,
+                },
+            ],
+            vm,
+            vp,
+            hits,
+        );
+
+        // Row 9: Pausa media su chiamata
+        self.draw_settings_row_header(
+            vp.x,
+            vp.w,
+            gen_row_y(9),
+            SETTINGS_GENERAL_ROW_H,
+            210.0,
+            true,
+            &div_brush,
+            tr("Pausa media su chiamata"),
+            tr("Metti in pausa musica o video su questo PC durante le chiamate"),
+        );
+        self.draw_segmented_track_clipped(
+            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(9) + 8.0, 180.0, 32.0),
+            &[
+                SettingOptionSpec {
+                    label: "ON",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingCallPauseMedia(true),
+                    active: vm.settings.call_pause_media,
+                },
+                SettingOptionSpec {
+                    label: "OFF",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingCallPauseMedia(false),
+                    active: !vm.settings.call_pause_media,
+                },
+            ],
+            vm,
+            vp,
+            hits,
+        );
+
+        // Row 10: Avvisi batteria
+        self.draw_settings_row_header(
+            vp.x,
+            vp.w,
+            gen_row_y(10),
+            SETTINGS_GENERAL_ROW_H,
+            210.0,
+            true,
+            &div_brush,
+            tr("Avvisi batteria"),
+            tr("Notifica quando il telefono connesso è scarico (≤15%) o carico (100%)"),
+        );
+        self.draw_segmented_track_clipped(
+            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(10) + 8.0, 180.0, 32.0),
+            &[
+                SettingOptionSpec {
+                    label: "ON",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingBatteryAlerts(true),
+                    active: vm.settings.battery_alerts_enabled,
+                },
+                SettingOptionSpec {
+                    label: "OFF",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingBatteryAlerts(false),
+                    active: !vm.settings.battery_alerts_enabled,
+                },
+            ],
+            vm,
+            vp,
+            hits,
+        );
+
+        // Row 11: Segui Non Disturbare telefono
+        self.draw_settings_row_header(
+            vp.x,
+            vp.w,
+            gen_row_y(11),
+            SETTINGS_GENERAL_ROW_H,
+            210.0,
+            true,
+            &div_brush,
+            tr("Segui Non Disturbare telefono"),
+            tr("Silenzia i popup di Velox sul PC quando il telefono è in Non Disturbare"),
+        );
+        self.draw_segmented_track_clipped(
+            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(11) + 8.0, 180.0, 32.0),
+            &[
+                SettingOptionSpec {
+                    label: "ON",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingFollowPhoneDnd(true),
+                    active: vm.settings.follow_phone_dnd,
+                },
+                SettingOptionSpec {
+                    label: "OFF",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingFollowPhoneDnd(false),
+                    active: !vm.settings.follow_phone_dnd,
+                },
+            ],
+            vm,
+            vp,
+            hits,
+        );
+
+        // Row 12: Menu click destro Explorer (disabled/muted in Portable mode)
+        let explorer_sub = if vm.portable_mode {
+            pick(
+                "Non disponibile in modalità Portable".to_owned(),
+                "Unavailable in Portable mode".to_owned(),
+            )
+        } else {
+            tr("Aggiungi «Invia con Velox» e «Condividi via QR» al menu di Windows").to_owned()
+        };
+        self.draw_settings_row_header(
+            vp.x,
+            vp.w,
+            gen_row_y(12),
+            SETTINGS_GENERAL_ROW_H,
+            210.0,
+            true,
+            &div_brush,
+            tr("Menu click destro Explorer"),
+            &explorer_sub,
+        );
+        let explorer_rc = DipRect::new(vp.x + vp.w - 196.0, gen_row_y(12) + 8.0, 180.0, 32.0);
+        if vm.portable_mode {
+            let lbl = pick("Non disponibile".to_owned(), "Unavailable".to_owned());
+            self.draw_disabled_setting_pill(explorer_rc, &lbl);
+        } else {
+            self.draw_segmented_track_clipped(
+                explorer_rc,
+                &[
+                    SettingOptionSpec {
+                        label: "ON",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingExplorerContextMenu(true),
+                        active: vm.explorer_context_menu_installed,
+                    },
+                    SettingOptionSpec {
+                        label: "OFF",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingExplorerContextMenu(false),
+                        active: !vm.explorer_context_menu_installed,
+                    },
+                ],
+                vm,
+                vp,
+                hits,
+            );
+        }
+
+        // Row 13: Notchie (Dynamic Island)
+        self.draw_settings_row_header(
+            vp.x,
+            vp.w,
+            gen_row_y(13),
+            SETTINGS_GENERAL_ROW_H,
+            210.0,
+            true,
+            &div_brush,
+            tr("Notchie (Dynamic Island)"),
+            tr("Pillola flottante in alto con media, telefono e scaffale file (Ctrl+Alt+N)"),
+        );
+        self.draw_segmented_track_clipped(
+            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(13) + 8.0, 180.0, 32.0),
+            &[
+                SettingOptionSpec {
+                    label: "ON",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingNotchieEnabled(true),
+                    active: vm.settings.notchie_enabled,
+                },
+                SettingOptionSpec {
+                    label: "OFF",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingNotchieEnabled(false),
+                    active: !vm.settings.notchie_enabled,
+                },
+            ],
+            vm,
+            vp,
+            hits,
+        );
+
+        // Row 14: Aggiornamenti
+        self.draw_settings_row_header(
+            vp.x,
+            vp.w,
+            gen_row_y(14),
             SETTINGS_GENERAL_ROW_H,
             234.0,
             true,
@@ -5271,7 +8766,7 @@ impl D2dUiRenderer {
             tr("Aggiornamenti"),
             &vm.settings_update_subtitle,
         );
-        let upd_btn_rc = DipRect::new(vp.x + vp.w - 226.0, gen_row_y(5) + 8.0, 210.0, 32.0);
+        let upd_btn_rc = DipRect::new(vp.x + vp.w - 226.0, gen_row_y(14) + 8.0, 210.0, 32.0);
         if vm.settings_update_btn_primary && !vm.settings_update_btn_disabled {
             self.draw_accent_pill_button(
                 upd_btn_rc,
@@ -5298,50 +8793,62 @@ impl D2dUiRenderer {
             }
         }
 
-        // Row 6: Permessi Amministratore + UAC
+        // Row 15: Permessi Amministratore + UAC (hidden/disabled in Portable mode)
+        let admin_sub = if vm.portable_mode {
+            pick(
+                "Disattivato in modalità Portable (zero installazione)".to_owned(),
+                "Disabled in Portable mode (zero install)".to_owned(),
+            )
+        } else {
+            tr("Controllo completo su finestre Admin e Ctrl+Alt+Canc").to_owned()
+        };
         self.draw_settings_row_header(
             vp.x,
             vp.w,
-            gen_row_y(6),
+            gen_row_y(15),
             SETTINGS_GENERAL_ROW_H,
             234.0,
             true,
             &div_brush,
             tr("Permessi Amministratore + UAC"),
-            tr("Controllo completo su finestre Admin e Ctrl+Alt+Canc"),
+            &admin_sub,
         );
-        if vm.admin_uac_active {
-            let ok_rc = DipRect::new(vp.x + vp.w - 126.0, gen_row_y(6) + 9.0, 110.0, 30.0);
-            self.fill_and_stroke_rrect(ok_rc, ok_rc.h * 0.5, C_GREEN_BG, C_GREEN_BORDER, 1.0);
+        if vm.portable_mode {
+            let port_rc = DipRect::new(vp.x + vp.w - 196.0, gen_row_y(15) + 8.0, 180.0, 32.0);
+            let lbl = pick("Modalità Portable".to_owned(), "Portable Mode".to_owned());
+            self.draw_disabled_setting_pill(port_rc, &lbl);
+        } else if vm.admin_uac_active {
+            let ok_rc = DipRect::new(vp.x + vp.w - 126.0, gen_row_y(15) + 9.0, 110.0, 30.0);
+            self.fill_and_stroke_rrect(ok_rc, ok_rc.h * 0.5, t.green_bg, t.green_border, 1.0);
             self.draw_glow_dot(ok_rc.x + 22.0, ok_rc.y + 15.0, 3.6, C_GREEN);
             self.draw_text(
                 tr("Attivi"),
                 &self.formats.body_center_bold,
                 DipRect::new(ok_rc.x + 24.0, ok_rc.y, ok_rc.w - 30.0, ok_rc.h),
-                C_GREEN_LIGHT,
+                t.green_text,
             );
         } else {
-            let elev_rc = DipRect::new(vp.x + vp.w - 226.0, gen_row_y(6) + 8.0, 210.0, 32.0);
+            let elev_rc = DipRect::new(vp.x + vp.w - 226.0, gen_row_y(15) + 8.0, 210.0, 32.0);
             let hov = vm.hovered == Some(DashboardHit::InstallOrElevateService);
             let prs = vm.pressed == Some(DashboardHit::InstallOrElevateService);
             self.fill_and_stroke_rrect(
                 elev_rc,
                 elev_rc.h * 0.5,
                 if prs {
-                    C_AMBER_BG_PRESS
+                    t.amber_bg_press
                 } else if hov {
-                    C_AMBER_BG_HOVER
+                    t.amber_bg_hover
                 } else {
-                    C_AMBER_BG
+                    t.amber_bg
                 },
-                if hov { C_AMBER } else { C_AMBER_BORDER },
+                if hov { t.amber_vivid } else { t.amber_border },
                 1.0,
             );
             self.draw_text(
                 &vm.admin_uac_action_label,
                 &self.formats.body_center_bold,
                 elev_rc,
-                C_AMBER,
+                t.amber_text,
             );
             if let Some(clipped) = intersect_rects(elev_rc, vp) {
                 hits.push(HitRegion {
@@ -5370,16 +8877,16 @@ impl D2dUiRenderer {
             &self.formats.card_title,
             DipRect::new(adv_bar.x + 18.0, adv_bar.y + 4.0, 180.0, 22.0),
             if vm.show_advanced_settings || adv_hov {
-                C_ACCENT_PILL
+                t.accent
             } else {
-                C_TEXT_PRIMARY
+                t.text_primary
             },
         );
         self.draw_text(
             tr("Video, codec, connessione manuale, Tag e rete"),
             &self.formats.small,
             DipRect::new(adv_bar.x + 18.0, adv_bar.y + 25.0, (adv_bar.w - 130.0).max(200.0), 16.0),
-            C_TEXT_MUTED,
+            t.text_muted,
         );
         self.draw_text(
             if vm.show_advanced_settings {
@@ -5390,9 +8897,9 @@ impl D2dUiRenderer {
             &self.formats.small_right,
             DipRect::new(adv_bar.x + adv_bar.w - 110.0, adv_bar.y, 92.0, adv_bar.h),
             if adv_hov {
-                C_ACCENT_PILL
+                t.accent
             } else {
-                C_TEXT_SECONDARY
+                t.text_secondary
             },
         );
         if let Some(clipped) = intersect_rects(adv_bar, vp) {
@@ -5415,7 +8922,7 @@ impl D2dUiRenderer {
                 tr("VIDEO & PRESTAZIONI"),
                 &self.formats.section,
                 DipRect::new(video_card.x + 18.0, video_card.y + 12.0, 260.0, 16.0),
-                C_ACCENT_PILL,
+                t.accent,
             );
 
             let rows = advanced_video_rows_spec(&vm.settings, vm.selected_codec);
@@ -5455,7 +8962,7 @@ impl D2dUiRenderer {
                 tr("CONNESSIONE MANUALE & RETE"),
                 &self.formats.section,
                 DipRect::new(net_card.x + 18.0, net_card.y + 12.0, 300.0, 16.0),
-                C_ACCENT_PILL,
+                t.accent,
             );
 
             let net_row_y = |idx: usize| net_card.y + 34.0 + (idx as f32) * SETTINGS_NET_ROW_H;
@@ -5702,11 +9209,140 @@ impl D2dUiRenderer {
                 });
             }
 
-            // Net Row 7: Max Client Simultanei
+            // Net Row 7: Resistenza bordo KVM
+            let kvm_res_w = (vp.w * 0.42).clamp(242.0, 286.0);
             self.draw_settings_row_header(
                 vp.x,
                 vp.w,
                 net_row_y(7),
+                SETTINGS_NET_ROW_H,
+                kvm_res_w + 26.0,
+                true,
+                &div_brush,
+                tr("Resistenza bordo KVM"),
+                tr("Ritardo al bordo schermo per evitare passaggi accidentali"),
+            );
+            self.draw_segmented_track_clipped(
+                DipRect::new(
+                    vp.x + vp.w - kvm_res_w - 16.0,
+                    net_row_y(7) + 11.0,
+                    kvm_res_w,
+                    32.0,
+                ),
+                &[
+                    SettingOptionSpec {
+                        label: "0 ms",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingKvmResistanceMs(0),
+                        active: vm.settings.kvm_edge_resistance_ms == 0,
+                    },
+                    SettingOptionSpec {
+                        label: "80 ms",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingKvmResistanceMs(80),
+                        active: vm.settings.kvm_edge_resistance_ms == 80,
+                    },
+                    SettingOptionSpec {
+                        label: "160 ms",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingKvmResistanceMs(160),
+                        active: vm.settings.kvm_edge_resistance_ms == 160,
+                    },
+                    SettingOptionSpec {
+                        label: "300 ms",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingKvmResistanceMs(300),
+                        active: vm.settings.kvm_edge_resistance_ms == 300,
+                    },
+                ],
+                vm,
+                vp,
+                hits,
+            );
+
+            // Net Row 8: Protezione arrivo KVM
+            let kvm_guard_w = (vp.w * 0.36).clamp(220.0, 256.0);
+            self.draw_settings_row_header(
+                vp.x,
+                vp.w,
+                net_row_y(8),
+                SETTINGS_NET_ROW_H,
+                kvm_guard_w + 26.0,
+                true,
+                &div_brush,
+                tr("Protezione arrivo KVM"),
+                tr("Tempo di grazia dopo l'arrivo prima del rientro sul bordo opposto"),
+            );
+            self.draw_segmented_track_clipped(
+                DipRect::new(
+                    vp.x + vp.w - kvm_guard_w - 16.0,
+                    net_row_y(8) + 11.0,
+                    kvm_guard_w,
+                    32.0,
+                ),
+                &[
+                    SettingOptionSpec {
+                        label: "100 ms",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingKvmArrivalGuardMs(100),
+                        active: vm.settings.kvm_arrival_guard_ms == 100,
+                    },
+                    SettingOptionSpec {
+                        label: "250 ms",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingKvmArrivalGuardMs(250),
+                        active: vm.settings.kvm_arrival_guard_ms == 250,
+                    },
+                    SettingOptionSpec {
+                        label: "500 ms",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingKvmArrivalGuardMs(500),
+                        active: vm.settings.kvm_arrival_guard_ms == 500,
+                    },
+                ],
+                vm,
+                vp,
+                hits,
+            );
+
+            // Net Row 9: Scorciatoia salto KVM (`Ctrl+Alt+J`)
+            self.draw_settings_row_header(
+                vp.x,
+                vp.w,
+                net_row_y(9),
+                SETTINGS_NET_ROW_H,
+                210.0,
+                true,
+                &div_brush,
+                tr("Salto rapido KVM (Ctrl+Alt+J)"),
+                tr("Salta istantaneamente al dispositivo KVM con Ctrl+Alt+J"),
+            );
+            self.draw_segmented_track_clipped(
+                DipRect::new(vp.x + vp.w - 196.0, net_row_y(9) + 11.0, 180.0, 32.0),
+                &[
+                    SettingOptionSpec {
+                        label: "ON",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingKvmJumpHotkey(true),
+                        active: vm.settings.kvm_jump_hotkey_enabled,
+                    },
+                    SettingOptionSpec {
+                        label: "OFF",
+                        weight: 1.0,
+                        hit: DashboardHit::SettingKvmJumpHotkey(false),
+                        active: !vm.settings.kvm_jump_hotkey_enabled,
+                    },
+                ],
+                vm,
+                vp,
+                hits,
+            );
+
+            // Net Row 10: Max Client Simultanei
+            self.draw_settings_row_header(
+                vp.x,
+                vp.w,
+                net_row_y(10),
                 SETTINGS_NET_ROW_H,
                 188.0,
                 true,
@@ -5722,7 +9358,7 @@ impl D2dUiRenderer {
                     format!("{} clients", vm.settings.host_max_clients),
                 )
             };
-            let max_cli_btn = DipRect::new(vp.x + vp.w - 176.0, net_row_y(7) + 11.0, 160.0, 32.0);
+            let max_cli_btn = DipRect::new(vp.x + vp.w - 176.0, net_row_y(10) + 11.0, 160.0, 32.0);
             if vm.settings.host_max_clients > 1 {
                 self.draw_accent_outline_button(
                     max_cli_btn,
@@ -5746,11 +9382,11 @@ impl D2dUiRenderer {
                 });
             }
 
-            // Net Row 8: Server Relay UDP
+            // Net Row 11: Server Relay UDP
             self.draw_settings_row_header(
                 vp.x,
                 vp.w,
-                net_row_y(8),
+                net_row_y(11),
                 SETTINGS_NET_ROW_H,
                 188.0,
                 true,
@@ -5758,7 +9394,7 @@ impl D2dUiRenderer {
                 tr("Server Relay UDP"),
                 &vm.relay_display,
             );
-            let relay_btn = DipRect::new(vp.x + vp.w - 176.0, net_row_y(8) + 11.0, 160.0, 32.0);
+            let relay_btn = DipRect::new(vp.x + vp.w - 176.0, net_row_y(11) + 11.0, 160.0, 32.0);
             self.draw_secondary_button(
                 relay_btn,
                 if vm.has_relay_server {
@@ -5777,8 +9413,8 @@ impl D2dUiRenderer {
                 });
             }
 
-            // Net Row 9: Driver opzionali
-            let drv_y = net_row_y(9);
+            // Net Row 12: Driver opzionali
+            let drv_y = net_row_y(12);
             if let Some(ref db) = div_brush {
                 rt.DrawLine(
                     D2D_POINT_2F {
@@ -5798,20 +9434,20 @@ impl D2dUiRenderer {
                 tr("Driver opzionali"),
                 &self.formats.setting_label,
                 DipRect::new(vp.x + 18.0, drv_y + 8.0, 220.0, 18.0),
-                C_TEXT_PRIMARY,
+                t.text_primary,
             );
             self.draw_text(
                 &vm.optional_drivers_status,
                 &self.formats.small,
                 DipRect::new(vp.x + 18.0, drv_y + 28.0, vp.w - 36.0, 18.0),
-                C_TEXT_SECONDARY,
+                t.text_secondary,
             );
 
-            // Net Row 10: Display Virtuale (1-click Medium Integrity installer)
+            // Net Row 13: Display Virtuale (1-click Medium Integrity installer)
             self.draw_settings_row_header(
                 vp.x,
                 vp.w,
-                net_row_y(10),
+                net_row_y(13),
                 SETTINGS_NET_ROW_H,
                 232.0,
                 true,
@@ -5835,7 +9471,7 @@ impl D2dUiRenderer {
 
             // Active guest invites strip (revocable with ×)
             if has_guests {
-                let gy = net_row_y(11) + 4.0;
+                let gy = net_row_y(14) + 4.0;
                 if let Some(ref db) = div_brush {
                     rt.DrawLine(
                         D2D_POINT_2F {
@@ -5855,7 +9491,7 @@ impl D2dUiRenderer {
                     tr("Chiavi ospite attive (clicca × per revocare):"),
                     &self.formats.small,
                     DipRect::new(vp.x + 18.0, gy + 2.0, 400.0, 16.0),
-                    C_TEXT_MUTED,
+                    t.text_muted,
                 );
                 let visible_guests = vm.guest_invites.len().min(4);
                 let gap = 8.0;
@@ -5868,8 +9504,8 @@ impl D2dUiRenderer {
                     self.fill_and_stroke_rrect(
                         item_rc,
                         10.0,
-                        C_TRACK_RECESSED,
-                        C_TILE_BORDER,
+                        t.track_recessed,
+                        t.tile_border,
                         1.0,
                     );
                     let lbl = format!("{} · {}", inv.name, inv.access_label);
@@ -5877,7 +9513,7 @@ impl D2dUiRenderer {
                         &lbl,
                         &self.formats.small,
                         DipRect::new(gx + 10.0, gy + 22.0, (iw - 36.0).max(40.0), 32.0),
-                        C_TEXT_PRIMARY,
+                        t.text_primary,
                     );
                     let rem_rc = DipRect::new(gx + iw - 26.0, gy + 27.0, 22.0, 22.0);
                     let rem_hov = vm.hovered == Some(DashboardHit::CardRemove(inv.combo_index));
@@ -5885,14 +9521,14 @@ impl D2dUiRenderer {
                         rem_rc,
                         7.0,
                         if rem_hov {
-                            C_RED_SOFT_BG_HOVER
+                            t.red_bg_hover
                         } else {
-                            C_TILE_REST
+                            t.tile_rest
                         },
                         if rem_hov {
-                            C_RED_SOFT_BORDER
+                            t.red_border
                         } else {
-                            C_TILE_BORDER
+                            t.tile_border
                         },
                         1.0,
                     );
@@ -5900,9 +9536,9 @@ impl D2dUiRenderer {
                         rem_rc.x + 11.0,
                         rem_rc.y + 11.0,
                         if rem_hov {
-                            C_RED_SOFT_TEXT
+                            t.red_text
                         } else {
-                            C_TEXT_MUTED
+                            t.text_muted
                         },
                     );
                     if let Some(c) = intersect_rects(rem_rc, vp) {
@@ -5978,13 +9614,29 @@ impl D2dUiRenderer {
             title,
             &self.formats.setting_label,
             DipRect::new(card_x + 18.0, title_y, label_w, 18.0),
-            C_TEXT_PRIMARY,
+            self.theme.text_primary,
         );
         self.draw_text(
             subtitle,
             &self.formats.small,
             DipRect::new(card_x + 18.0, sub_y, label_w, 16.0),
-            C_TEXT_MUTED,
+            self.theme.text_muted,
+        );
+    }
+
+    unsafe fn draw_disabled_setting_pill(&self, rc: DipRect, label: &str) {
+        self.fill_and_stroke_rrect(
+            rc,
+            rc.h * 0.5,
+            self.theme.track_recessed,
+            self.theme.tile_border,
+            1.0,
+        );
+        self.draw_text(
+            label,
+            &self.formats.small_center,
+            rc,
+            self.theme.text_muted,
         );
     }
 
@@ -5999,8 +9651,8 @@ impl D2dUiRenderer {
         self.fill_and_stroke_rrect(
             track,
             track.h * 0.5,
-            C_TRACK_RECESSED,
-            rgba(0xFF, 0xFF, 0xFF, 0.06),
+            self.theme.track_recessed,
+            self.theme.tile_border,
             1.0,
         );
         let weights: Vec<f32> = options.iter().map(|o| o.weight).collect();
@@ -6027,41 +9679,40 @@ impl D2dUiRenderer {
         hits: &mut Vec<HitRegion<DashboardHit>>,
         clip_bounds: DipRect,
     ) {
+        let t = &self.theme;
         let hovered = vm.hovered == Some(DashboardHit::ConnectUniversalInput);
         let pressed = vm.pressed == Some(DashboardHit::ConnectUniversalInput);
         self.fill_and_stroke_rrect(
             rc,
             16.0,
             if hovered {
-                C_ACCENT_BG_HOVER
+                t.accent_bg_hover
             } else {
-                C_ACCENT_BG
+                t.accent_bg
             },
-            if hovered {
-                C_ACCENT_PILL
-            } else {
-                C_ACCENT_BORDER
-            },
+            if hovered { t.accent } else { t.accent_border },
             1.15,
         );
-        self.draw_top_rim(rc, 16.0, if hovered { 0.20 } else { 0.12 });
+        if t.is_glass {
+            self.draw_top_rim(rc, 16.0, if hovered { 0.20 } else { 0.12 });
+        }
 
         let badge = DipRect::new(rc.x + 14.0, rc.y + 12.0, 40.0, 40.0);
-        self.fill_and_stroke_rrect(badge, 12.0, C_TRACK_RECESSED, C_ACCENT_BORDER, 1.0);
-        self.draw_icon_qr(badge.x + 11.0, badge.y + 11.0, C_ACCENT_PILL);
+        self.fill_and_stroke_rrect(badge, 12.0, t.track_recessed, t.accent_border, 1.0);
+        self.draw_icon_qr(badge.x + 11.0, badge.y + 11.0, t.accent);
 
         let text_w = (rc.w - 244.0).max(160.0);
         self.draw_text(
             &cta.title,
             &self.formats.card_title,
             DipRect::new(rc.x + 66.0, rc.y + 10.0, text_w, 22.0),
-            C_TEXT_PRIMARY,
+            t.text_primary,
         );
         self.draw_text(
             &cta.subtitle,
             &self.formats.small,
             DipRect::new(rc.x + 66.0, rc.y + 34.0, text_w, 18.0),
-            C_TEXT_SECONDARY,
+            t.text_secondary,
         );
 
         let btn_rc = DipRect::new(rc.x + rc.w - 166.0, rc.y + 14.0, 152.0, 36.0);
@@ -6083,22 +9734,23 @@ impl D2dUiRenderer {
         hits: &mut Vec<HitRegion<DashboardHit>>,
         clip_bounds: DipRect,
     ) {
+        let t = &self.theme;
         self.draw_stage_glass_card(rc, 16.0, false);
-        if let Ok(ab) = solid(&self.rt, C_AMBER_BORDER) {
+        if let Ok(ab) = solid(&self.rt, t.amber_border) {
             self.rt
                 .DrawRoundedRectangle(&rc.rounded(16.0), &ab, 1.15, None);
         }
         let lay = compute_pending_friend_card_layout(rc);
 
-        self.fill_and_stroke_rrect(lay.badge, 10.0, C_AMBER_BG, C_AMBER_BORDER, 1.0);
+        self.fill_and_stroke_rrect(lay.badge, 10.0, t.amber_bg, t.amber_border, 1.0);
         self.draw_text(
             tr("Richiesta di amicizia"),
             &self.formats.micro_center,
             lay.badge,
-            C_AMBER,
+            t.amber_text,
         );
 
-        self.fill_and_stroke_rrect(lay.code_pill, 10.0, C_ACCENT_BG, C_ACCENT_BORDER, 1.0);
+        self.fill_and_stroke_rrect(lay.code_pill, 10.0, t.accent_bg, t.accent_border, 1.0);
         let code_txt = pick(
             format!("Codice: {}", req.security_code),
             format!("Code: {}", req.security_code),
@@ -6107,20 +9759,20 @@ impl D2dUiRenderer {
             &code_txt,
             &self.formats.pill_small,
             lay.code_pill,
-            C_ACCENT_PILL,
+            t.accent,
         );
 
         self.draw_text(
             &req.from_name,
             &self.formats.card_title,
             lay.name_line,
-            C_TEXT_PRIMARY,
+            t.text_primary,
         );
         self.draw_text(
             &req.from_tag,
             &self.formats.mono_small,
             lay.tag_line,
-            C_ACCENT_PILL,
+            t.accent,
         );
 
         let hit_always = DashboardHit::AcceptCloudFriendAlways(req.index);
@@ -6167,6 +9819,7 @@ impl D2dUiRenderer {
         hits: &mut Vec<HitRegion<DashboardHit>>,
         clip_bounds: DipRect,
     ) {
+        let t = &self.theme;
         let hit = DashboardHit::CloudAddFriend(peer.index);
         let hovered = vm.hovered == Some(hit);
         let pressed = vm.pressed == Some(hit);
@@ -6191,13 +9844,13 @@ impl D2dUiRenderer {
             &peer.display_name,
             &self.formats.setting_label,
             DipRect::new(rc.x + 64.0, rc.y + 10.0, text_w, 20.0),
-            C_TEXT_PRIMARY,
+            t.text_primary,
         );
         self.draw_text(
             &peer.user_tag,
             &self.formats.mono_small,
             DipRect::new(rc.x + 64.0, rc.y + 32.0, text_w, 20.0),
-            C_ACCENT_PILL,
+            t.accent,
         );
 
         let status_y = rc.y + rc.h * 0.5;
@@ -6207,10 +9860,10 @@ impl D2dUiRenderer {
                 "Online",
                 &self.formats.small,
                 DipRect::new(status_x + 10.0, rc.y + 22.0, 62.0, 18.0),
-                C_GREEN,
+                t.green_text,
             );
         } else {
-            if let Ok(b) = solid(&self.rt, C_TEXT_MUTED) {
+            if let Ok(b) = solid(&self.rt, t.text_muted) {
                 self.rt.DrawEllipse(
                     &D2D1_ELLIPSE {
                         point: D2D_POINT_2F {
@@ -6229,7 +9882,7 @@ impl D2dUiRenderer {
                 "Offline",
                 &self.formats.small,
                 DipRect::new(status_x + 10.0, rc.y + 22.0, 62.0, 18.0),
-                C_TEXT_MUTED,
+                t.text_muted,
             );
         }
 
@@ -6247,28 +9900,27 @@ impl D2dUiRenderer {
         hits: &mut Vec<HitRegion<DashboardHit>>,
         clip_bounds: DipRect,
     ) {
+        let t = &self.theme;
         let hovered = vm.hovered == Some(DashboardHit::SearchAddByTag);
         let pressed = vm.pressed == Some(DashboardHit::SearchAddByTag);
         self.fill_and_stroke_rrect(
             rc,
             16.0,
             if hovered {
-                C_ACCENT_BG_HOVER
+                t.accent_bg_hover
             } else {
-                C_ACCENT_BG
+                t.accent_bg
             },
-            if hovered {
-                C_ACCENT_PILL
-            } else {
-                C_ACCENT_BORDER
-            },
+            if hovered { t.accent } else { t.accent_border },
             1.15,
         );
-        self.draw_top_rim(rc, 16.0, if hovered { 0.20 } else { 0.12 });
+        if t.is_glass {
+            self.draw_top_rim(rc, 16.0, if hovered { 0.20 } else { 0.12 });
+        }
 
         let badge = DipRect::new(rc.x + 14.0, rc.y + 12.0, 40.0, 40.0);
-        self.fill_and_stroke_rrect(badge, 12.0, C_TRACK_RECESSED, C_ACCENT_BORDER, 1.0);
-        self.draw_icon_search(badge.x + 20.0, badge.y + 20.0, C_ACCENT_PILL);
+        self.fill_and_stroke_rrect(badge, 12.0, t.track_recessed, t.accent_border, 1.0);
+        self.draw_icon_search(badge.x + 20.0, badge.y + 20.0, t.accent);
 
         let title = pick(
             format!("Invia richiesta di amicizia a \"{target_tag}\""),
@@ -6279,13 +9931,13 @@ impl D2dUiRenderer {
             &title,
             &self.formats.card_title,
             DipRect::new(rc.x + 66.0, rc.y + 10.0, text_w, 22.0),
-            C_TEXT_PRIMARY,
+            t.text_primary,
         );
         self.draw_text(
             tr("Consegna E2E globale (Internet) e locale (LAN / Tailscale)"),
             &self.formats.small,
             DipRect::new(rc.x + 66.0, rc.y + 34.0, text_w, 18.0),
-            C_TEXT_SECONDARY,
+            t.text_secondary,
         );
 
         let btn_rc = DipRect::new(rc.x + rc.w - 166.0, rc.y + 14.0, 152.0, 36.0);
@@ -6313,11 +9965,17 @@ impl D2dUiRenderer {
             return;
         }
         let rt = &self.rt;
+        let t = &self.theme;
         let full = DipRect::new(0.0, 0.0, canvas_w, canvas_h);
         let mt = vm.anim.modal_t.clamp(0.0, 1.0);
         let slide_y = (1.0 - mt) * 8.0;
 
-        if let Ok(dim) = solid(rt, rgba(0x08, 0x08, 0x0C, 0.72 * mt.clamp(0.08, 1.0))) {
+        let dim_col = if t.is_light {
+            rgba(0x0B, 0x0D, 0x14, 0.42 * mt.clamp(0.08, 1.0))
+        } else {
+            rgba(0x08, 0x08, 0x0C, 0.72 * mt.clamp(0.08, 1.0))
+        };
+        if let Ok(dim) = solid(rt, dim_col) {
             rt.FillRectangle(&full.to_d2d(), &dim);
         }
         hits.push(HitRegion {
@@ -6326,15 +9984,17 @@ impl D2dUiRenderer {
         });
 
         let card = approval_modal_rect(canvas_w, canvas_h).offset_y(slide_y);
-        self.fill_radial_glow(
-            card.x + card.w * 0.5,
-            card.y + 30.0,
-            260.0,
-            110.0,
-            rgba(0x0A, 0x84, 0xFF, 0.16),
-            rgba(0x0A, 0x84, 0xFF, 0.0),
-        );
-        self.draw_modal_glass_card(card, 20.0, C_ACCENT_BORDER, 1.4);
+        if t.is_glass {
+            self.fill_radial_glow(
+                card.x + card.w * 0.5,
+                card.y + 30.0,
+                260.0,
+                110.0,
+                t.bloom_primary_inner,
+                t.bloom_primary_outer,
+            );
+        }
+        self.draw_modal_glass_card(card, 20.0, t.accent_border, 1.4);
         hits.push(HitRegion {
             rect: card,
             hit: DashboardHit::ModalBackdropConsume,
@@ -6354,17 +10014,17 @@ impl D2dUiRenderer {
             tr("Richiesta di connessione"),
             &self.formats.h2_center,
             layout.title,
-            C_TEXT_PRIMARY,
+            t.text_primary,
         );
         let low_time = ap.seconds_left <= 10;
         self.fill_and_stroke_rrect(
             layout.timer,
             11.0,
-            if low_time { C_AMBER_BG } else { C_ACCENT_BG },
+            if low_time { t.amber_bg } else { t.accent_bg },
             if low_time {
-                C_AMBER_BORDER
+                t.amber_border
             } else {
-                C_ACCENT_BORDER
+                t.accent_border
             },
             1.0,
         );
@@ -6373,24 +10033,24 @@ impl D2dUiRenderer {
             &timer_label,
             &self.formats.pill_small,
             layout.timer,
-            if low_time { C_AMBER } else { C_ACCENT_PILL },
+            if low_time { t.amber_text } else { t.accent },
         );
 
         self.draw_text(
             &ap.from_name,
             &self.formats.title_center,
             layout.device_name,
-            C_TEXT_PRIMARY,
+            t.text_primary,
         );
 
         let (loc_bg, loc_border, loc_fg, loc_dot) = match classify_approval_location_tone(loc_label)
         {
-            ApprovalLocationTone::LocalLan => (C_GREEN_BG, C_GREEN_BORDER, C_GREEN_LIGHT, C_GREEN),
+            ApprovalLocationTone::LocalLan => (t.green_bg, t.green_border, t.green_text, C_GREEN),
             ApprovalLocationTone::Tailscale => {
-                (C_ACCENT_BG, C_ACCENT_BORDER, C_ACCENT_PILL, C_BLUE_VIVID)
+                (t.accent_bg, t.accent_border, t.accent, t.accent_vivid)
             }
             ApprovalLocationTone::ExternalWan => {
-                (C_AMBER_BG, C_AMBER_BORDER, C_AMBER, C_AMBER_WARM)
+                (t.amber_bg, t.amber_border, t.amber_text, t.amber_vivid)
             }
         };
         self.fill_and_stroke_rrect(layout.location_pill, 12.0, loc_bg, loc_border, 1.0);
@@ -6412,7 +10072,7 @@ impl D2dUiRenderer {
             loc_fg,
         );
         if let (Some(tag_rc), Some(tag_str)) = (layout.tag_pill, distinct_tag) {
-            self.fill_and_stroke_rrect(tag_rc, 12.0, C_TILE_REST, C_TILE_BORDER, 1.0);
+            self.fill_and_stroke_rrect(tag_rc, 12.0, t.tile_rest, t.tile_border, 1.0);
             self.draw_text(
                 tag_str,
                 &self.formats.pill_small,
@@ -6422,7 +10082,7 @@ impl D2dUiRenderer {
                     (tag_rc.w - 16.0).max(16.0),
                     tag_rc.h,
                 ),
-                C_TEXT_SECONDARY,
+                t.text_secondary,
             );
         }
 
@@ -6439,7 +10099,7 @@ impl D2dUiRenderer {
             action_line,
             &self.formats.small_center_wrap,
             layout.action_line,
-            C_TEXT_SECONDARY,
+            t.text_secondary,
         );
 
         let center_box = layout.center_box;
@@ -6447,11 +10107,13 @@ impl D2dUiRenderer {
             self.fill_and_stroke_rrect(
                 center_box,
                 16.0,
-                rgba(0x0A, 0x84, 0xFF, 0.10),
-                C_ACCENT_BORDER,
+                t.accent_bg,
+                t.accent_border,
                 1.2,
             );
-            self.draw_top_rim(center_box, 16.0, 0.15);
+            if t.is_glass {
+                self.draw_top_rim(center_box, 16.0, 0.15);
+            }
             self.draw_text(
                 tr("CODICE DI SICUREZZA"),
                 &self.formats.micro_center,
@@ -6461,7 +10123,7 @@ impl D2dUiRenderer {
                     center_box.w - 24.0,
                     16.0,
                 ),
-                C_ACCENT_PILL,
+                t.accent,
             );
             self.draw_text(
                 &ap.security_code,
@@ -6472,7 +10134,7 @@ impl D2dUiRenderer {
                     center_box.w - 24.0,
                     46.0,
                 ),
-                C_TEXT_PRIMARY,
+                t.text_primary,
             );
             self.draw_text(
                 tr("Controlla che questo codice sia uguale sull'altro dispositivo"),
@@ -6483,10 +10145,10 @@ impl D2dUiRenderer {
                     center_box.w - 28.0,
                     36.0,
                 ),
-                C_TEXT_SECONDARY,
+                t.text_secondary,
             );
         } else {
-            self.fill_and_stroke_rrect(center_box, 16.0, C_TRACK_RECESSED, C_TILE_BORDER, 1.0);
+            self.fill_and_stroke_rrect(center_box, 16.0, t.track_recessed, t.tile_border, 1.0);
             self.draw_glow_dot(
                 center_box.x + center_box.w * 0.5,
                 center_box.y + 32.0,
@@ -6502,7 +10164,7 @@ impl D2dUiRenderer {
                     center_box.w - 32.0,
                     22.0,
                 ),
-                C_GREEN_LIGHT,
+                t.green_text,
             );
             self.draw_text(
                 tr("Scegli se consentire controllo completo, solo vista o rifiutare."),
@@ -6513,7 +10175,7 @@ impl D2dUiRenderer {
                     center_box.w - 32.0,
                     40.0,
                 ),
-                C_TEXT_SECONDARY,
+                t.text_secondary,
             );
         }
 
@@ -6561,6 +10223,7 @@ impl D2dUiRenderer {
     // ── Standalone Direct2D Modal Dialog Scene ────────────────────────────────────────────────
 
     unsafe fn draw_modal_scene(&self, vm: &ModalRenderVm, hits: &mut Vec<HitRegion<ModalHit>>) {
+        let t = &self.theme;
         let (w, h) = match vm.kind {
             ModalVmKind::RenameDevice => (MODAL_RENAME_W as f32, MODAL_RENAME_H as f32),
             ModalVmKind::ManualConnect => (MODAL_MANUAL_W as f32, MODAL_MANUAL_H as f32),
@@ -6574,22 +10237,24 @@ impl D2dUiRenderer {
         };
         self.draw_aether_canvas(w, h);
         let frame = DipRect::new(0.5, 0.5, w - 1.0, h - 1.0);
-        if let Ok(fb) = solid(&self.rt, C_STAGE_CARD_BORDER) {
+        if let Ok(fb) = solid(&self.rt, t.card_border) {
             self.rt.DrawRectangle(&frame.to_d2d(), &fb, 1.0, None);
         }
-        self.draw_top_rim(DipRect::new(0.0, 0.0, w, h), 8.0, 0.14);
+        if t.is_glass {
+            self.draw_top_rim(DipRect::new(0.0, 0.0, w, h), 8.0, 0.14);
+        }
 
         self.draw_text(
             &vm.title,
             &self.formats.h1,
             DipRect::new(24.0, 16.0, w - 48.0, 26.0),
-            C_TEXT_PRIMARY,
+            t.text_primary,
         );
         self.draw_text(
             &vm.subtitle,
             &self.formats.small,
             DipRect::new(24.0, 42.0, w - 48.0, 18.0),
-            C_TEXT_SECONDARY,
+            t.text_secondary,
         );
 
         match vm.kind {
@@ -6610,9 +10275,9 @@ impl D2dUiRenderer {
                         &self.formats.small_wrap,
                         DipRect::new(24.0, 118.0, w - 48.0, 30.0),
                         if vm.feedback_is_err {
-                            C_RED_SOFT_TEXT
+                            t.red_text
                         } else {
-                            C_GREEN_LIGHT
+                            t.green_text
                         },
                     );
                 } else {
@@ -6625,7 +10290,7 @@ impl D2dUiRenderer {
                         hint,
                         &self.formats.small,
                         DipRect::new(24.0, 120.0, w - 48.0, 20.0),
-                        C_TEXT_MUTED,
+                        t.text_muted,
                     );
                 }
                 let submit_rc = DipRect::new(24.0, h - 50.0, 240.0, 34.0);
@@ -6658,7 +10323,7 @@ impl D2dUiRenderer {
                     tr("CODICE 8 CARATTERI (XXXX-XXXX), LINK VELOX:// O IP"),
                     &self.formats.section,
                     DipRect::new(24.0, 60.0, w - 48.0, 16.0),
-                    C_ACCENT_PILL,
+                    t.accent,
                 );
                 self.draw_input_box(
                     DipRect::new(
@@ -6674,7 +10339,7 @@ impl D2dUiRenderer {
                     tr("PIN O CHIAVE PERSONALE (OPZIONALE CON LINK / CODICE)"),
                     &self.formats.section,
                     DipRect::new(24.0, 130.0, w - 48.0, 16.0),
-                    C_TEXT_SECONDARY,
+                    t.text_secondary,
                 );
                 self.draw_input_box(
                     DipRect::new(
@@ -6692,9 +10357,9 @@ impl D2dUiRenderer {
                         &self.formats.small_wrap,
                         DipRect::new(24.0, 192.0, w - 48.0, 36.0),
                         if vm.feedback_is_err {
-                            C_RED_SOFT_TEXT
+                            t.red_text
                         } else {
-                            C_GREEN_LIGHT
+                            t.green_text
                         },
                     );
                 }
@@ -6728,7 +10393,7 @@ impl D2dUiRenderer {
                     tr("CHIAVE PERSONALE FISSA (SOLO LAN / TAILSCALE)"),
                     &self.formats.section,
                     DipRect::new(24.0, 60.0, w - 48.0, 16.0),
-                    C_ACCENT_PILL,
+                    t.accent,
                 );
                 self.draw_input_box(
                     DipRect::new(
@@ -6754,12 +10419,12 @@ impl D2dUiRenderer {
                 });
 
                 let pin_strip = DipRect::new(24.0, 128.0, w - 48.0, 42.0);
-                self.fill_and_stroke_rrect(pin_strip, 12.0, C_TRACK_RECESSED, C_TILE_BORDER, 1.0);
+                self.fill_and_stroke_rrect(pin_strip, 12.0, t.track_recessed, t.tile_border, 1.0);
                 self.draw_text(
                     &vm.extra_info,
                     &self.formats.mono_small,
                     DipRect::new(36.0, 128.0, 180.0, 42.0),
-                    C_TEXT_PRIMARY,
+                    t.text_primary,
                 );
                 let cp_pin_rc = DipRect::new(224.0, 134.0, 96.0, 30.0);
                 self.draw_compact_secondary_button(
@@ -6792,9 +10457,9 @@ impl D2dUiRenderer {
                         &self.formats.small_wrap,
                         DipRect::new(24.0, 180.0, w - 48.0, 40.0),
                         if vm.feedback_is_err {
-                            C_AMBER
+                            t.amber_text
                         } else {
-                            C_GREEN_LIGHT
+                            t.green_text
                         },
                     );
                 }
@@ -6839,10 +10504,10 @@ impl D2dUiRenderer {
                     tr("PERMESSO DI ACCESSO"),
                     &self.formats.section,
                     DipRect::new(24.0, 112.0, 240.0, 16.0),
-                    C_ACCENT_PILL,
+                    t.accent,
                 );
                 let track = DipRect::new(24.0, 134.0, 382.0, 42.0);
-                self.fill_and_stroke_rrect(track, 16.0, C_TRACK_RECESSED, C_TILE_BORDER, 1.0);
+                self.fill_and_stroke_rrect(track, 16.0, t.track_recessed, t.tile_border, 1.0);
                 let opts = [tr("Chiedi conferma"), tr("Libero"), tr("Solo vista")];
                 let sw = (track.w - 8.0) / 3.0;
                 for (i, label) in opts.iter().enumerate() {
@@ -6872,7 +10537,7 @@ impl D2dUiRenderer {
                     desc,
                     &self.formats.small_wrap,
                     DipRect::new(24.0, 182.0, 382.0, 30.0),
-                    C_TEXT_MUTED,
+                    t.text_muted,
                 );
                 let submit_rc = DipRect::new(24.0, h - 50.0, 260.0, 34.0);
                 self.draw_accent_pill_button(
@@ -6904,7 +10569,7 @@ impl D2dUiRenderer {
                     tr("TAG AMICO (ES. NOME#12345) O CODICE INVITO"),
                     &self.formats.section,
                     DipRect::new(24.0, 64.0, 432.0, 16.0),
-                    C_ACCENT_PILL,
+                    t.accent,
                 );
                 self.draw_input_box(
                     DipRect::new(
@@ -6928,7 +10593,7 @@ impl D2dUiRenderer {
                     rect: add_btn,
                     hit: ModalHit::Submit,
                 });
-                if let Ok(div_b) = solid(&self.rt, C_HAIRLINE) {
+                if let Ok(div_b) = solid(&self.rt, t.hairline) {
                     self.rt.DrawLine(
                         D2D_POINT_2F { x: 24.0, y: 176.0 },
                         D2D_POINT_2F {
@@ -6944,7 +10609,7 @@ impl D2dUiRenderer {
                     tr("SERVER SIGNALING P2P (OPZIONALE, ES. HOST:47985)"),
                     &self.formats.section,
                     DipRect::new(24.0, 186.0, 432.0, 16.0),
-                    C_TEXT_SECONDARY,
+                    t.text_secondary,
                 );
                 self.draw_input_box(
                     DipRect::new(
@@ -6974,9 +10639,9 @@ impl D2dUiRenderer {
                         &self.formats.small_wrap,
                         DipRect::new(24.0, 248.0, 432.0, 40.0),
                         if vm.feedback_is_err {
-                            C_RED_SOFT_TEXT
+                            t.red_text
                         } else {
-                            C_GREEN_LIGHT
+                            t.green_text
                         },
                     );
                 }
@@ -6998,7 +10663,7 @@ impl D2dUiRenderer {
                     tr("NUOVO USERNAME (3–24 CARATTERI: A-Z, 0-9, _, -)"),
                     &self.formats.section,
                     DipRect::new(24.0, 64.0, 382.0, 16.0),
-                    C_ACCENT_PILL,
+                    t.accent,
                 );
                 self.draw_input_box(
                     DipRect::new(
@@ -7016,9 +10681,9 @@ impl D2dUiRenderer {
                         &self.formats.small_wrap,
                         DipRect::new(24.0, 126.0, 382.0, 42.0),
                         if vm.feedback_is_err {
-                            C_RED_SOFT_TEXT
+                            t.red_text
                         } else {
-                            C_GREEN_LIGHT
+                            t.green_text
                         },
                     );
                 } else {
@@ -7026,7 +10691,7 @@ impl D2dUiRenderer {
                         tr("Il codice a 5 cifre (#XXXXX) resta univoco e i vecchi codici non si ripetono mai."),
                         &self.formats.small_wrap,
                         DipRect::new(24.0, 126.0, 382.0, 42.0),
-                        C_TEXT_MUTED,
+                        t.text_muted,
                     );
                 }
                 let submit_rc = DipRect::new(24.0, h - 50.0, 250.0, 34.0);
@@ -7060,7 +10725,7 @@ impl D2dUiRenderer {
                     tr("LA TUA RISPOSTA"),
                     &self.formats.section,
                     DipRect::new(24.0, 68.0, w - 48.0, 16.0),
-                    C_ACCENT_PILL,
+                    t.accent,
                 );
                 self.draw_input_box(lay.input_rc, vm.focused_edit == 1, 10.0);
                 if !vm.feedback.is_empty() {
@@ -7069,9 +10734,9 @@ impl D2dUiRenderer {
                         &self.formats.small_wrap,
                         lay.feedback_rc,
                         if vm.feedback_is_err {
-                            C_RED_SOFT_TEXT
+                            t.red_text
                         } else {
-                            C_GREEN_LIGHT
+                            t.green_text
                         },
                     );
                 } else {
@@ -7080,7 +10745,7 @@ impl D2dUiRenderer {
                     } else {
                         vm.extra_info.as_str()
                     };
-                    self.draw_text(hint, &self.formats.small_wrap, lay.feedback_rc, C_TEXT_MUTED);
+                    self.draw_text(hint, &self.formats.small_wrap, lay.feedback_rc, t.text_muted);
                 }
                 self.draw_accent_pill_button(
                     lay.submit_rc,
@@ -7308,20 +10973,19 @@ impl D2dUiRenderer {
     }
 
     unsafe fn draw_stage_glass_card(&self, rc: DipRect, radius: f32, hovered: bool) {
+        let t = &self.theme;
         let shadow_rc = DipRect::new(rc.x, rc.y + 2.0, rc.w, rc.h);
-        self.fill_rrect(shadow_rc, radius, C_STAGE_CARD_SHADOW);
-        let fill = if hovered {
-            C_STAGE_CARD_HOVER
-        } else {
-            C_STAGE_CARD_FILL
-        };
+        self.fill_rrect(shadow_rc, radius, t.card_shadow);
+        let fill = if hovered { t.card_hover } else { t.card_fill };
         let border = if hovered {
-            C_TILE_BORDER_HOVER
+            t.tile_border_hover
         } else {
-            C_STAGE_CARD_BORDER
+            t.card_border
         };
         self.fill_and_stroke_rrect(rc, radius, fill, border, 1.0);
-        self.draw_top_rim(rc, radius, if hovered { 0.14 } else { 0.09 });
+        if t.is_glass {
+            self.draw_top_rim(rc, radius, if hovered { 0.14 } else { 0.09 });
+        }
     }
 
     unsafe fn draw_modal_glass_card(
@@ -7331,46 +10995,51 @@ impl D2dUiRenderer {
         border_color: D2D1_COLOR_F,
         border_w: f32,
     ) {
+        let t = &self.theme;
         let outer_shadow = DipRect::new(rc.x - 2.0, rc.y + 6.0, rc.w + 4.0, rc.h + 4.0);
-        self.fill_rrect(outer_shadow, radius + 2.0, rgba(0x00, 0x00, 0x00, 0.45));
-        let fill = if self.glass_backdrop {
-            rgba(0x1C, 0x1D, 0x24, 0.94)
+        let shadow_col = if t.is_light {
+            rgba(0x11, 0x13, 0x18, 0.16)
         } else {
-            rgb(0x1C, 0x1D, 0x24)
+            rgba(0x00, 0x00, 0x00, 0.45)
         };
-        self.fill_and_stroke_rrect(rc, radius, fill, border_color, border_w);
-        self.draw_top_rim(rc, radius, 0.16);
+        self.fill_rrect(outer_shadow, radius + 2.0, shadow_col);
+        self.fill_and_stroke_rrect(rc, radius, t.modal_fill, border_color, border_w);
+        if t.is_glass {
+            self.draw_top_rim(rc, radius, 0.16);
+        }
     }
 
     unsafe fn draw_search_pill(&self, rc: DipRect, focused: bool, has_opaque_edit: bool) {
+        let t = &self.theme;
         let r = rc.h * 0.5;
         if focused {
             let halo = DipRect::new(rc.x - 1.5, rc.y - 1.5, rc.w + 3.0, rc.h + 3.0);
-            if let Ok(hb) = solid(&self.rt, rgba(0x0A, 0x84, 0xFF, 0.25)) {
+            if let Ok(hb) = solid(&self.rt, t.accent_bg_hover) {
                 self.rt
                     .DrawRoundedRectangle(&halo.rounded(r + 1.5), &hb, 2.2, None);
             }
         }
         let fill = if has_opaque_edit {
-            C_INPUT_BG
+            t.input_bg
         } else {
-            C_STAGE_CARD_FILL
+            t.card_fill
         };
         let border = if focused {
-            C_BLUE_VIVID
+            t.accent_vivid
         } else {
-            C_STAGE_CARD_BORDER
+            t.card_border
         };
         self.fill_and_stroke_rrect(rc, r, fill, border, if focused { 1.3 } else { 1.0 });
-        if !focused {
+        if !focused && t.is_glass {
             self.draw_top_rim(rc, r, 0.09);
         }
     }
 
     unsafe fn draw_input_box(&self, rc: DipRect, focused: bool, radius: f32) {
+        let t = &self.theme;
         if focused {
             let halo = DipRect::new(rc.x - 1.5, rc.y - 1.5, rc.w + 3.0, rc.h + 3.0);
-            if let Ok(hb) = solid(&self.rt, rgba(0x0A, 0x84, 0xFF, 0.25)) {
+            if let Ok(hb) = solid(&self.rt, t.accent_bg_hover) {
                 self.rt
                     .DrawRoundedRectangle(&halo.rounded(radius + 1.5), &hb, 2.0, None);
             }
@@ -7378,17 +11047,17 @@ impl D2dUiRenderer {
         self.fill_and_stroke_rrect(
             rc,
             radius,
-            C_INPUT_BG,
+            t.input_bg,
             if focused {
-                C_BLUE_VIVID
+                t.accent_vivid
             } else {
-                C_INPUT_BORDER
+                t.input_border
             },
             if focused { 1.3 } else { 1.0 },
         );
     }
 
-    /// Primary Aether Glass pill (`#6EB5FF` fill, `#101114` SemiBold ink).
+    /// Primary accent pill (uses dynamic `ThemePalette::accent` + high-contrast `accent_ink`).
     unsafe fn draw_accent_pill_button(
         &self,
         rc: DipRect,
@@ -7397,19 +11066,22 @@ impl D2dUiRenderer {
         pressed: bool,
         radius: f32,
     ) {
+        let t = &self.theme;
         let fill = if pressed {
-            C_ACCENT_PILL_PRESS
+            t.accent_press
         } else if hovered {
-            C_ACCENT_PILL_HOVER
+            t.accent_hover
         } else {
-            C_ACCENT_PILL
+            t.accent
         };
         self.fill_rrect(rc, radius, fill);
-        self.draw_top_rim(rc, radius, 0.34);
-        self.draw_text(label, &self.formats.body_center_bold, rc, C_ACCENT_INK);
+        if t.is_glass {
+            self.draw_top_rim(rc, radius, 0.30);
+        }
+        self.draw_text(label, &self.formats.body_center_bold, rc, t.accent_ink);
     }
 
-    /// Subtle translucent glass pill button.
+    /// Subtle translucent glass / crisp flat pill button.
     unsafe fn draw_glass_pill_button(
         &self,
         rc: DipRect,
@@ -7418,110 +11090,111 @@ impl D2dUiRenderer {
         pressed: bool,
         radius: f32,
     ) {
+        let t = &self.theme;
         let bg = if pressed {
-            rgba(0xFF, 0xFF, 0xFF, 0.13)
+            t.tile_press
         } else if hovered {
-            C_TILE_HOVER
+            t.tile_hover
         } else {
-            C_TILE_REST
+            t.tile_rest
         };
         let border = if hovered {
-            C_TILE_BORDER_HOVER
+            t.tile_border_hover
         } else {
-            C_TILE_BORDER
+            t.tile_border
         };
         self.fill_and_stroke_rrect(rc, radius, bg, border, 1.0);
-        self.draw_top_rim(rc, radius, if hovered { 0.14 } else { 0.08 });
-        self.draw_text(
-            label,
-            &self.formats.pill_small,
-            rc,
-            if hovered {
-                C_WHITE
-            } else {
-                C_TEXT_PRIMARY
-            },
-        );
+        if t.is_glass {
+            self.draw_top_rim(rc, radius, if hovered { 0.14 } else { 0.08 });
+        }
+        self.draw_text(label, &self.formats.pill_small, rc, t.text_primary);
     }
 
     unsafe fn draw_wol_pill_button(&self, rc: DipRect, hovered: bool, pressed: bool) {
+        let t = &self.theme;
         let r = rc.h * 0.5;
         let bg = if pressed {
-            C_AMBER_BG_PRESS
+            t.amber_bg_press
         } else if hovered {
-            C_AMBER_BG_HOVER
+            t.amber_bg_hover
         } else {
-            C_AMBER_BG
+            t.amber_bg
         };
         self.fill_and_stroke_rrect(
             rc,
             r,
             bg,
-            if hovered { C_AMBER } else { C_AMBER_BORDER },
+            if hovered { t.amber_vivid } else { t.amber_border },
             1.0,
         );
-        self.draw_top_rim(rc, r, 0.14);
+        if t.is_glass {
+            self.draw_top_rim(rc, r, 0.14);
+        }
         self.draw_text(
             tr("Accendi"),
             &self.formats.body_center_bold,
             rc,
-            if hovered { C_AMBER } else { C_AMBER_WARM },
+            t.amber_text,
         );
     }
 
     unsafe fn draw_segmented_pill(&self, rc: DipRect, label: &str, active: bool, hovered: bool) {
+        let t = &self.theme;
         let r = rc.h * 0.5;
         if active {
-            self.fill_and_stroke_rrect(
+            self.fill_and_stroke_rrect(rc, r, t.accent_bg_hover, t.accent_border, 1.0);
+            if t.is_glass {
+                self.draw_top_rim(rc, r, 0.14);
+            }
+            self.draw_text(
+                label,
+                &self.formats.body_center_bold,
                 rc,
-                r,
-                rgba(0x6E, 0xB5, 0xFF, 0.22),
-                rgba(0x6E, 0xB5, 0xFF, 0.48),
-                1.0,
+                if t.is_light { t.accent } else { C_WHITE },
             );
-            self.draw_top_rim(rc, r, 0.14);
-            self.draw_text(label, &self.formats.body_center_bold, rc, C_WHITE);
         } else {
             if hovered {
-                self.fill_rrect(rc, r, rgba(0xFF, 0xFF, 0xFF, 0.06));
+                self.fill_rrect(rc, r, t.tile_hover);
             }
             self.draw_text(
                 label,
                 &self.formats.body_center_bold,
                 rc,
                 if hovered {
-                    C_TEXT_PRIMARY
+                    t.text_primary
                 } else {
-                    C_TEXT_SECONDARY
+                    t.text_secondary
                 },
             );
         }
     }
 
     unsafe fn draw_settings_pill(&self, rc: DipRect, label: &str, active: bool, hovered: bool) {
+        let t = &self.theme;
         let r = rc.h * 0.5;
         if active {
-            self.fill_and_stroke_rrect(
+            self.fill_and_stroke_rrect(rc, r, t.accent_bg_hover, t.accent_border, 0.95);
+            if t.is_glass {
+                self.draw_top_rim(rc, r, 0.14);
+            }
+            self.draw_text(
+                label,
+                &self.formats.pill_small,
                 rc,
-                r,
-                rgba(0x6E, 0xB5, 0xFF, 0.22),
-                rgba(0x6E, 0xB5, 0xFF, 0.48),
-                0.95,
+                if t.is_light { t.accent } else { C_WHITE },
             );
-            self.draw_top_rim(rc, r, 0.14);
-            self.draw_text(label, &self.formats.pill_small, rc, C_WHITE);
         } else {
             if hovered {
-                self.fill_rrect(rc, r, rgba(0xFF, 0xFF, 0xFF, 0.06));
+                self.fill_rrect(rc, r, t.tile_hover);
             }
             self.draw_text(
                 label,
                 &self.formats.pill_small,
                 rc,
                 if hovered {
-                    C_TEXT_PRIMARY
+                    t.text_primary
                 } else {
-                    C_TEXT_SECONDARY
+                    t.text_secondary
                 },
             );
         }
@@ -7535,18 +11208,19 @@ impl D2dUiRenderer {
         pressed: bool,
         disabled: bool,
     ) {
+        let t = &self.theme;
         let (bg, border, fg) = if disabled {
-            (rgba(0xFF, 0xFF, 0xFF, 0.03), C_HAIRLINE, C_TEXT_MUTED)
+            (t.tile_rest, t.hairline, t.text_muted)
         } else if pressed {
-            (rgba(0xFF, 0xFF, 0xFF, 0.13), C_TILE_BORDER_HOVER, C_WHITE)
+            (t.tile_press, t.tile_border_hover, t.text_primary)
         } else if hovered {
-            (C_TILE_HOVER, C_TILE_BORDER_HOVER, C_WHITE)
+            (t.tile_hover, t.tile_border_hover, t.text_primary)
         } else {
-            (C_TILE_REST, C_TILE_BORDER, C_TEXT_PRIMARY)
+            (t.tile_rest, t.tile_border, t.text_primary)
         };
         let r = rc.h * 0.5;
         self.fill_and_stroke_rrect(rc, r, bg, border, 1.0);
-        if !disabled {
+        if !disabled && t.is_glass {
             self.draw_top_rim(rc, r, if hovered { 0.14 } else { 0.08 });
         }
         self.draw_text(label, &self.formats.body_center_bold, rc, fg);
@@ -7559,40 +11233,40 @@ impl D2dUiRenderer {
         hovered: bool,
         pressed: bool,
     ) {
-        let bg = if pressed {
-            rgba(0x0A, 0x84, 0xFF, 0.28)
-        } else if hovered {
-            C_ACCENT_BG_HOVER
+        let t = &self.theme;
+        let bg = if pressed || hovered {
+            t.accent_bg_hover
         } else {
-            C_ACCENT_BG
+            t.accent_bg
         };
         let r = rc.h * 0.5;
         self.fill_and_stroke_rrect(
             rc,
             r,
             bg,
-            if hovered {
-                C_ACCENT_PILL
-            } else {
-                C_ACCENT_BORDER
-            },
+            if hovered { t.accent } else { t.accent_border },
             1.0,
         );
         self.draw_text(
             label,
             &self.formats.pill_small,
             rc,
-            if hovered { C_WHITE } else { C_ACCENT_PILL },
+            if hovered && !t.is_light {
+                C_WHITE
+            } else {
+                t.accent
+            },
         );
     }
 
     unsafe fn draw_danger_button(&self, rc: DipRect, label: &str, hovered: bool, pressed: bool) {
+        let t = &self.theme;
         let bg = if pressed {
-            rgba(0xFF, 0x45, 0x3A, 0.30)
+            t.red_bg_press
         } else if hovered {
-            C_RED_SOFT_BG_HOVER
+            t.red_bg_hover
         } else {
-            C_RED_SOFT_BG
+            t.red_bg
         };
         let r = (rc.h * 0.5).min(21.0);
         self.fill_and_stroke_rrect(
@@ -7602,7 +11276,7 @@ impl D2dUiRenderer {
             if hovered {
                 C_RED_DISCONNECT
             } else {
-                C_RED_SOFT_BORDER
+                t.red_border
             },
             1.0,
         );
@@ -7610,7 +11284,11 @@ impl D2dUiRenderer {
             label,
             &self.formats.body_center_bold,
             rc,
-            if hovered { C_WHITE } else { C_RED_SOFT_TEXT },
+            if hovered && !t.is_light {
+                C_WHITE
+            } else {
+                t.red_text
+            },
         );
     }
 
@@ -7622,14 +11300,15 @@ impl D2dUiRenderer {
         pressed: bool,
         disabled: bool,
     ) {
+        let t = &self.theme;
         let (bg, border, fg) = if disabled {
-            (rgba(0xFF, 0xFF, 0xFF, 0.03), C_HAIRLINE, C_TEXT_MUTED)
+            (t.tile_rest, t.hairline, t.text_muted)
         } else if pressed {
-            (rgba(0xFF, 0xFF, 0xFF, 0.13), C_TILE_BORDER_HOVER, C_WHITE)
+            (t.tile_press, t.tile_border_hover, t.text_primary)
         } else if hovered {
-            (C_TILE_HOVER, C_TILE_BORDER_HOVER, C_WHITE)
+            (t.tile_hover, t.tile_border_hover, t.text_primary)
         } else {
-            (C_TILE_REST, C_TILE_BORDER, C_TEXT_PRIMARY)
+            (t.tile_rest, t.tile_border, t.text_primary)
         };
         let r = (rc.h * 0.5).min(15.0);
         self.fill_and_stroke_rrect(rc, r, bg, border, 1.0);
@@ -7640,13 +11319,22 @@ impl D2dUiRenderer {
         if max_scroll <= 0.5 {
             return;
         }
+        let t = &self.theme;
         let track = DipRect::new(
             viewport.x + viewport.w + 8.0,
             viewport.y + 4.0,
             4.0,
             viewport.h - 8.0,
         );
-        self.fill_rrect(track, 2.0, rgba(0xFF, 0xFF, 0xFF, 0.08));
+        self.fill_rrect(
+            track,
+            2.0,
+            if t.is_light {
+                rgba(0x11, 0x13, 0x18, 0.10)
+            } else {
+                rgba(0xFF, 0xFF, 0xFF, 0.08)
+            },
+        );
         let ratio = (viewport.h / (viewport.h + max_scroll)).clamp(0.18, 0.88);
         let thumb_h = (track.h * ratio).max(24.0);
         let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
@@ -7654,7 +11342,7 @@ impl D2dUiRenderer {
         self.fill_rrect(
             DipRect::new(track.x, thumb_y, track.w, thumb_h),
             2.0,
-            rgba(0x6E, 0xB5, 0xFF, 0.55),
+            D2D1_COLOR_F { a: 0.55, ..t.accent },
         );
     }
 
@@ -7683,6 +11371,149 @@ impl D2dUiRenderer {
     }
 
     // ── Crisp Direct2D Vector Icons ───────────────────────────────────────────────────────────
+
+    unsafe fn draw_nav_activity_icon(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        let Ok(b) = solid(&self.rt, color) else {
+            return;
+        };
+        let pts = [
+            D2D_POINT_2F { x: cx - 6.5, y: cy + 0.5 },
+            D2D_POINT_2F { x: cx - 3.2, y: cy + 0.5 },
+            D2D_POINT_2F { x: cx - 1.2, y: cy - 5.0 },
+            D2D_POINT_2F { x: cx + 1.4, y: cy + 5.0 },
+            D2D_POINT_2F { x: cx + 3.4, y: cy - 1.0 },
+            D2D_POINT_2F { x: cx + 6.5, y: cy - 1.0 },
+        ];
+        for seg in pts.windows(2) {
+            self.rt.DrawLine(seg[0], seg[1], &b, 1.45, None);
+        }
+    }
+
+    unsafe fn draw_nav_drop_icon(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        let Ok(b) = solid(&self.rt, color) else {
+            return;
+        };
+        // Crisp vector paper-plane / drop arrow
+        let tip = D2D_POINT_2F { x: cx + 6.0, y: cy - 5.2 };
+        let left = D2D_POINT_2F { x: cx - 6.0, y: cy - 0.8 };
+        let mid = D2D_POINT_2F { x: cx - 0.6, y: cy + 1.2 };
+        let bottom = D2D_POINT_2F { x: cx + 1.4, y: cy + 5.8 };
+        self.rt.DrawLine(left, tip, &b, 1.4, None);
+        self.rt.DrawLine(tip, bottom, &b, 1.4, None);
+        self.rt.DrawLine(left, mid, &b, 1.3, None);
+        self.rt.DrawLine(mid, bottom, &b, 1.3, None);
+        self.rt.DrawLine(mid, tip, &b, 1.2, None);
+    }
+
+    unsafe fn draw_nav_phone_icon(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        let Ok(b) = solid(&self.rt, color) else {
+            return;
+        };
+        let body = DipRect::new(cx - 4.4, cy - 6.5, 8.8, 13.0);
+        self.rt.DrawRoundedRectangle(&body.rounded(2.0), &b, 1.35, None);
+        self.rt.DrawLine(
+            D2D_POINT_2F { x: cx - 1.6, y: cy + 4.3 },
+            D2D_POINT_2F { x: cx + 1.6, y: cy + 4.3 },
+            &b,
+            1.25,
+            None,
+        );
+    }
+
+    /// Draws crisp media transport glyph (`0` = Prev, `1` = Pause, `2` = Play, `3` = Next).
+    unsafe fn draw_media_control_icon(&self, cx: f32, cy: f32, kind: u8, color: D2D1_COLOR_F) {
+        let Ok(b) = solid(&self.rt, color) else {
+            return;
+        };
+        match kind {
+            0 => {
+                // Previous `|<`
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx - 4.5, y: cy - 4.5 },
+                    D2D_POINT_2F { x: cx - 4.5, y: cy + 4.5 },
+                    &b,
+                    1.6,
+                    None,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx + 4.2, y: cy - 4.2 },
+                    D2D_POINT_2F { x: cx - 2.2, y: cy },
+                    &b,
+                    1.5,
+                    None,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx - 2.2, y: cy },
+                    D2D_POINT_2F { x: cx + 4.2, y: cy + 4.2 },
+                    &b,
+                    1.5,
+                    None,
+                );
+            }
+            1 => {
+                // Pause `||`
+                self.rt.FillRectangle(
+                    &D2D_RECT_F {
+                        left: cx - 3.8,
+                        top: cy - 4.8,
+                        right: cx - 1.2,
+                        bottom: cy + 4.8,
+                    },
+                    &b,
+                );
+                self.rt.FillRectangle(
+                    &D2D_RECT_F {
+                        left: cx + 1.2,
+                        top: cy - 4.8,
+                        right: cx + 3.8,
+                        bottom: cy + 4.8,
+                    },
+                    &b,
+                );
+            }
+            2 => {
+                // Play `>`
+                if let Ok(geo) = self.d2d_factory.CreatePathGeometry() {
+                    if let Ok(sink) = geo.Open() {
+                        sink.BeginFigure(
+                            D2D_POINT_2F { x: cx - 3.2, y: cy - 5.0 },
+                            D2D1_FIGURE_BEGIN_FILLED,
+                        );
+                        sink.AddLine(D2D_POINT_2F { x: cx + 5.0, y: cy });
+                        sink.AddLine(D2D_POINT_2F { x: cx - 3.2, y: cy + 5.0 });
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        if sink.Close().is_ok() {
+                            self.rt.FillGeometry(&geo, &b, None);
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Next `>|`
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx + 4.5, y: cy - 4.5 },
+                    D2D_POINT_2F { x: cx + 4.5, y: cy + 4.5 },
+                    &b,
+                    1.6,
+                    None,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx - 4.2, y: cy - 4.2 },
+                    D2D_POINT_2F { x: cx + 2.2, y: cy },
+                    &b,
+                    1.5,
+                    None,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F { x: cx + 2.2, y: cy },
+                    D2D_POINT_2F { x: cx - 4.2, y: cy + 4.2 },
+                    &b,
+                    1.5,
+                    None,
+                );
+            }
+        }
+    }
 
     unsafe fn draw_icon_overview(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
         let Ok(b) = solid(&self.rt, color) else {
@@ -8559,17 +12390,24 @@ mod tests {
                     lay.icon,
                     lay.brand_title,
                     lay.status_pill,
+                    lay.active_device_pill,
                     lay.nav_items[0],
                     lay.nav_items[1],
                     lay.nav_items[2],
                     lay.nav_items[3],
+                    lay.nav_items[4],
+                    lay.nav_items[5],
+                    lay.nav_items[6],
                     lay.footer_rect,
                 ];
-                assert_eq!(SIDEBAR_NAV_ITEMS.len(), 4);
+                assert_eq!(SIDEBAR_NAV_ITEMS.len(), 7);
                 assert_eq!(SIDEBAR_NAV_ITEMS[0].view, NavView::Home);
-                assert_eq!(SIDEBAR_NAV_ITEMS[1].view, NavView::Clipboard);
-                assert_eq!(SIDEBAR_NAV_ITEMS[2].view, NavView::Share);
-                assert_eq!(SIDEBAR_NAV_ITEMS[3].view, NavView::Settings);
+                assert_eq!(SIDEBAR_NAV_ITEMS[1].view, NavView::Activity);
+                assert_eq!(SIDEBAR_NAV_ITEMS[2].view, NavView::Phone);
+                assert_eq!(SIDEBAR_NAV_ITEMS[3].view, NavView::Clipboard);
+                assert_eq!(SIDEBAR_NAV_ITEMS[4].view, NavView::Drop);
+                assert_eq!(SIDEBAR_NAV_ITEMS[5].view, NavView::Share);
+                assert_eq!(SIDEBAR_NAV_ITEMS[6].view, NavView::Settings);
                 if let Some(upd) = lay.update_badge {
                     parts.push(upd);
                 }
@@ -8587,6 +12425,41 @@ mod tests {
                 assert!(lay.status_pill.y >= TITLEBAR_H);
             }
         }
+    }
+
+    #[test]
+    fn theme_palette_resolves_dark_light_system_style_and_accents() {
+        let dg = ThemePalette::from_settings(
+            UiThemeMode::Dark,
+            UiStyleMode::Glass,
+            UiAccentColor::Sky,
+            true,
+        );
+        assert!(!dg.is_light && dg.is_glass);
+
+        let lg = ThemePalette::from_settings(
+            UiThemeMode::Light,
+            UiStyleMode::Glass,
+            UiAccentColor::Emerald,
+            false,
+        );
+        assert!(lg.is_light && lg.is_glass);
+
+        let sys_light = ThemePalette::from_settings(
+            UiThemeMode::System,
+            UiStyleMode::Simple,
+            UiAccentColor::Rose,
+            true,
+        );
+        assert!(sys_light.is_light && !sys_light.is_glass);
+
+        let sys_dark = ThemePalette::from_settings(
+            UiThemeMode::System,
+            UiStyleMode::Simple,
+            UiAccentColor::Violet,
+            false,
+        );
+        assert!(!sys_dark.is_light && !sys_dark.is_glass);
     }
 
     #[test]
@@ -8708,12 +12581,10 @@ mod tests {
 
         let cw = DASHBOARD_W as f32;
         let ch = DASHBOARD_H as f32;
-        assert!(compute_settings_max_scroll(false, 0, cw, ch) <= 0.0);
-        assert!(compute_settings_max_scroll(true, 0, cw, ch) > 500.0);
-        assert!(
-            compute_settings_max_scroll(true, 2, cw, ch)
-                > compute_settings_max_scroll(true, 0, cw, ch)
-        );
+        let collapsed = compute_settings_max_scroll(false, 0, cw, ch);
+        let expanded = compute_settings_max_scroll(true, 0, cw, ch);
+        assert!(expanded > collapsed + 500.0);
+        assert!(compute_settings_max_scroll(true, 2, cw, ch) > expanded);
 
         let vp = settings_viewport(cw, ch);
         let net_y = vp.y + SETTINGS_NET_CARD_Y;
@@ -9076,24 +12947,53 @@ mod tests {
 
     #[test]
     fn sprint4b_sidebar_four_items_unread_badge_and_notifications_rezume_layouts_never_overlap() {
-        // 1. Sidebar strictly stays at 4 clean items (`Dispositivi`, `Appunti`, `Condividi questo PC`, `Impostazioni`).
-        assert_eq!(SIDEBAR_NAV_ITEMS.len(), 4);
-        assert_eq!(SIDEBAR_NAV_ITEMS[1].view, NavView::Clipboard);
+        // 1. Sidebar has 7 clean items in 3 TwinDesk groups:
+        //    `[Dispositivi, Activity]` | `[Telefono, Appunti, Drop]` | `[Condividi, Impostazioni]`.
+        assert_eq!(SIDEBAR_NAV_ITEMS.len(), 7);
+        assert_eq!(SIDEBAR_NAV_ITEMS[2].view, NavView::Phone);
+        assert_eq!(SIDEBAR_NAV_ITEMS[3].view, NavView::Clipboard);
 
         let sb = compute_sidebar_layout(DASHBOARD_H as f32, false);
-        let clip_nav_rc = sb.nav_items[1];
+        let clip_nav_rc = sb.nav_items[3];
         assert!(compute_sidebar_clipboard_badge_dot(clip_nav_rc, 0).is_none());
         let (dot_cx, dot_cy) =
             compute_sidebar_clipboard_badge_dot(clip_nav_rc, 3).expect("unread dot when count > 0");
         assert!(clip_nav_rc.contains(dot_cx, dot_cy));
         // Label rect when unread dot is present ends strictly before the dot.
         let label_rc = DipRect::new(
-            clip_nav_rc.x + 38.0,
+            clip_nav_rc.x + 37.0,
             clip_nav_rc.y,
             (clip_nav_rc.w - 60.0).max(64.0),
             clip_nav_rc.h,
         );
         assert!(label_rc.x + label_rc.w < dot_cx - 4.0);
+        // All 7 nav pills fit cleanly above update badge & footer even at minimum window height.
+        let sb_min = compute_sidebar_layout(DASHBOARD_MIN_H as f32, true);
+        let last_nav = sb_min.nav_items[6];
+        let upd = sb_min.update_badge.expect("update badge at min height");
+        assert!(last_nav.y + last_nav.h + 8.0 < upd.y);
+        assert!(sb_min.group_dividers_y[0] > sb_min.nav_items[1].y + sb_min.nav_items[1].h);
+        assert!(sb_min.group_dividers_y[0] < sb_min.nav_items[2].y);
+        assert!(sb_min.group_dividers_y[1] > sb_min.nav_items[4].y + sb_min.nav_items[4].h);
+        assert!(sb_min.group_dividers_y[1] < sb_min.nav_items[5].y);
+
+        // Phone SMS composer & split-pane geometry stay inside viewport with zero overlap.
+        for (cw, ch) in [
+            (DASHBOARD_MIN_W as f32, DASHBOARD_MIN_H as f32),
+            (DASHBOARD_W as f32, DASHBOARD_H as f32),
+        ] {
+            let (left, right) = phone_sms_panes(cw, ch);
+            assert!(intersect_rects(left, right).is_none());
+            let bar = phone_sms_composer_bar_rect(cw, ch);
+            assert!(bar.x >= right.x && bar.x + bar.w <= right.x + right.w);
+            let (ex, ey, ew, eh) = phone_sms_edit_box_dip(cw, ch);
+            assert!((ex as f32) >= bar.x && ((ex + ew) as f32) <= bar.x + bar.w);
+            assert!((ey as f32) >= bar.y && ((ey + eh) as f32) <= bar.y + bar.h);
+            assert!(
+                compute_share_max_scroll(false, true, cw, ch)
+                    > compute_share_max_scroll(false, false, cw, ch)
+            );
+        }
 
         // 2. Unified `Appunti | Notifiche` header segmented pill, notification cards, ReZume cards
         //    and scroll metrics across minimum, default, and wide desktop viewports.
@@ -9146,10 +13046,16 @@ mod tests {
                 }
             }
 
-            // Notification card layout anti-overlap (`title`, `body`, `Rispondi`, `Ignora`).
+            // Notification card layout anti-overlap (`title`, `body`, `Silenzia`, `Rispondi`, `Ignora`).
             let notif_rc = DipRect::new(vp.x, vp.y, vp.w, NOTIFICATION_CARD_H);
             let nlay = compute_notification_card_layout(notif_rc);
-            let parts = [nlay.title_rc, nlay.body_rc, nlay.reply_btn, nlay.dismiss_btn];
+            let parts = [
+                nlay.title_rc,
+                nlay.body_rc,
+                nlay.mute_btn,
+                nlay.reply_btn,
+                nlay.dismiss_btn,
+            ];
             for i in 0..parts.len() {
                 assert!(
                     parts[i].x >= notif_rc.x && parts[i].x + parts[i].w <= notif_rc.x + notif_rc.w
@@ -9208,5 +13114,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn light_mode_contrast_notchie_accent_and_sms_stride_invariants_hold() {
+        fn rel_lum(r: u8, g: u8, b: u8) -> f64 {
+            let ch = |v: u8| {
+                let s = f64::from(v) / 255.0;
+                if s <= 0.03928 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+        }
+        fn contrast(fg: (u8, u8, u8), bg: (u8, u8, u8)) -> f64 {
+            let l1 = rel_lum(fg.0, fg.1, fg.2);
+            let l2 = rel_lum(bg.0, bg.1, bg.2);
+            let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        // Light mode Amber (#B45309) and Emerald (#047857) achieve WCAG AA (>= 4.5:1) vs #FFFFFF.
+        let light_amber = ThemePalette::from_settings(
+            UiThemeMode::Light,
+            UiStyleMode::Glass,
+            UiAccentColor::Amber,
+            false,
+        );
+        assert_eq!(light_amber.accent_rgb_u32(), 0xB45309);
+        assert!(contrast((0xB4, 0x53, 0x09), (0xFF, 0xFF, 0xFF)) >= 4.5);
+
+        let light_emerald = ThemePalette::from_settings(
+            UiThemeMode::Light,
+            UiStyleMode::Glass,
+            UiAccentColor::Emerald,
+            false,
+        );
+        assert_eq!(light_emerald.accent_rgb_u32(), 0x047857);
+        assert!(contrast((0x04, 0x78, 0x57), (0xFF, 0xFF, 0xFF)) >= 4.5);
+
+        let dark_amber = ThemePalette::from_settings(
+            UiThemeMode::Dark,
+            UiStyleMode::Glass,
+            UiAccentColor::Amber,
+            false,
+        );
+        assert_eq!(dark_amber.accent_rgb_u32(), 0xFBBF24);
+
+        // All Light Mode sidebar icon strokes exceed WCAG 1.4.11 (>= 3.0:1) on light canvas #F3F5FA.
+        for spec in SIDEBAR_NAV_ITEMS {
+            let icon_rgb = sidebar_nav_icon_rgb_light(spec.view);
+            assert!(
+                contrast(icon_rgb, (0xF3, 0xF5, 0xFA)) >= 3.0,
+                "sidebar icon {:?} contrast too low: {:?}",
+                spec.view,
+                icon_rgb
+            );
+        }
+
+        // SMS bubble height, stride, and max-scroll viewport stay 100% consistent (0 DIP drift).
+        assert!((PHONE_SMS_BUBBLE_H - 78.0).abs() < 1e-4);
+        assert!((PHONE_SMS_MSG_STRIDE - 88.0).abs() < 1e-4);
+        let cw = DASHBOARD_W as f32;
+        let ch = DASHBOARD_H as f32;
+        let vp = phone_sms_messages_viewport(cw, ch);
+        let n = 12usize;
+        let expected_total = (n as f32) * PHONE_SMS_MSG_STRIDE - PHONE_SMS_BUBBLE_GAP + 10.0;
+        let expected_max = (expected_total - vp.h).max(0.0);
+        let actual_max = compute_phone_sms_messages_max_scroll(n, cw, ch);
+        assert!((actual_max - expected_max).abs() < 1e-4);
     }
 }

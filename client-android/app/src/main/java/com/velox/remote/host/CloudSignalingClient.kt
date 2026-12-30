@@ -56,6 +56,7 @@ data class CloudPeerSummary(
     val online: Boolean,
     val certSha256: String,
     val inboxPubkey: String,
+    val inboxOnline: Boolean = online,
 )
 
 data class CloudFriendResponseItem(
@@ -74,6 +75,7 @@ data class CloudFriendResponseItem(
     val hostPubAddr: String?,
     val hostPort: Int,
     val createdAt: Long,
+    val hostMacAddress: String? = null,
 ) {
     override fun toString(): String =
         "CloudFriendResponseItem(requestId=$requestId, accepted=$accepted, hostVeloxId=$hostVeloxId, hostTag=$hostTag)"
@@ -114,6 +116,7 @@ data class DecryptedConnectCode(
     val port: Int,
     val pin: String,
     val pubV6: String? = null,
+    val macAddress: String? = null,
 ) {
     /**
      * Ordered direct P2P endpoints (`lanIp`, `tailscaleIp`, 0-hop `pubV6`, `pubAddr`).
@@ -532,6 +535,7 @@ object CloudSignalingClient {
         ownerToken: String,
         myCertSha256: String,
         myInboxPrivkeyB64: String,
+        context: Context? = null,
     ): CloudInboxPollResult? = withContext(Dispatchers.IO) {
         val cleanBase = VeloxPrefs.normalizeCloudSignalingUrl(baseUrl) ?: return@withContext null
         val cleanMyId = veloxId.trim().uppercase(Locale.US)
@@ -653,6 +657,7 @@ object CloudSignalingClient {
                     val inner = parseJsonObjectSafe(decryptedJson) ?: continue
                     val grantedSecret = inner.optNonNullString("granted_secret") ?: continue
                     val port = inner.optInt("port", DEFAULT_PORT).takeIf { it in 1..65_535 } ?: DEFAULT_PORT
+                    val hostMac = VeloxPrefs.normalizeMacAddress(inner.optNonNullString("mac"))
                     respList.add(
                         CloudFriendResponseItem(
                             requestId = reqId,
@@ -670,6 +675,7 @@ object CloudSignalingClient {
                             hostPubAddr = inner.optNonNullString("pub_addr"),
                             hostPort = port,
                             createdAt = createdAt,
+                            hostMacAddress = hostMac,
                         ),
                     )
                 } else {
@@ -700,7 +706,7 @@ object CloudSignalingClient {
         val punches = parseRawPunchList(obj.optJSONArray("punches"))
         val wolRequests = parseRawWolList(obj.optJSONArray("wol_requests"))
         if (wolRequests.isNotEmpty()) {
-            AndroidFriendInbox.dispatchWolRequestsIfReady(cleanMyId, wolRequests)
+            AndroidFriendInbox.dispatchWolRequestsIfReady(cleanMyId, wolRequests, context)
         }
 
         CloudInboxPollResult(
@@ -872,6 +878,7 @@ object CloudSignalingClient {
         val port = inner.optInt("port", DEFAULT_PORT).takeIf { it in 1..65_535 } ?: DEFAULT_PORT
 
         val safePubV6 = inner.optNonNullString("pub_v6")?.takeIf { isSafePunchTargetAddr(it) }
+        val safeMac = VeloxPrefs.normalizeMacAddress(inner.optNonNullString("mac"))
         DecryptedConnectCode(
             veloxId = veloxId,
             userTag = VeloxPrefs.sanitizeUserTag(inner.optNonNullString("user_tag")),
@@ -885,6 +892,7 @@ object CloudSignalingClient {
             port = port,
             pin = normalizedPin,
             pubV6 = safePubV6,
+            macAddress = safeMac,
         )
     }
 
@@ -1267,14 +1275,18 @@ object CloudSignalingClient {
             }
         }
 
-        val onlineCandidates = candidates
-            .filter { presence[it.veloxId.trim().uppercase(Locale.US)]?.online == true }
-            .sortedBy { if (it.os.equals("windows", ignoreCase = true)) 0 else 1 }
-        val selectedBridges = if (onlineCandidates.isNotEmpty()) {
-            onlineCandidates
-        } else if (presence.values.any { it.online }) {
-            listOf(candidates.first())
-        } else {
+        val selectedBridges = candidates
+            .filter {
+                val st = presence[it.veloxId.trim().uppercase(Locale.US)]
+                st != null && (st.inboxOnline || st.online)
+            }
+            .sortedWith(
+                compareBy(
+                    { if (it.os.equals("windows", ignoreCase = true)) 0 else 1 },
+                    { if (presence[it.veloxId.trim().uppercase(Locale.US)]?.online == true) 0 else 1 },
+                ),
+            )
+        if (selectedBridges.isEmpty()) {
             return@withContext Result.failure(
                 IllegalStateException(tr("Nessun dispositivo amico online per inoltrare l'accensione.")),
             )
@@ -1731,14 +1743,17 @@ object CloudSignalingClient {
             ?: userTag.substringBefore('#')
         val os = VeloxPrefs.sanitizeDisplayText(obj.optNonNullString("os"), 24)
             ?.lowercase(Locale.US) ?: "windows"
+        val online = obj.optBoolean("online", false)
+        val inboxOnline = obj.optBoolean("inbox_online", online)
         return CloudPeerSummary(
             veloxId = veloxId,
             userTag = userTag,
             displayName = displayName,
             os = os,
-            online = obj.optBoolean("online", false),
+            online = online,
             certSha256 = certSha,
             inboxPubkey = inboxPub,
+            inboxOnline = inboxOnline,
         )
     }
 
@@ -1823,7 +1838,7 @@ object CloudSignalingClient {
         https.instanceFollowRedirects = false
         https.useCaches = false
         https.setRequestProperty("Accept", "application/json")
-        https.setRequestProperty("User-Agent", "Velox-Android/0.23.0")
+        https.setRequestProperty("User-Agent", "Velox-Android/0.24.0")
         for ((k, v) in headers) {
             https.setRequestProperty(k, v)
         }

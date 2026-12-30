@@ -378,7 +378,7 @@ mod platform {
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -386,7 +386,7 @@ mod platform {
         derive_mutual_security_code, encrypt_wol_relay_payload, hash_connect_code,
         normalize_access_code, parse_home_search_connect_input, parse_universal_connect_input,
         validate_inbox_pubkey_b64, CloudFriendRequestPayload, CloudFriendResponsePayload,
-        CloudPeerSummary, CloudWolRelayPayload, PendingCloudFriendRequest, UniversalConnectTarget,
+        CloudWolRelayPayload, PendingCloudFriendRequest, UniversalConnectTarget,
         DEFAULT_CLOUD_SIGNALING_URL,
     };
     use velox_core::friends::{
@@ -433,8 +433,9 @@ mod platform {
         AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        EnableWindow, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-        VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_TAB,
+        EnableWindow, GetKeyState, RegisterHotKey, SetFocus, TrackMouseEvent, UnregisterHotKey,
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE,
+        VK_MENU, VK_RETURN, VK_TAB,
     };
     use windows::Win32::UI::Shell::{
         DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, Shell_NotifyIconW, HDROP,
@@ -460,18 +461,21 @@ mod platform {
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
         SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
         TPM_LEFTBUTTON, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA,
+        WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA,
         WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
-        WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL,
         WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_NULL, WM_PAINT, WM_RBUTTONUP,
-        WM_SETCURSOR, WM_SETFONT,
-        WM_SETICON, WM_SHOWWINDOW, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
+        WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_TIMER,
+        WNDCLASSEXW, WS_CAPTION, WS_CHILD,
         WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_POPUP,
         WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     };
 
     use velox_core::abr::QualityProfile;
+    use velox_core::activity::{ActivityFeed, ActivityItem};
     use velox_core::clipboard_history::ClipboardHistory;
+    use velox_core::drop_store::{DropEntry, DropStore, DROP_STORE_FILENAME};
     use velox_core::file_sync::{
         generate_transfer_id, is_forbidden_sensitive_transfer_path,
         scan_paths_for_transfer_with_filter, send_push_stream, send_push_stream_legacy,
@@ -479,9 +483,14 @@ mod platform {
         ScannedBundle,
     };
     use velox_core::protocol::{
-        validate_safe_http_url, AetherFileTransferAction, AetherFileTransferControl,
-        AetherRezumeKind, CodecId, ControlMessage, PlatformKind, AETHER_CONTROL_SCHEMA_VERSION,
+        validate_safe_http_url, AetherCallState, AetherDropKind, AetherDropMessage,
+        AetherFileTransferAction, AetherFileTransferControl, AetherPhoneAction, AetherPhoneData,
+        AetherPhoneDataPayload, AetherRemoteCaptureMode, AetherRingerMode, AetherRezumeKind,
+        CodecId, ControlMessage, PlatformKind, RemoteMediaAction, AETHER_CONTROL_SCHEMA_VERSION,
     };
+    use velox_core::qr_share::{QrSharePayload, QrShareSession};
+    use velox_core::settings::{UiStyleMode, UiThemeMode};
+    use velox_core::web_portal::WebPortalSession;
     use velox_core::PROTOCOL_VERSION;
 
     use super::{TailscalePeer, TrayConfig};
@@ -495,35 +504,49 @@ mod platform {
         cloud_send_friend_request, cloud_send_friend_response, cloud_send_wol_relay,
         decrypt_connect_code_payload, encrypt_friend_request_payload,
         encrypt_friend_response_payload, generate_cloud_id, load_or_create_cloud_owner_token,
-        load_or_create_inbox_keypair, percent_encode_query_component,
+        load_or_create_inbox_keypair, percent_encode_query_component, CloudPeerSummary,
     };
     use crate::discovery::{
         discover_lan_and_mdns_peers, discover_primary_lan_mac, matches_device_search_query,
         probe_unicast_velox_peers, DiscoveredNamePeer,
     };
     use crate::service::{
-        read_notifications_inbox_ipc, read_rezume_inbox_ipc, write_notification_action_request,
-        write_rezume_push_request, ApprovalDecisionKind, HostFilePushRequest,
-        IpcBridgedNotification, IpcNotificationAction, IpcRezumeItem, PendingApprovalDecision,
-        PendingApprovalRequest, CLIPBOARD_HISTORY_IPC_FILENAME, NOTIFICATIONS_INBOX_FILENAME,
-        PENDING_FRIEND_REQUESTS_FILENAME, REZUME_INBOX_FILENAME,
+        is_explorer_context_menu_installed, is_portable_mode, read_drop_inbox_ipc,
+        read_notifications_inbox_ipc, read_phone_data_state_ipc, read_phone_state_ipc,
+        read_rezume_inbox_ipc, take_explorer_action, take_otp_toast_ipc,
+        write_drop_history_protected, write_drop_push_request, write_notification_action_request,
+        write_phone_action_request, write_phone_data_request, write_rezume_push_request,
+        AetherPhoneStateIpc, ApprovalDecisionKind, ExplorerActionKind, HostFilePushRequest,
+        IpcBridgedNotification, IpcNotificationAction, IpcPhoneActionRequest, IpcPhoneDataRequest,
+        IpcRezumeItem, PendingApprovalDecision, PendingApprovalRequest, PhoneDataStateIpc,
+        CLIPBOARD_HISTORY_IPC_FILENAME, DROP_INBOX_FILENAME, NOTIFICATIONS_INBOX_FILENAME,
+        OTP_TOAST_FILENAME, PENDING_FRIEND_REQUESTS_FILENAME, PHONE_DATA_STATE_FILENAME,
+        PHONE_STATE_FILENAME, PHONE_THUMBS_DIRNAME, REZUME_INBOX_FILENAME,
     };
     use crate::telemetry::{classify_peer_network_kind, network_kind_badge_label};
     use crate::ui_d2d::{
-        compute_clipboard_tab_max_scroll, compute_home_max_scroll,
-        compute_notifications_max_scroll, compute_settings_max_scroll, device_card_index_at_point,
-        hit_test, peer_name_matches_active, search_box_rect, search_edit_box_dip,
-        window_controls_rect, BridgedNotificationVm, CardTransferVm, ClipboardEntryVm,
+        activity_search_box_rect, activity_search_edit_box_dip, compute_activity_max_scroll,
+        compute_clipboard_tab_max_scroll, compute_drop_max_scroll, compute_home_max_scroll,
+        compute_notifications_max_scroll, compute_phone_contacts_max_scroll,
+        compute_phone_photos_max_scroll, compute_phone_sms_messages_max_scroll,
+        compute_phone_sms_threads_max_scroll, compute_settings_max_scroll,
+        compute_share_max_scroll, device_card_index_at_point, drop_input_bar_rect,
+        drop_input_edit_box_dip, hit_test, peer_name_matches_active, phone_sms_edit_box_dip,
+        phone_sms_panes, search_box_rect, search_edit_box_dip, window_controls_rect,
+        ActivityFilter, ActivityItemVm, BridgedNotificationVm, CardTransferVm, ClipboardEntryVm,
         ClipboardSubTab, CloudSearchResultVm, D2dUiRenderer, DashboardHit, DashboardRenderVm,
-        DeviceCardVm, DeviceIconKind, DipRect, GuestInviteVm, HitRegion, HomeScrollMetrics,
-        ModalHit, ModalRenderVm, ModalVmKind, NavView, PendingApprovalVm, PendingCloudFriendVm,
-        RezumeItemVm, UiAnimState, UniversalConnectCtaVm, DASHBOARD_H, DASHBOARD_MIN_H,
-        DASHBOARD_MIN_W, DASHBOARD_W, MODAL_ADD_H, MODAL_ADD_W, MODAL_INVITE_H, MODAL_INVITE_W,
-        MODAL_KEY_H, MODAL_KEY_W, MODAL_MANUAL_H, MODAL_MANUAL_W, MODAL_QUICK_REPLY_H,
-        MODAL_QUICK_REPLY_W, MODAL_RENAME_H, MODAL_RENAME_W, MODAL_USERNAME_H, MODAL_USERNAME_W,
-        RECT_MODAL_ADD_CODE, RECT_MODAL_ADD_SIG, RECT_MODAL_INVITE_NAME, RECT_MODAL_KEY_INPUT,
-        RECT_MODAL_MANUAL_PIN, RECT_MODAL_MANUAL_TARGET, RECT_MODAL_QUICK_REPLY_INPUT,
-        RECT_MODAL_RENAME_INPUT, RECT_MODAL_USERNAME_INPUT, TITLEBAR_H,
+        DeviceCardVm, DeviceIconKind, DipRect, DropMessageVm, GuestInviteVm, HitRegion,
+        HomeScrollMetrics, ModalHit, ModalRenderVm, ModalVmKind, NavView, NowPlayingVm,
+        PendingApprovalVm, PendingCloudFriendVm, PhoneContactVm, PhonePhotoTileVm,
+        PhoneQuickStateVm, PhoneSmsMessageVm, PhoneSmsThreadVm, PhoneStageVm, PhoneSubTab,
+        QrShareSessionVm, RezumeItemVm, ThemePalette, UiAnimState, UniversalConnectCtaVm,
+        WebPortalSessionVm, DASHBOARD_H, DASHBOARD_MIN_H, DASHBOARD_MIN_W, DASHBOARD_W,
+        MODAL_ADD_H, MODAL_ADD_W, MODAL_INVITE_H, MODAL_INVITE_W, MODAL_KEY_H, MODAL_KEY_W,
+        MODAL_MANUAL_H, MODAL_MANUAL_W, MODAL_QUICK_REPLY_H, MODAL_QUICK_REPLY_W, MODAL_RENAME_H,
+        MODAL_RENAME_W, MODAL_USERNAME_H, MODAL_USERNAME_W, RECT_MODAL_ADD_CODE,
+        RECT_MODAL_ADD_SIG, RECT_MODAL_INVITE_NAME, RECT_MODAL_KEY_INPUT, RECT_MODAL_MANUAL_PIN,
+        RECT_MODAL_MANUAL_TARGET, RECT_MODAL_QUICK_REPLY_INPUT, RECT_MODAL_RENAME_INPUT,
+        RECT_MODAL_USERNAME_INPUT, TITLEBAR_H,
     };
     use crate::updater::{
         check_for_update, download_and_launch_updater, is_readable_file, AvailableUpdate,
@@ -536,8 +559,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.23.0";
-    const WINDOW_TITLE: &str = "Velox v0.23.0";
+    const APP_VERSION_TAG: &str = "v0.24.0";
+    const WINDOW_TITLE: &str = "Velox v0.24.0";
     const VIRTUAL_DISPLAY_DRIVER_RELEASE_URL: &str =
         "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
@@ -558,6 +581,12 @@ mod platform {
     const WM_VELOX_CODE_CONNECT_READY: u32 = WM_APP + 13;
     const WM_VELOX_CARD_TRANSFER_UPDATE: u32 = WM_APP + 14;
     const WM_VELOX_CARD_FILES_PICKED: u32 = WM_APP + 15;
+    const WM_VELOX_DROP_FILES_PICKED: u32 = WM_APP + 16;
+    const WM_VELOX_QR_SHARE_FILE_PICKED: u32 = WM_APP + 17;
+    const WM_VELOX_QR_SHARE_READY: u32 = WM_APP + 18;
+    const WM_VELOX_WEB_PORTAL_READY: u32 = WM_APP + 19;
+    const WM_VELOX_NOTCHIE_ACTION: u32 = WM_APP + 20;
+    const HOTKEY_NOTCHIE_ID: i32 = 0x564E;
     const MAX_CARD_DROP_PATHS: usize = 64;
     const CARD_TRANSFER_BADGE_CLEAR_SECS: u64 = 4;
     const NOW_PLAYING_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -581,20 +610,25 @@ mod platform {
     const CMD_EXIT: usize = 1008;
     const CMD_INVITE_FRIEND: usize = 1010;
 
-    // Main window native EDIT control ID (ONLY the Home search bar!)
+    // Main window native EDIT control IDs (Home search, Activity filter, Drop composer, Phone SMS)
     const ID_EDIT_SEARCH: usize = 2001;
+    const ID_EDIT_ACTIVITY_SEARCH: usize = 2002;
+    const ID_EDIT_DROP_INPUT: usize = 2003;
+    const ID_EDIT_PHONE_SMS: usize = 2004;
 
     // Modal native EDIT control IDs
     const ID_MODAL_EDIT_PRIMARY: usize = 3001;
     const ID_MODAL_EDIT_SECONDARY: usize = 3003;
 
-    // Dark EDIT matching colors (`ui_d2d::C_INPUT_BG = #232327`, `C_TEXT_PRIMARY = #F5F5F7`)
+    // Dark & Light EDIT matching colors (`ui_d2d::ThemePalette::edit_bg_rgb`)
     const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
         COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
     }
 
     const COL_INPUT_BG: COLORREF = rgb(0x23, 0x23, 0x27);
     const COL_TEXT_PRIMARY: COLORREF = rgb(0xF5, 0xF5, 0xF7);
+    const COL_INPUT_BG_LIGHT: COLORREF = rgb(0xFF, 0xFF, 0xFF);
+    const COL_TEXT_PRIMARY_LIGHT: COLORREF = rgb(0x11, 0x13, 0x18);
 
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     struct PeerLiveTelemetry {
@@ -1714,14 +1748,21 @@ mod platform {
         let lower = err.to_ascii_lowercase();
         lower.contains("os error 5")
             || lower.contains("os error 13")
+            || lower.contains("0x80070005")
             || lower.contains("permission denied")
             || lower.contains("access is denied")
             || lower.contains("accesso negato")
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     enum QuickCommandAction {
         OpenQr,
+        OpenActivity,
+        OpenDrop,
+        StartQrShareFile,
+        CycleThemeMode,
+        ToggleStyleMode,
+        ConnectDeviceByPrefix(String),
         ToggleAccepting,
         OpenSettings,
         RenameThisPc,
@@ -1731,8 +1772,27 @@ mod platform {
     }
 
     fn parse_quick_command(raw_query: &str) -> QuickCommandAction {
-        match raw_query.trim().to_ascii_lowercase().as_str() {
+        let trimmed = raw_query.trim();
+        if let Some(target) = trimmed.strip_prefix('@') {
+            let clean = target.trim();
+            if !clean.is_empty() {
+                return QuickCommandAction::ConnectDeviceByPrefix(clean.to_owned());
+            }
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let stripped = lower
+            .strip_prefix('>')
+            .map(str::trim)
+            .unwrap_or(lower.as_str());
+        match stripped {
             "/qr" | "qr" => QuickCommandAction::OpenQr,
+            "/activity" | "activity" | "/attivita" | "attività" => {
+                QuickCommandAction::OpenActivity
+            }
+            "/drop" | "drop" => QuickCommandAction::OpenDrop,
+            "/qr-file" | "qr-file" | "qrfile" => QuickCommandAction::StartQrShareFile,
+            "/theme" | "theme" | "/tema" | "tema" => QuickCommandAction::CycleThemeMode,
+            "/style" | "style" | "/stile" | "stile" => QuickCommandAction::ToggleStyleMode,
             "/pausa" | "pausa" | "/pause" | "pause" => QuickCommandAction::ToggleAccepting,
             "/impostazioni" | "impostazioni" | "/settings" | "settings" => {
                 QuickCommandAction::OpenSettings
@@ -2225,6 +2285,10 @@ mod platform {
             uri.push_str("&tag=");
             uri.push_str(&percent_encode_query_component(tag));
         }
+        if let Some(mac) = discover_primary_lan_mac() {
+            uri.push_str("&mac=");
+            uri.push_str(&percent_encode_query_component(&mac));
+        }
         Ok(uri)
     }
 
@@ -2297,6 +2361,7 @@ mod platform {
             tailscale_ip: effective_ts,
             port: live.port,
             user_tag: resolved_tag.map(str::to_owned),
+            mac_address: discover_primary_lan_mac(),
         };
         build_velox_qr_uri(&target).map_err(|_| {
             tr("Identità di rete non ancora pronta: riprova tra 2 secondi.").to_owned()
@@ -2386,7 +2451,7 @@ mod platform {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
-            mac_address: discover_primary_lan_mac(params.lan_ip),
+            mac_address: discover_primary_lan_mac(),
             inbox_pubkey: None,
         };
         let uri = encode_friend_code(&share_entry).map_err(|e| {
@@ -2684,6 +2749,7 @@ mod platform {
         font_ui: HFONT,
         font_mono: HFONT,
         brush_input: HBRUSH,
+        brush_input_light: HBRUSH,
         custom_icon: Option<HICON>,
     }
 
@@ -2719,6 +2785,7 @@ mod platform {
                     font_ui: Self::make_font("Segoe UI", 14, dpi),
                     font_mono: Self::make_font("Consolas", 13, dpi),
                     brush_input: CreateSolidBrush(COL_INPUT_BG),
+                    brush_input_light: CreateSolidBrush(COL_INPUT_BG_LIGHT),
                     custom_icon: create_velox_icon(),
                 }
             }
@@ -2742,6 +2809,7 @@ mod platform {
                     HGDIOBJ(self.font_ui.0),
                     HGDIOBJ(self.font_mono.0),
                     HGDIOBJ(self.brush_input.0),
+                    HGDIOBJ(self.brush_input_light.0),
                 ] {
                     if !obj.0.is_null() {
                         let _ = DeleteObject(obj);
@@ -2905,10 +2973,36 @@ mod platform {
         }
     }
 
+    type QrShareReadySlot = Arc<Mutex<Option<(u64, Result<ActiveQrShareHandle, String>)>>>;
+    type WebPortalReadySlot = Arc<Mutex<Option<(u64, Result<Arc<WebPortalSession>, String>)>>>;
+
+    struct ActiveQrShareHandle {
+        title: String,
+        is_file: bool,
+        session: Arc<QrShareSession>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct FileActivityRecord {
+        id: String,
+        file_name: String,
+        size_bytes: u64,
+        peer_device: String,
+        incoming: bool,
+        timestamp_unix: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, Default)]
+    struct BatteryAlertState {
+        low_alerted: bool,
+        full_alerted: bool,
+    }
+
     struct DashboardState {
         canvas_w: f32,
         canvas_h: f32,
         is_maximized: bool,
+        system_is_light: bool,
         combo_items: Vec<ComboEntry>,
         tailscale_peers: Vec<TailscalePeer>,
         discovered_velox_peers: Vec<DiscoveredNamePeer>,
@@ -2924,10 +3018,56 @@ mod platform {
         suppress_search_change: bool,
         last_search_layout: Option<(i32, bool)>,
         last_search_visible: Option<bool>,
+        activity_filter: ActivityFilter,
+        activity_query: String,
+        activity_search_focused: bool,
+        suppress_activity_search_change: bool,
+        last_activity_search_layout: Option<(i32, bool)>,
+        last_activity_search_visible: Option<bool>,
+        activity_scroll_y: f32,
+        activity_feedback: String,
+        activity_feedback_is_err: bool,
+        file_activity_log: Vec<FileActivityRecord>,
+        drop_store: DropStore,
+        drop_input_text: String,
+        drop_input_focused: bool,
+        suppress_drop_input_change: bool,
+        last_drop_input_layout: Option<(i32, i32)>,
+        last_drop_input_visible: Option<bool>,
+        drop_scroll_y: f32,
+        drop_feedback: String,
+        drop_feedback_is_err: bool,
+        last_drop_inbox_stamp: Option<(u64, std::time::SystemTime)>,
+        last_drop_history_stamp: Option<(u64, std::time::SystemTime)>,
+        unread_drop_count: usize,
         qr_code: Option<QrCode>,
         qr_error: Option<String>,
         qr_feedback: String,
         qr_feedback_is_err: bool,
+        active_qr_share: Option<ActiveQrShareHandle>,
+        active_web_portal: Option<Arc<WebPortalSession>>,
+        web_portal_error: Option<String>,
+        web_portal_last_clients: u32,
+        share_scroll_y: f32,
+        phone_sub_tab: PhoneSubTab,
+        phone_data_state: Option<PhoneDataStateIpc>,
+        last_phone_data_ipc_stamp: Option<(u64, std::time::SystemTime)>,
+        phone_selected_thread_id: Option<String>,
+        phone_sms_input_text: String,
+        phone_sms_input_focused: bool,
+        suppress_phone_sms_change: bool,
+        last_phone_sms_layout: Option<(i32, i32)>,
+        last_phone_sms_visible: Option<bool>,
+        phone_photos_scroll_y: f32,
+        phone_sms_threads_scroll_y: f32,
+        phone_sms_messages_scroll_y: f32,
+        phone_contacts_scroll_y: f32,
+        phone_feedback: String,
+        phone_feedback_is_err: bool,
+        phone_backup_queue: Vec<String>,
+        phone_backup_active_id: Option<String>,
+        phone_req_seq: u64,
+        drag_hover_card_index: Option<usize>,
         pending_approval: Option<PendingApprovalRequest>,
         last_decided_approval_id: Option<String>,
         selected_quality: usize, // 0 = Fluido, 1 = Bilanciato, 2 = Nitido
@@ -2948,6 +3088,13 @@ mod platform {
         seen_notification_ids: HashSet<String>,
         dismissed_notification_ids: HashSet<String>,
         last_notification_balloon_at: Option<Instant>,
+        phone_state: Option<AetherPhoneStateIpc>,
+        last_phone_state_ipc_stamp: Option<(u64, std::time::SystemTime)>,
+        phone_ringing_local: bool,
+        phone_ringing_since: Option<Instant>,
+        last_otp_toast_stamp: Option<(u64, std::time::SystemTime)>,
+        battery_alert_states: HashMap<String, BatteryAlertState>,
+        explorer_context_menu_installed: bool,
         rezume_items: Vec<IpcRezumeItem>,
         last_rezume_ipc_stamp: Option<(u64, std::time::SystemTime)>,
         had_active_clients_for_aether_inbox: bool,
@@ -2988,6 +3135,7 @@ mod platform {
     }
 
     type CloudSearchSlot = Arc<Mutex<Option<(u64, Vec<CloudPeerSummary>)>>>;
+    type KvmActiveKey = (KvmEdge, String, u16, u16, bool);
 
     struct DashboardContext {
         config: TrayConfig,
@@ -2996,13 +3144,20 @@ mod platform {
         clipboard_listener_registered: Cell<bool>,
         hinstance: HINSTANCE,
         edit_search: HWND,
+        edit_activity_search: HWND,
+        edit_drop_input: HWND,
+        edit_phone_sms: HWND,
         hwnd_slot: Arc<AtomicIsize>,
         connected_client: Arc<Mutex<Option<String>>>,
         connected_session: Arc<Mutex<Option<crate::session_badge::RemoteSessionBadgeInfo>>>,
         session_badge: RefCell<Option<crate::session_badge::HostSessionBadgeWindow>>,
         kvm_controller: RefCell<Option<crate::kvm::EdgeKvmController>>,
-        kvm_active_key: RefCell<Option<(KvmEdge, String)>>,
+        kvm_active_key: RefCell<Option<KvmActiveKey>>,
         kvm_status_text: Arc<Mutex<String>>,
+        notchie_controller: RefCell<Option<crate::notchie::NotchieController>>,
+        notchie_action_queue: Arc<Mutex<Vec<crate::notchie::NotchieAction>>>,
+        last_notchie_snapshot: RefCell<Option<crate::notchie::NotchieSnapshot>>,
+        notchie_hotkey_registered: Cell<bool>,
         client_feedback: Arc<Mutex<ClientFeedbackState>>,
         update_ui: Arc<Mutex<UpdateUiState>>,
         peer_refresh_state: Arc<Mutex<PeerRefreshState>>,
@@ -3020,6 +3175,15 @@ mod platform {
         card_transfer_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
         file_picker_in_flight: Arc<AtomicBool>,
         card_picker_result: CardPickerResultSlot,
+        drop_picker_result: Arc<Mutex<Option<Vec<PathBuf>>>>,
+        qr_share_picker_result: Arc<Mutex<Option<PathBuf>>>,
+        qr_share_ready_slot: QrShareReadySlot,
+        qr_share_start_in_flight: Arc<AtomicBool>,
+        qr_share_gen: Arc<AtomicU64>,
+        web_portal_ready_slot: WebPortalReadySlot,
+        web_portal_start_in_flight: Arc<AtomicBool>,
+        web_portal_gen: Arc<AtomicU64>,
+        web_portal_device_name: Arc<std::sync::RwLock<String>>,
         now_playing_poll_in_flight: Arc<AtomicBool>,
         now_playing_enabled: Arc<AtomicBool>,
         last_published_now_playing: NowPlayingCacheSlot,
@@ -3588,15 +3752,16 @@ mod platform {
             .read()
             .map(|s| s.entries.clone())
             .unwrap_or_default();
-        let has_active_session = current_active_client_name(ctx).is_some();
+        let active_client_name = current_active_client_name(ctx);
+        let has_active_session = active_client_name.is_some();
         let mut st = ctx.state.borrow_mut();
-        let items = build_unified_combo_entries(
+        st.combo_items = build_unified_combo_entries(
             &friends_entries,
             &st.online_friend_ids,
             &st.discovered_velox_peers,
             &st.tailscale_peers,
         );
-        let (cards, guests) = build_home_cards_and_guests_vm(&items, &st.search_query);
+        let (cards, guests) = build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
         let own_tag = st
             .live
             .user_tag
@@ -3604,7 +3769,7 @@ mod platform {
             .or_else(|| st.settings.current_user_tag());
         let has_universal = resolve_universal_connect_cta(&st.search_query).is_some();
         let has_tag_cta = !has_universal
-            && resolve_direct_tag_search_cta(&st.search_query, &items, own_tag.as_deref())
+            && resolve_direct_tag_search_cta(&st.search_query, &st.combo_items, own_tag.as_deref())
                 .is_some_and(|cand| {
                     !st.cloud_search_results
                         .iter()
@@ -3626,6 +3791,13 @@ mod platform {
             canvas_w: st.canvas_w,
             canvas_h: st.canvas_h,
             has_active_session,
+            has_phone_controls: has_active_phone_controls(&st, active_client_name.as_deref()),
+            has_now_playing: has_active_session
+                && ctx
+                    .last_published_now_playing
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.0.is_some()),
             has_universal_cta: has_universal,
             pending_friend_count: st.pending_cloud_requests.len(),
             cloud_search_count: cloud_count,
@@ -3642,7 +3814,6 @@ mod platform {
             st.canvas_h,
         );
         st.settings_scroll_y = st.settings_scroll_y.clamp(0.0, max_set_scroll);
-        st.combo_items = items;
     }
 
     /// Synchronizes live status, settings, friends, and external mutexes.
@@ -4135,7 +4306,22 @@ mod platform {
         let active_view = ctx.state.borrow().active_view;
         match active_view {
             NavView::Home => set_home_feedback(ctx, msg, is_err),
+            NavView::Activity => {
+                let mut st = ctx.state.borrow_mut();
+                st.activity_feedback = msg;
+                st.activity_feedback_is_err = is_err;
+            }
+            NavView::Phone => {
+                let mut st = ctx.state.borrow_mut();
+                st.phone_feedback = msg;
+                st.phone_feedback_is_err = is_err;
+            }
             NavView::Clipboard => set_clipboard_feedback(ctx, msg, is_err),
+            NavView::Drop => {
+                let mut st = ctx.state.borrow_mut();
+                st.drop_feedback = msg;
+                st.drop_feedback_is_err = is_err;
+            }
             NavView::Share => {
                 let mut st = ctx.state.borrow_mut();
                 st.qr_feedback = msg;
@@ -4305,7 +4491,9 @@ mod platform {
                 let mut newest_unseen: Option<&IpcBridgedNotification> = None;
                 for n in &filtered {
                     if !st.seen_notification_ids.contains(&n.notification_id) {
-                        if newest_unseen.is_none() {
+                        if newest_unseen.is_none()
+                            && !st.settings.is_notification_app_muted(&n.app_name)
+                        {
                             newest_unseen = Some(n);
                         }
                         st.seen_notification_ids.insert(n.notification_id.clone());
@@ -4313,13 +4501,15 @@ mod platform {
                 }
 
                 if let Some(unseen) = newest_unseen {
-                    if should_emit_notification_balloon(
-                        window_visible_active,
-                        st.active_view,
-                        st.clipboard_sub_tab,
-                        st.last_notification_balloon_at,
-                        now,
-                    ) {
+                    if !is_balloon_suppressed_by_phone_dnd(&st)
+                        && should_emit_notification_balloon(
+                            window_visible_active,
+                            st.active_view,
+                            st.clipboard_sub_tab,
+                            st.last_notification_balloon_at,
+                            now,
+                        )
+                    {
                         st.last_notification_balloon_at = Some(now);
                         balloon = Some(build_notification_balloon_strings(unseen));
                     }
@@ -4346,6 +4536,464 @@ mod platform {
             clamp_dashboard_scrolls(ctx);
         }
         (dirty, balloon)
+    }
+
+    fn should_suppress_balloon_for_phone_dnd(
+        follow_phone_dnd: bool,
+        phone_state: Option<&AetherPhoneStateIpc>,
+    ) -> bool {
+        follow_phone_dnd && phone_state.is_some_and(|p| p.dnd_enabled)
+    }
+
+    fn is_balloon_suppressed_by_phone_dnd(st: &DashboardState) -> bool {
+        should_suppress_balloon_for_phone_dnd(
+            st.settings.follow_phone_dnd,
+            st.phone_state.as_ref(),
+        )
+    }
+
+    fn combo_items_match_android_peer(combo_items: &[ComboEntry], active: &str) -> bool {
+        combo_items.iter().any(|item| match item {
+            ComboEntry::RemoteFriend { entry, .. } => {
+                peer_name_matches_active(active, &entry.name)
+                    && entry.os.eq_ignore_ascii_case("android")
+            }
+            ComboEntry::DiscoveredPeer(p) => {
+                peer_name_matches_active(active, &p.name)
+                    && p.os.eq_ignore_ascii_case("android")
+            }
+            ComboEntry::TailscalePeer(p) => {
+                peer_name_matches_active(active, &p.name)
+                    && p.os.eq_ignore_ascii_case("android")
+            }
+            ComboEntry::LocalInvite { .. } => false,
+        })
+    }
+
+    fn active_client_is_phone(st: &DashboardState, active_name: Option<&str>) -> bool {
+        if st.phone_state.is_some() {
+            return true;
+        }
+        let Some(active) = active_name else {
+            return false;
+        };
+        combo_items_match_android_peer(&st.combo_items, active)
+    }
+
+    /// Translates raw snake_case `PhoneDataV2` status codes from Android into clean localized
+    /// Italian / English UI feedback instead of displaying raw protocol tokens.
+    fn format_phone_data_status_detail(detail: &str, ok: bool) -> String {
+        let trimmed = detail.trim();
+        match trimmed {
+            "open_velox_on_phone" => {
+                tr("Apri Velox sul telefono per usare la fotocamera remota").to_owned()
+            }
+            "camera_opened" => tr("Fotocamera aperta sul telefono").to_owned(),
+            "camera_unavailable" => tr("Fotocamera non disponibile sul telefono").to_owned(),
+            "camera_permission_denied" => tr("Permesso fotocamera negato sul telefono").to_owned(),
+            "uploaded" => tr("Foto ricevuta dal telefono").to_owned(),
+            "upload_failed" => tr("Caricamento foto dal telefono non riuscito").to_owned(),
+            "sms_permission_missing" => tr("Permesso SMS mancante sul telefono").to_owned(),
+            "invalid_recipient" => tr("Numero destinatario non valido").to_owned(),
+            "" => {
+                if ok {
+                    tr("Operazione completata").to_owned()
+                } else {
+                    tr("Operazione non riuscita").to_owned()
+                }
+            }
+            other => sanitize_single_line_ui_text(other, 160),
+        }
+    }
+
+    fn has_active_phone_controls(st: &DashboardState, active_name: Option<&str>) -> bool {
+        active_name.is_some()
+            && (st.phone_state.is_some() || active_client_is_phone(st, active_name))
+    }
+
+    /// Quiet-When-Idle sync for `phone_state.json` (mtime-gated, 0% CPU when idle) and
+    /// sanitized `otp_toast.json` (never contains raw OTP digits).
+    fn sync_phone_state_and_otp_ipc(
+        ctx: &DashboardContext,
+        active_client_count: usize,
+        force: bool,
+    ) -> (bool, Option<(String, String)>) {
+        if active_client_count == 0 {
+            let mut st = ctx.state.borrow_mut();
+            let had = st.phone_state.is_some() || st.phone_ringing_local;
+            st.phone_state = None;
+            st.last_phone_state_ipc_stamp = None;
+            st.phone_ringing_local = false;
+            st.phone_ringing_since = None;
+            st.last_otp_toast_stamp = None;
+            st.battery_alert_states.clear();
+            return (had, None);
+        }
+
+        let phone_path = ctx.config.config_dir.join(PHONE_STATE_FILENAME);
+        let otp_path = ctx.config.config_dir.join(OTP_TOAST_FILENAME);
+        let phone_stamp = file_mtime_stamp(&phone_path);
+        let otp_stamp = file_mtime_stamp(&otp_path);
+
+        let (phone_changed, otp_changed, ring_expired) = {
+            let st = ctx.state.borrow();
+            (
+                force || phone_stamp != st.last_phone_state_ipc_stamp,
+                otp_stamp.is_some() && otp_stamp != st.last_otp_toast_stamp,
+                st.phone_ringing_local
+                    && st
+                        .phone_ringing_since
+                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(10)),
+            )
+        };
+
+        let mut dirty = false;
+        let mut otp_balloon: Option<(String, String)> = None;
+
+        if ring_expired {
+            let mut st = ctx.state.borrow_mut();
+            st.phone_ringing_local = false;
+            st.phone_ringing_since = None;
+            dirty = true;
+        }
+
+        if phone_changed {
+            let fresh = read_phone_state_ipc(&ctx.config.config_dir);
+            let mut st = ctx.state.borrow_mut();
+            st.last_phone_state_ipc_stamp = phone_stamp;
+            if st.phone_state != fresh {
+                st.phone_state = fresh;
+                dirty = true;
+            }
+        }
+
+        if otp_changed {
+            ctx.state.borrow_mut().last_otp_toast_stamp = otp_stamp;
+            if let Some(toast) = take_otp_toast_ipc(&ctx.config.config_dir) {
+                let app_clean = if toast.app_name.trim().is_empty() {
+                    tr("Telefono").to_owned()
+                } else {
+                    sanitize_single_line_ui_text(&toast.app_name, 48)
+                };
+                otp_balloon = Some((
+                    tr("Codice 2FA copiato").to_owned(),
+                    pick(
+                        format!("Codice da {app_clean} copiato in sicurezza negli appunti"),
+                        format!("Code from {app_clean} securely copied to clipboard"),
+                    ),
+                ));
+            }
+        }
+
+        if dirty {
+            clamp_dashboard_scrolls(ctx);
+        }
+        (dirty, otp_balloon)
+    }
+
+    fn send_phone_data_req_from_ui(
+        ctx: &DashboardContext,
+        payload: AetherPhoneDataPayload,
+    ) -> Result<(), String> {
+        let active_name = current_active_client_name(ctx);
+        let (target_cid, req_seq) = {
+            let mut st = ctx.state.borrow_mut();
+            if !has_active_phone_controls(&st, active_name.as_deref()) {
+                return Err(tr("Nessun telefono collegato al momento.").to_owned());
+            }
+            st.phone_req_seq = st.phone_req_seq.wrapping_add(1);
+            let cid = st
+                .phone_data_state
+                .as_ref()
+                .map(|s| s.client_id)
+                .or_else(|| st.phone_state.as_ref().map(|s| s.client_id));
+            (cid, st.phone_req_seq)
+        };
+        let req = IpcPhoneDataRequest {
+            target_client_id: target_cid,
+            data: AetherPhoneData {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                request_id: format!("dash-pd-{req_seq}"),
+                payload,
+                timestamp_unix: now_unix_secs_u64(),
+            },
+        };
+        write_phone_data_request(&ctx.config.config_dir, &req)
+    }
+
+    /// Quiet-When-Idle sync for `phone_data_state.json` (mtime-gated, 0% CPU when unchanged).
+    /// Also advances the sequential `Backup nuove` photo queue and releases Direct2D photo
+    /// thumbnail bitmaps on disconnect.
+    fn sync_phone_data_ipc(
+        ctx: &DashboardContext,
+        active_client_count: usize,
+        force: bool,
+    ) -> bool {
+        if active_client_count == 0 {
+            let had = {
+                let mut st = ctx.state.borrow_mut();
+                let had = st.phone_data_state.is_some()
+                    || !st.phone_backup_queue.is_empty()
+                    || st.phone_backup_active_id.is_some();
+                st.phone_data_state = None;
+                st.last_phone_data_ipc_stamp = None;
+                st.phone_selected_thread_id = None;
+                st.phone_backup_queue.clear();
+                st.phone_backup_active_id = None;
+                had
+            };
+            if had {
+                if let Ok(mut d2d) = ctx.d2d.try_borrow_mut() {
+                    if let Some(ref mut renderer) = *d2d {
+                        renderer.clear_photo_bitmap_cache();
+                    }
+                }
+            }
+            return had;
+        }
+
+        let data_path = ctx.config.config_dir.join(PHONE_DATA_STATE_FILENAME);
+        let stamp = file_mtime_stamp(&data_path);
+        let changed = {
+            let st = ctx.state.borrow();
+            force || stamp != st.last_phone_data_ipc_stamp
+        };
+        if !changed {
+            return false;
+        }
+
+        let fresh = read_phone_data_state_ipc(&ctx.config.config_dir);
+        let mut next_backup_photo_id: Option<String> = None;
+        let dirty = {
+            let mut st = ctx.state.borrow_mut();
+            st.last_phone_data_ipc_stamp = stamp;
+            if st.phone_data_state != fresh {
+                let prev_sms_res = st
+                    .phone_data_state
+                    .as_ref()
+                    .and_then(|s| s.last_sms_result.clone());
+                let prev_photo_st = st
+                    .phone_data_state
+                    .as_ref()
+                    .and_then(|s| s.last_photo_status.clone());
+                let prev_updated_unix = st.phone_data_state.as_ref().map(|s| s.updated_unix);
+                st.phone_data_state = fresh.clone();
+
+                if let Some(ref pd) = fresh {
+                    let selected_valid = st
+                        .phone_selected_thread_id
+                        .as_deref()
+                        .is_some_and(|sel| pd.sms_threads.iter().any(|t| t.thread_id == sel));
+                    if !selected_valid {
+                        st.phone_selected_thread_id =
+                            pd.sms_threads.first().map(|t| t.thread_id.clone());
+                    }
+                    if pd.last_sms_result != prev_sms_res {
+                        if let Some((ok, ref detail)) = pd.last_sms_result {
+                            st.phone_feedback = if detail.trim().is_empty() {
+                                if ok {
+                                    tr("SMS inviato al telefono…").to_owned()
+                                } else {
+                                    tr("Invio non riuscito").to_owned()
+                                }
+                            } else {
+                                format_phone_data_status_detail(detail, ok)
+                            };
+                            st.phone_feedback_is_err = !ok;
+                        }
+                    }
+                    if pd.last_photo_status != prev_photo_st {
+                        if let Some((ok, ref detail)) = pd.last_photo_status {
+                            if !detail.trim().is_empty() {
+                                st.phone_feedback = format_phone_data_status_detail(detail, ok);
+                                st.phone_feedback_is_err = !ok;
+                            }
+                        }
+                    }
+                    // Advance sequential `Backup nuove` queue when the active photo completes or fails.
+                    if let Some(active_id) = st.phone_backup_active_id.clone() {
+                        let done_ok = pd.saved_photo_ids.iter().any(|id| id == &active_id);
+                        let status_updated = pd.last_photo_status != prev_photo_st
+                            || Some(pd.updated_unix) != prev_updated_unix;
+                        let done_err = status_updated
+                            && pd.last_photo_status.as_ref().is_some_and(|(ok, _)| !*ok);
+                        if done_ok || done_err {
+                            st.phone_backup_active_id = None;
+                            while let Some(cand) = st.phone_backup_queue.first().cloned() {
+                                st.phone_backup_queue.remove(0);
+                                if !pd.saved_photo_ids.iter().any(|id| id == &cand) {
+                                    st.phone_backup_active_id = Some(cand.clone());
+                                    next_backup_photo_id = Some(cand);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        };
+
+        if let Some(photo_id) = next_backup_photo_id {
+            let _ = send_phone_data_req_from_ui(
+                ctx,
+                AetherPhoneDataPayload::RequestPhotoFull { photo_id },
+            );
+        }
+        if dirty {
+            clamp_dashboard_scrolls(ctx);
+        }
+        dirty
+    }
+
+    /// Evaluates per-peer battery alert hysteresis (ONLY called when telemetry updates — zero polling).
+    fn evaluate_battery_alert_balloon(ctx: &DashboardContext) -> Option<(String, String)> {
+        let peer_name = current_active_client_name(ctx)?;
+        let mut st = ctx.state.borrow_mut();
+        if !st.settings.battery_alerts_enabled || is_balloon_suppressed_by_phone_dnd(&st) {
+            return None;
+        }
+        let battery_pct = st
+            .phone_state
+            .as_ref()
+            .and_then(|p| p.battery_pct)
+            .or(st.live.active_client_battery_pct)?;
+        let charging = st
+            .phone_state
+            .as_ref()
+            .map(|p| p.charging)
+            .unwrap_or(st.live.active_client_charging);
+
+        let key = peer_name.to_lowercase();
+        let state = st.battery_alert_states.entry(key).or_default();
+
+        if battery_pct <= 15 && !charging {
+            if !state.low_alerted {
+                state.low_alerted = true;
+                return Some((
+                    tr("Batteria telefono scarica").to_owned(),
+                    pick(
+                        format!("{peer_name} al {battery_pct}%. Collegalo al caricatore."),
+                        format!("{peer_name} is at {battery_pct}%. Plug it in soon."),
+                    ),
+                ));
+            }
+        } else if battery_pct >= 25 || charging {
+            state.low_alerted = false;
+        }
+
+        if battery_pct == 100 && charging {
+            if !state.full_alerted {
+                state.full_alerted = true;
+                return Some((
+                    tr("Batteria telefono carica").to_owned(),
+                    pick(
+                        format!("{peer_name} ha raggiunto il 100%."),
+                        format!("{peer_name} has reached 100%."),
+                    ),
+                ));
+            }
+        } else if battery_pct <= 95 || !charging {
+            state.full_alerted = false;
+        }
+
+        None
+    }
+
+    /// Consumes a validated Windows Explorer right-click action (`explorer_action.json`)
+    /// on startup, `WM_ACTIVATE`, or `Global\VeloxExplorerAction`.
+    unsafe fn consume_pending_explorer_action(hwnd: HWND, ctx: &DashboardContext) -> bool {
+        let Some(action) = take_explorer_action() else {
+            return false;
+        };
+        let Ok(mut validated) = validate_safe_drop_paths(&[action.path]) else {
+            return false;
+        };
+        let Some(path) = validated.pop() else {
+            return false;
+        };
+        let file_label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("File")
+            .to_owned();
+
+        show_dashboard_window(hwnd);
+        match action.kind {
+            ExplorerActionKind::QrShare => {
+                set_active_view(hwnd, ctx, NavView::Share);
+                match QrSharePayload::from_file(&path) {
+                    Ok(payload) => {
+                        spawn_qr_share_session(hwnd, ctx, payload, file_label, true);
+                    }
+                    Err(err) => {
+                        let mut st = ctx.state.borrow_mut();
+                        st.qr_feedback = pick(
+                            format!("File non condivisibile via QR: {err}"),
+                            format!("File cannot be shared via QR: {err}"),
+                        );
+                        st.qr_feedback_is_err = true;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            }
+            ExplorerActionKind::SendFile => {
+                set_active_view(hwnd, ctx, NavView::Home);
+                if let Some(active_name) = current_active_client_name(ctx) {
+                    let target_key = card_transfer_key_for_name(&active_name);
+                    start_ipc_host_file_push(hwnd, ctx, target_key, active_name, vec![path]);
+                } else {
+                    set_home_feedback(
+                        ctx,
+                        pick(
+                            format!(
+                                "Collega un dispositivo o trascina «{file_label}» su una card per inviarlo"
+                            ),
+                            format!(
+                                "Connect a device or drag «{file_label}» onto a device card to send it"
+                            ),
+                        ),
+                        false,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+        }
+        true
+    }
+
+    /// Dispatches a `PhoneControlV2` quick action from the Dashboard Hero Card via `phone_action.json`.
+    unsafe fn dispatch_phone_quick_action(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        action: AetherPhoneAction,
+        feedback: String,
+    ) {
+        let target_client_id = ctx
+            .state
+            .borrow()
+            .phone_state
+            .as_ref()
+            .map(|p| p.client_id);
+        let req = IpcPhoneActionRequest {
+            target_client_id,
+            action,
+            timestamp_unix: now_unix_secs_u64(),
+        };
+        match write_phone_action_request(&ctx.config.config_dir, &req) {
+            Ok(()) => set_home_feedback(ctx, feedback, false),
+            Err(err) => {
+                tracing::debug!(error = %err, "write_phone_action_request failed");
+                set_home_feedback(
+                    ctx,
+                    tr("Impossibile inviare il comando al telefono.").to_owned(),
+                    true,
+                );
+            }
+        }
+        let _ = InvalidateRect(hwnd, None, false);
     }
 
     /// Quiet-When-Idle SMTC Now Playing publisher:
@@ -5223,7 +5871,14 @@ mod platform {
             return;
         }
 
-        let has_active_session = current_active_client_name(ctx).is_some();
+        let active_client_name = current_active_client_name(ctx);
+        let has_active_session = active_client_name.is_some();
+        let has_now_playing = has_active_session
+            && ctx
+                .last_published_now_playing
+                .lock()
+                .ok()
+                .is_some_and(|g| g.0.is_some());
         let hit_combo_entry: Option<ComboEntry> = {
             let st = ctx.state.borrow();
             if st.active_view == NavView::Home
@@ -5264,6 +5919,11 @@ mod platform {
                     canvas_w: st.canvas_w,
                     canvas_h: st.canvas_h,
                     has_active_session,
+                    has_phone_controls: has_active_phone_controls(
+                        &st,
+                        active_client_name.as_deref(),
+                    ),
+                    has_now_playing,
                     has_universal_cta: has_universal,
                     pending_friend_count: st.pending_cloud_requests.len(),
                     cloud_search_count: cloud_count,
@@ -6491,6 +7151,7 @@ mod platform {
         let _ = InvalidateRect(hwnd, None, false);
 
         let config_dir = ctx.config.config_dir.clone();
+        let friends_store = Arc::clone(&ctx.config.friends_store);
         let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
         let hwnd_raw = hwnd.0 as isize;
         let in_flight = Arc::clone(&ctx.code_connect_in_flight);
@@ -6556,6 +7217,26 @@ mod platform {
                                     .to_owned(),
                             );
                         }
+                    }
+
+                    let learned_mac = payload
+                        .mac
+                        .as_deref()
+                        .or_else(|| {
+                            fallback_ext
+                                .as_ref()
+                                .and_then(|e| e.mac_address.as_deref())
+                        })
+                        .and_then(velox_core::wol::normalize_mac_address);
+                    if let Some(ref norm_mac) = learned_mac {
+                        persist_learned_peer_mac(
+                            &friends_store,
+                            &config_dir.join(FRIENDS_FILENAME),
+                            Some(&payload.velox_id),
+                            &payload.cert_sha256,
+                            norm_mac,
+                            payload.lan_ip.as_deref(),
+                        );
                     }
 
                     // Ensure our own node has a valid owner_token and is registered so Cloud Punch works.
@@ -6770,6 +7451,20 @@ mod platform {
                     return;
                 }
             };
+            if let Some(ref norm_mac) = ext
+                .mac_address
+                .as_deref()
+                .and_then(velox_core::wol::normalize_mac_address)
+            {
+                persist_learned_peer_mac(
+                    &ctx.config.friends_store,
+                    &ctx.config.config_dir.join(FRIENDS_FILENAME),
+                    ext.velox_id.as_deref(),
+                    &ext.base.cert_sha256,
+                    norm_mac,
+                    ext.lan_ip.as_deref(),
+                );
+            }
             save_last_target(&ctx.config.config_dir, trimmed_target);
             let cloud_url_opt = settings
                 .effective_cloud_signaling_url()
@@ -7028,6 +7723,907 @@ mod platform {
     /// buttons whenever the client titlebar has `< 1.0` alpha. Keeping `cyTopHeight = 1` + opaque
     /// `0xFF` titlebar pixels preserves Win11 rounded corners, native drop shadow, Aero Snap,
     /// drag/resize, and taskbar system menu with ZERO native caption ghosting.
+    unsafe fn apply_window_dark_mode_attribute(hwnd: HWND, is_light: bool) {
+        let dark_mode: i32 = i32::from(!is_light);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_mode as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+
+    /// Reads `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`
+    /// once on init and on `WM_SETTINGCHANGE` (strictly 0% polling).
+    fn read_windows_apps_use_light_theme() -> bool {
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+            REG_DWORD, REG_VALUE_TYPE,
+        };
+        let subkey = encode_wide_null(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        );
+        let val_name = encode_wide_null("AppsUseLightTheme");
+        let mut hkey = HKEY::default();
+        let open_res = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR::from_raw(subkey.as_ptr()),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if open_res.is_err() || hkey.is_invalid() {
+            return false;
+        }
+        struct RegGuard(HKEY);
+        impl Drop for RegGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = RegCloseKey(self.0);
+                    }
+                }
+            }
+        }
+        let _guard = RegGuard(hkey);
+        let mut val_type = REG_VALUE_TYPE::default();
+        let mut raw_u32: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let q_res = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR::from_raw(val_name.as_ptr()),
+                None,
+                Some(&mut val_type),
+                Some((&mut raw_u32 as *mut u32).cast::<u8>()),
+                Some(&mut size),
+            )
+        };
+        q_res.is_ok() && val_type == REG_DWORD && size == 4 && raw_u32 != 0
+    }
+
+    fn resolve_current_theme(settings: &VeloxSettings, system_is_light: bool) -> ThemePalette {
+        ThemePalette::from_settings(
+            settings.ui_theme_mode,
+            settings.ui_style_mode,
+            settings.ui_accent_color,
+            system_is_light,
+        )
+    }
+
+    fn drop_history_primary_path(config_dir: &Path) -> PathBuf {
+        config_dir.join(DROP_STORE_FILENAME)
+    }
+
+    fn drop_history_fallback_path(config_dir: &Path) -> Option<PathBuf> {
+        user_fallback_settings_path(config_dir)
+            .and_then(|p| p.parent().map(|dir| dir.join(DROP_STORE_FILENAME)))
+    }
+
+    fn load_persistent_drop_store(config_dir: &Path) -> DropStore {
+        let primary = drop_history_primary_path(config_dir);
+        if primary.is_file() {
+            let store = DropStore::load_from_path(&primary);
+            if !store.is_empty() {
+                return store;
+            }
+        }
+        if let Some(fb) = drop_history_fallback_path(config_dir) {
+            if fb.is_file() {
+                return DropStore::load_from_path(&fb);
+            }
+        }
+        DropStore::new()
+    }
+
+    fn save_persistent_drop_store(config_dir: &Path, store: &DropStore) {
+        if let Err(err) = write_drop_history_protected(config_dir, store) {
+            if is_permission_denied_error_msg(&err) {
+                if let Some(fb) = drop_history_fallback_path(config_dir) {
+                    if let Some(fb_dir) = fb.parent() {
+                        let _ = write_drop_history_protected(fb_dir, store);
+                    }
+                }
+            } else {
+                tracing::debug!(error = %err, "failed to save drop_history.json");
+            }
+        }
+    }
+
+    fn format_human_bytes_short(bytes: u64) -> String {
+        const KIB: f64 = 1024.0;
+        const MIB: f64 = 1024.0 * 1024.0;
+        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+        let b = bytes as f64;
+        if b >= GIB {
+            format!("{:.2} GB", b / GIB)
+        } else if b >= MIB {
+            format!("{:.1} MB", b / MIB)
+        } else if b >= KIB {
+            format!("{:.0} KB", b / KIB)
+        } else {
+            format!("{bytes} B")
+        }
+    }
+
+    fn generate_drop_message_id() -> String {
+        let ts = now_unix_secs_u64();
+        let rand_part = generate_cloud_id().unwrap_or_else(|_| format!("{ts:x}"));
+        let short = &rand_part[..rand_part.len().min(12)];
+        format!("drp-{ts}-{short}")
+    }
+
+    fn persist_learned_peer_mac(
+        friends_store: &Arc<std::sync::RwLock<FriendsStore>>,
+        friends_path: &Path,
+        velox_id: Option<&str>,
+        cert_sha256: &str,
+        normalized_mac: &str,
+        lan_ip: Option<&str>,
+    ) {
+        let Some(clean_mac) = velox_core::wol::normalize_mac_address(normalized_mac) else {
+            return;
+        };
+        let clean_lan = lan_ip
+            .map(str::trim)
+            .filter(|ip| {
+                ip.parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|v4| v4.is_private() && !v4.is_loopback())
+            })
+            .map(str::to_owned);
+        let _ = with_locked_friends_store(friends_store, |store| {
+            let mut staged = if friends_path.is_file() {
+                FriendsStore::load(friends_path)
+            } else {
+                store.clone()
+            };
+            let mut changed = false;
+            for entry in &mut staged.entries {
+                if entry.velox_id.starts_with("INV-") {
+                    continue;
+                }
+                let id_match = velox_id.is_some_and(|vid| {
+                    !vid.trim().is_empty() && entry.velox_id.eq_ignore_ascii_case(vid.trim())
+                });
+                let fp_match = !cert_sha256.trim().is_empty()
+                    && entry
+                        .cert_sha256
+                        .eq_ignore_ascii_case(cert_sha256.trim());
+                if id_match || fp_match {
+                    if entry.mac_address.as_deref() != Some(clean_mac.as_str()) {
+                        entry.mac_address = Some(clean_mac.clone());
+                        changed = true;
+                    }
+                    if entry.lan_ip.is_none() && clean_lan.is_some() {
+                        entry.lan_ip = clean_lan.clone();
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                staged
+                    .save(friends_path)
+                    .map_err(|e| format_config_write_error(&e))?;
+                apply_shared_secret_acl_if_needed(friends_path);
+                *store = staged;
+            }
+            Ok(())
+        });
+    }
+
+    fn sync_drop_inbox_from_ipc(ctx: &DashboardContext, force: bool) -> bool {
+        let inbox_path = ctx.config.config_dir.join(DROP_INBOX_FILENAME);
+        let history_path = drop_history_primary_path(&ctx.config.config_dir);
+        let inbox_stamp = file_mtime_stamp(&inbox_path);
+        let history_stamp = file_mtime_stamp(&history_path);
+        let (inbox_changed, history_changed) = {
+            let st = ctx.state.borrow();
+            (
+                force || inbox_stamp != st.last_drop_inbox_stamp,
+                force || history_stamp != st.last_drop_history_stamp,
+            )
+        };
+        if !inbox_changed && !history_changed {
+            return false;
+        }
+        let disk_history =
+            (history_changed || inbox_changed).then(|| DropStore::load_from_path(&history_path));
+        let inbox = inbox_changed.then(|| read_drop_inbox_ipc(&ctx.config.config_dir));
+        let mut inserted_any = false;
+        let mut inserted_from_inbox = false;
+        let mut persist_snapshot: Option<DropStore> = None;
+        {
+            let mut st = ctx.state.borrow_mut();
+            st.last_drop_inbox_stamp = inbox_stamp;
+            st.last_drop_history_stamp = history_stamp;
+            let active_is_drop = st.active_view == NavView::Drop;
+            if let Some(ref hist) = disk_history {
+                for entry in hist.entries_newest_first() {
+                    if st.drop_store.add_entry(entry.clone()) {
+                        inserted_any = true;
+                        if !entry.from_self && !active_is_drop {
+                            st.unread_drop_count = st.unread_drop_count.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            if let Some(ref inc) = inbox {
+                for entry in inc.entries_newest_first() {
+                    if st.drop_store.add_entry(entry.clone()) {
+                        inserted_any = true;
+                        inserted_from_inbox = true;
+                        if !entry.from_self && !active_is_drop {
+                            st.unread_drop_count = st.unread_drop_count.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            if inserted_from_inbox {
+                persist_snapshot = Some(st.drop_store.clone());
+            }
+        }
+        if let Some(ref snapshot) = persist_snapshot {
+            save_persistent_drop_store(&ctx.config.config_dir, snapshot);
+            ctx.state.borrow_mut().last_drop_history_stamp = file_mtime_stamp(&history_path);
+        }
+        if inserted_any {
+            clamp_dashboard_scrolls(ctx);
+        }
+        inserted_any
+    }
+
+    fn build_unified_activity_feed(st: &DashboardState) -> ActivityFeed {
+        let mut feed = ActivityFeed::new();
+        let pc_name = st.live.device_name.as_str();
+        for clip in st.clipboard_history.entries() {
+            let src = if clip.from_remote {
+                clip.source_device
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Remote")
+            } else {
+                pc_name
+            };
+            let _ = feed.push(ActivityItem::from_clipboard(
+                format!("clip:{}", clip.id),
+                &clip.text,
+                src,
+                clip.timestamp_unix,
+            ));
+        }
+        for notif in &st.bridged_notifications {
+            let wire = velox_core::protocol::AetherNotificationBridge {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                notification_id: notif.notification_id.clone(),
+                action: velox_core::protocol::AetherNotificationAction::Posted,
+                app_name: notif.app_name.clone(),
+                package_name: notif.package_name.clone(),
+                title: notif.title.clone(),
+                body: notif.body.clone(),
+                timestamp_ms: notif.timestamp_ms,
+                reply_text: None,
+            };
+            let _ = feed.push(ActivityItem::from_notification(&wire, &notif.source_device));
+        }
+        for f in &st.file_activity_log {
+            let _ = feed.push(ActivityItem::from_file(
+                &f.id,
+                &f.file_name,
+                f.size_bytes,
+                &f.peer_device,
+                f.incoming,
+                f.timestamp_unix,
+            ));
+        }
+        for d in st.drop_store.entries_newest_first() {
+            let wire = AetherDropMessage {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                message_id: d.message_id.clone(),
+                sender_device: d.sender_device.clone(),
+                target_device: d.target_device.clone(),
+                kind: d.kind,
+                text: d.text.clone(),
+                file_name: d.file_name.clone(),
+                file_size: d.file_size,
+                sha256_hex: d.sha256_hex.clone(),
+                timestamp_unix: d.timestamp_unix,
+            };
+            let _ = feed.push(ActivityItem::from_drop(&wire));
+        }
+        feed
+    }
+
+    fn resolve_local_lan_ipv4(live_lan_ip: &str) -> Option<std::net::Ipv4Addr> {
+        // Strictly enforce LAN-only boundary: RFC1918 private or RFC3927 link-local IPv4 only.
+        // Reject public WAN IPv4 addresses even if assigned directly to a host NIC.
+        let is_lan_ipv4 = |ip: std::net::Ipv4Addr| {
+            !ip.is_unspecified() && !ip.is_loopback() && (ip.is_private() || ip.is_link_local())
+        };
+        if let Ok(ip) = live_lan_ip.trim().parse::<std::net::Ipv4Addr>() {
+            if is_lan_ipv4(ip) {
+                return Some(ip);
+            }
+        }
+        for raw in discover_local_lan_ips() {
+            if let Ok(ip) = raw.trim().parse::<std::net::Ipv4Addr>() {
+                if is_lan_ipv4(ip) {
+                    return Some(ip);
+                }
+            }
+        }
+        None
+    }
+
+    fn stop_active_qr_share(ctx: &DashboardContext) {
+        ctx.qr_share_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(handle) = ctx.state.borrow_mut().active_qr_share.take() {
+            handle.session.cancel();
+        }
+        if let Some((_, Ok(pending))) = ctx
+            .qr_share_ready_slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            pending.session.cancel();
+        }
+    }
+
+    fn spawn_qr_share_session(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        payload: QrSharePayload,
+        title: String,
+        is_file: bool,
+    ) {
+        let lan_ip_opt = resolve_local_lan_ipv4(&ctx.state.borrow().live.lan_ip);
+        let Some(lan_ip) = lan_ip_opt else {
+            let mut st = ctx.state.borrow_mut();
+            st.qr_feedback =
+                tr("Collega questo PC alla rete locale (Wi-Fi o Ethernet) per condividere via QR.")
+                    .to_owned();
+            st.qr_feedback_is_err = true;
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return;
+        };
+        if ctx.qr_share_start_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        stop_active_qr_share(ctx);
+        let my_gen = ctx.qr_share_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let gen_counter = Arc::clone(&ctx.qr_share_gen);
+        let in_flight = Arc::clone(&ctx.qr_share_start_in_flight);
+        let slot = Arc::clone(&ctx.qr_share_ready_slot);
+        let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+        let hwnd_raw = hwnd.0 as isize;
+        let spawned = std::thread::Builder::new()
+            .name("velox-qr-share-http".to_owned())
+            .spawn(move || {
+                let rt_res = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                let Ok(rt) = rt_res else {
+                    if gen_counter.load(Ordering::Acquire) == my_gen {
+                        if let Ok(mut g) = slot.lock() {
+                            if let Some((_, Ok(prev))) = g.replace((
+                                my_gen,
+                                Err(tr("Impossibile avviare il server QR locale.").to_owned()),
+                            )) {
+                                prev.session.cancel();
+                            }
+                        }
+                    }
+                    in_flight.store(false, Ordering::Release);
+                    let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_QR_SHARE_READY);
+                    return;
+                };
+                rt.block_on(async move {
+                    match QrShareSession::start(payload, lan_ip).await {
+                        Ok(session) => {
+                            if gen_counter.load(Ordering::Acquire) != my_gen {
+                                session.cancel();
+                                in_flight.store(false, Ordering::Release);
+                                return;
+                            }
+                            let session = Arc::new(session);
+                            let cancel_handle = session.cancel_handle();
+                            let expires_at = session.expires_at;
+                            let mut stale = false;
+                            if let Ok(mut g) = slot.lock() {
+                                if gen_counter.load(Ordering::Acquire) != my_gen {
+                                    stale = true;
+                                } else if let Some((_, Ok(prev))) = g.replace((
+                                    my_gen,
+                                    Ok(ActiveQrShareHandle {
+                                        title,
+                                        is_file,
+                                        session: Arc::clone(&session),
+                                    }),
+                                )) {
+                                    prev.session.cancel();
+                                }
+                            } else {
+                                stale = true;
+                            }
+                            in_flight.store(false, Ordering::Release);
+                            if stale || gen_counter.load(Ordering::Acquire) != my_gen {
+                                session.cancel();
+                                return;
+                            }
+                            if !post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_QR_SHARE_READY)
+                            {
+                                session.cancel();
+                                return;
+                            }
+                            // Keep Tokio runtime alive serving HTTP until cancelled or expired (0% CPU idle).
+                            // `wait_cancelled()` is level-triggered (watch::channel), eliminating lost wakeups.
+                            tokio::select! {
+                                _ = cancel_handle.wait_cancelled() => {}
+                                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(expires_at)) => {
+                                    cancel_handle.cancel();
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if gen_counter.load(Ordering::Acquire) == my_gen {
+                                if let Ok(mut g) = slot.lock() {
+                                    if let Some((_, Ok(prev))) = g.replace((
+                                        my_gen,
+                                        Err(pick(
+                                            format!("Errore condivisione QR: {err}"),
+                                            format!("QR share error: {err}"),
+                                        )),
+                                    )) {
+                                        prev.session.cancel();
+                                    }
+                                }
+                            }
+                            in_flight.store(false, Ordering::Release);
+                            let _ =
+                                post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_QR_SHARE_READY);
+                        }
+                    }
+                });
+            });
+        if spawned.is_err() {
+            ctx.qr_share_start_in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    fn format_web_portal_code(raw: &str) -> String {
+        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 6 {
+            format!("{} {}", &digits[..3], &digits[3..])
+        } else {
+            digits
+        }
+    }
+
+    fn stop_active_web_portal(ctx: &DashboardContext) {
+        ctx.web_portal_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(session) = ctx.state.borrow_mut().active_web_portal.take() {
+            session.cancel();
+        }
+        if let Some((_, Ok(pending))) = ctx
+            .web_portal_ready_slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            pending.cancel();
+        }
+    }
+
+    fn spawn_web_portal_session(hwnd: HWND, ctx: &DashboardContext) {
+        let lan_ip_opt = resolve_local_lan_ipv4(&ctx.state.borrow().live.lan_ip);
+        let Some(lan_ip) = lan_ip_opt else {
+            let mut st = ctx.state.borrow_mut();
+            st.web_portal_error = Some(
+                tr("Collega questo PC alla rete locale (Wi-Fi o Ethernet) per avviare Velox Web.")
+                    .to_owned(),
+            );
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return;
+        };
+        if ctx.web_portal_start_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        stop_active_web_portal(ctx);
+        {
+            let mut st = ctx.state.borrow_mut();
+            st.web_portal_error = None;
+            if let Ok(mut guard) = ctx.web_portal_device_name.write() {
+                *guard = st.live.device_name.clone();
+            }
+        }
+        let my_gen = ctx
+            .web_portal_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let gen_counter = Arc::clone(&ctx.web_portal_gen);
+        let in_flight = Arc::clone(&ctx.web_portal_start_in_flight);
+        let slot = Arc::clone(&ctx.web_portal_ready_slot);
+        let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+        let hwnd_raw = hwnd.0 as isize;
+        let config_dir = ctx.config.config_dir.clone();
+        let dev_name = Arc::clone(&ctx.web_portal_device_name);
+
+        let spawned = std::thread::Builder::new()
+            .name("velox-web-portal".to_owned())
+            .spawn(move || {
+                let rt_res = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                let Ok(rt) = rt_res else {
+                    if gen_counter.load(Ordering::Acquire) == my_gen {
+                        if let Ok(mut g) = slot.lock() {
+                            if let Some((_, Ok(prev))) = g.replace((
+                                my_gen,
+                                Err(tr("Impossibile avviare Velox Web.").to_owned()),
+                            )) {
+                                prev.cancel();
+                            }
+                        }
+                    }
+                    in_flight.store(false, Ordering::Release);
+                    let _ =
+                        post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_WEB_PORTAL_READY);
+                    return;
+                };
+                rt.block_on(async move {
+                    let bridge = Arc::new(crate::WindowsWebPortalBridge::new(config_dir, dev_name));
+                    match WebPortalSession::start(lan_ip, bridge).await {
+                        Ok(session) => {
+                            if gen_counter.load(Ordering::Acquire) != my_gen {
+                                session.cancel();
+                                in_flight.store(false, Ordering::Release);
+                                return;
+                            }
+                            let session = Arc::new(session);
+                            let cancel_handle = session.cancel_handle();
+                            let mut stale = false;
+                            if let Ok(mut g) = slot.lock() {
+                                if gen_counter.load(Ordering::Acquire) != my_gen {
+                                    stale = true;
+                                } else if let Some((_, Ok(prev))) =
+                                    g.replace((my_gen, Ok(Arc::clone(&session))))
+                                {
+                                    prev.cancel();
+                                }
+                            } else {
+                                stale = true;
+                            }
+                            in_flight.store(false, Ordering::Release);
+                            if stale || gen_counter.load(Ordering::Acquire) != my_gen {
+                                session.cancel();
+                                return;
+                            }
+                            if !post_message_if_alive(
+                                &hwnd_slot,
+                                hwnd_raw,
+                                WM_VELOX_WEB_PORTAL_READY,
+                            ) {
+                                session.cancel();
+                                return;
+                            }
+                            // Event-driven wait until cancelled (0% CPU idle).
+                            cancel_handle.wait_cancelled().await;
+                        }
+                        Err(err) => {
+                            if gen_counter.load(Ordering::Acquire) == my_gen {
+                                if let Ok(mut g) = slot.lock() {
+                                    if let Some((_, Ok(prev))) = g.replace((
+                                        my_gen,
+                                        Err(pick(
+                                            format!("Errore Velox Web: {err}"),
+                                            format!("Velox Web error: {err}"),
+                                        )),
+                                    )) {
+                                        prev.cancel();
+                                    }
+                                }
+                            }
+                            in_flight.store(false, Ordering::Release);
+                            let _ = post_message_if_alive(
+                                &hwnd_slot,
+                                hwnd_raw,
+                                WM_VELOX_WEB_PORTAL_READY,
+                            );
+                        }
+                    }
+                });
+            });
+        if spawned.is_err() {
+            ctx.web_portal_start_in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    fn build_notchie_snapshot(ctx: &DashboardContext) -> crate::notchie::NotchieSnapshot {
+        let peer_name = current_active_client_name(ctx);
+        let now_playing = ctx
+            .last_published_now_playing
+            .lock()
+            .ok()
+            .and_then(|g| g.0.clone());
+        let st = ctx.state.borrow();
+        let theme = resolve_current_theme(&st.settings, st.system_is_light);
+        let recent_notifications = st
+            .bridged_notifications
+            .iter()
+            .take(3)
+            .map(|n| {
+                let title = if n.title.is_empty() {
+                    n.app_name.clone()
+                } else {
+                    n.title.clone()
+                };
+                (title, n.body.clone())
+            })
+            .collect();
+        let (volume_pct, muted) = now_playing
+            .as_ref()
+            .map(|_| (st.phone_state.as_ref().map(|p| p.media_volume_pct).unwrap_or(50), false))
+            .unwrap_or_else(|| {
+                crate::media_control::read_host_volume_state()
+                    .map(|v| (v.level_percent.min(100), v.muted))
+                    .unwrap_or((50, false))
+            });
+        crate::notchie::NotchieSnapshot {
+            is_light: theme.is_light,
+            accent_rgb: theme.accent_rgb_u32(),
+            peer_name,
+            battery_pct: st
+                .phone_state
+                .as_ref()
+                .and_then(|p| p.battery_pct)
+                .or(st.live.active_client_battery_pct),
+            charging: st
+                .phone_state
+                .as_ref()
+                .map(|p| p.charging)
+                .unwrap_or(st.live.active_client_charging),
+            unread_notifications: st.bridged_notifications.len(),
+            recent_notifications,
+            now_playing_title: now_playing
+                .as_ref()
+                .map(|np| np.title.clone())
+                .filter(|s| !s.is_empty()),
+            now_playing_artist: now_playing
+                .as_ref()
+                .map(|np| np.artist.clone())
+                .filter(|s| !s.is_empty()),
+            is_playing: now_playing.as_ref().is_some_and(|np| np.is_playing),
+            volume_pct,
+            muted,
+            dnd_enabled: st.phone_state.as_ref().is_some_and(|p| p.dnd_enabled),
+            torch_on: st.phone_state.as_ref().is_some_and(|p| p.torch_on),
+            ringing: st.phone_ringing_local,
+            is_english: crate::i18n::ui_language() == crate::i18n::UiLanguage::English,
+        }
+    }
+
+    fn push_notchie_snapshot_if_changed(ctx: &DashboardContext) {
+        if ctx.notchie_controller.borrow().is_none() {
+            return;
+        }
+        let snap = build_notchie_snapshot(ctx);
+        if ctx.last_notchie_snapshot.borrow().as_ref() == Some(&snap) {
+            return;
+        }
+        if let Some(ref ctrl) = *ctx.notchie_controller.borrow() {
+            ctrl.update(snap.clone());
+        }
+        *ctx.last_notchie_snapshot.borrow_mut() = Some(snap);
+    }
+
+    unsafe fn sync_notchie_controller(hwnd: HWND, ctx: &DashboardContext) {
+        let enabled = ctx.state.borrow().settings.notchie_enabled;
+        if !enabled {
+            if let Some(ctrl) = ctx.notchie_controller.borrow_mut().take() {
+                ctrl.set_visible(false);
+                ctrl.shutdown();
+            }
+            ctx.last_notchie_snapshot.borrow_mut().take();
+            if ctx.notchie_hotkey_registered.replace(false) {
+                let _ = UnregisterHotKey(hwnd, HOTKEY_NOTCHIE_ID);
+            }
+            return;
+        }
+
+        if ctx.notchie_controller.borrow().is_none() {
+            let queue = Arc::clone(&ctx.notchie_action_queue);
+            let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+            let hwnd_raw = hwnd.0 as isize;
+            let ctrl = crate::notchie::NotchieController::spawn(Arc::new(move |action| {
+                if let Ok(mut q) = queue.lock() {
+                    if q.len() < 32 {
+                        q.push(action);
+                    }
+                }
+                let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_NOTCHIE_ACTION);
+            }));
+            *ctx.notchie_controller.borrow_mut() = Some(ctrl);
+        }
+        if !ctx.notchie_hotkey_registered.get() {
+            let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+            if RegisterHotKey(hwnd, HOTKEY_NOTCHIE_ID, mods, u32::from(b'N')).is_ok() {
+                ctx.notchie_hotkey_registered.set(true);
+            }
+        }
+        push_notchie_snapshot_if_changed(ctx);
+        if let Some(ref ctrl) = *ctx.notchie_controller.borrow() {
+            ctrl.set_visible(true);
+        }
+    }
+
+    unsafe fn handle_notchie_action(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        action: crate::notchie::NotchieAction,
+    ) {
+        use crate::notchie::NotchieAction;
+        match action {
+            NotchieAction::MediaPrev => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::MediaPrev);
+            }
+            NotchieAction::MediaPlayPause => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::MediaPlayPause);
+            }
+            NotchieAction::MediaNext => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::MediaNext);
+            }
+            NotchieAction::ToggleMute => {
+                let currently_muted = crate::media_control::read_host_volume_state()
+                    .is_some_and(|v| v.muted);
+                let _ = crate::media_control::apply_host_volume_state(None, Some(!currently_muted));
+                push_notchie_snapshot_if_changed(ctx);
+            }
+            NotchieAction::PhoneRingToggle => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::PhoneQuickRing);
+            }
+            NotchieAction::PhoneDndToggle => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::PhoneQuickDnd);
+            }
+            NotchieAction::PhoneTorchToggle => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::PhoneQuickTorch);
+            }
+            NotchieAction::ShelfSendFiles(paths) => {
+                let raw_paths: Vec<String> = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let Ok(valid) = validate_safe_drop_paths(&raw_paths) else {
+                    return;
+                };
+                if valid.is_empty() {
+                    return;
+                }
+                if let Some(active_name) = current_active_client_name(ctx) {
+                    let target_key = card_transfer_key_for_name(&active_name);
+                    start_ipc_host_file_push(hwnd, ctx, target_key, active_name, valid);
+                } else {
+                    show_dashboard_window(hwnd);
+                    set_active_view(hwnd, ctx, NavView::Home);
+                    set_home_feedback(
+                        ctx,
+                        tr("Nessun telefono collegato al momento.").to_owned(),
+                        true,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            NotchieAction::ShelfQrShareFile(path) => {
+                let raw_path = path.to_string_lossy().into_owned();
+                let Ok(mut valid) = validate_safe_drop_paths(&[raw_path]) else {
+                    return;
+                };
+                let Some(safe_path) = valid.pop() else {
+                    return;
+                };
+                let file_label = safe_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("File")
+                    .to_owned();
+                show_dashboard_window(hwnd);
+                set_active_view(hwnd, ctx, NavView::Share);
+                match QrSharePayload::from_file(&safe_path) {
+                    Ok(payload) => {
+                        spawn_qr_share_session(hwnd, ctx, payload, file_label, true);
+                    }
+                    Err(err) => {
+                        let mut st = ctx.state.borrow_mut();
+                        st.qr_feedback = pick(
+                            format!("File non condivisibile via QR: {err}"),
+                            format!("File cannot be shared via QR: {err}"),
+                        );
+                        st.qr_feedback_is_err = true;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            }
+            NotchieAction::OpenDashboard => {
+                show_dashboard_window(hwnd);
+                trigger_refresh_if_window_restored(hwnd, ctx);
+            }
+        }
+        push_notchie_snapshot_if_changed(ctx);
+    }
+
+    unsafe fn send_drop_message_from_ui(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        kind: AetherDropKind,
+        text: String,
+        file_name: Option<String>,
+        file_size: Option<u64>,
+    ) {
+        let sender_device = ctx.state.borrow().live.device_name.clone();
+        let msg = AetherDropMessage {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            message_id: generate_drop_message_id(),
+            sender_device,
+            target_device: None,
+            kind,
+            text,
+            file_name,
+            file_size,
+            sha256_hex: None,
+            timestamp_unix: now_unix_secs_u64(),
+        };
+        if let Err(err) = msg.validate() {
+            let mut st = ctx.state.borrow_mut();
+            st.drop_feedback = pick(
+                format!("Messaggio Drop non valido: {err}"),
+                format!("Invalid Drop message: {err}"),
+            );
+            st.drop_feedback_is_err = true;
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        }
+        let history_path = drop_history_primary_path(&ctx.config.config_dir);
+        let disk_history = DropStore::load_from_path(&history_path);
+        let persist_snapshot = {
+            let mut st = ctx.state.borrow_mut();
+            for entry in disk_history.entries_newest_first() {
+                let _ = st.drop_store.add_entry(entry.clone());
+            }
+            st.drop_store.add_entry(DropEntry::from_message(&msg, true));
+            st.drop_scroll_y = 0.0;
+            st.drop_store.clone()
+        };
+        save_persistent_drop_store(&ctx.config.config_dir, &persist_snapshot);
+        ctx.state.borrow_mut().last_drop_history_stamp = file_mtime_stamp(&history_path);
+        let push_res = write_drop_push_request(&ctx.config.config_dir, &msg);
+        {
+            let mut st = ctx.state.borrow_mut();
+            let has_connected = current_active_client_name(ctx).is_some();
+            match push_res {
+                Ok(()) if has_connected => {
+                    st.drop_feedback = tr("Inviato via Drop").to_owned();
+                    st.drop_feedback_is_err = false;
+                }
+                Ok(()) => {
+                    st.drop_feedback = tr("Salvato in Drop (nessun dispositivo connesso)").to_owned();
+                    st.drop_feedback_is_err = false;
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "write_drop_push_request failed");
+                    st.drop_feedback = tr("Salvato in Drop localmente").to_owned();
+                    st.drop_feedback_is_err = false;
+                }
+            }
+        }
+        clamp_dashboard_scrolls(ctx);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+
     unsafe fn apply_frameless_aether_frame(hwnd: HWND) {
         let dark_mode: i32 = 1;
         let _ = DwmSetWindowAttribute(
@@ -7271,6 +8867,7 @@ mod platform {
         kind: ModalKind,
         dpi: Cell<u32>,
         dwm_backdrop_active: bool,
+        theme: ThemePalette,
         gdi: &'a DashboardGdi,
         owned_fonts: RefCell<(HFONT, HFONT)>,
         edit_primary: HWND,
@@ -7792,9 +9389,15 @@ mod platform {
                 if !ptr.is_null() {
                     let mctx = &*ptr;
                     let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
-                    SetTextColor(hdc, COL_TEXT_PRIMARY);
-                    SetBkColor(hdc, COL_INPUT_BG);
-                    return LRESULT(mctx.gdi.brush_input.0 as isize);
+                    if mctx.theme.is_light {
+                        SetTextColor(hdc, COL_TEXT_PRIMARY_LIGHT);
+                        SetBkColor(hdc, COL_INPUT_BG_LIGHT);
+                        return LRESULT(mctx.gdi.brush_input_light.0 as isize);
+                    } else {
+                        SetTextColor(hdc, COL_TEXT_PRIMARY);
+                        SetBkColor(hdc, COL_INPUT_BG);
+                        return LRESULT(mctx.gdi.brush_input.0 as isize);
+                    }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -7970,9 +9573,10 @@ mod platform {
                     if let Ok(mut d2d_opt) = mctx.d2d.try_borrow_mut() {
                         if let Some(ref mut renderer) = *d2d_opt {
                             renderer.update_dpi(new_dpi);
-                        } else if let Ok(renderer) =
+                        } else if let Ok(mut renderer) =
                             D2dUiRenderer::new_with_backdrop(new_dpi, mctx.dwm_backdrop_active)
                         {
+                            renderer.set_theme(mctx.theme);
                             *d2d_opt = Some(renderer);
                         }
                     }
@@ -8046,7 +9650,10 @@ mod platform {
         on_access_key_saved: Option<&'a super::AccessKeySaveCallback>,
     }
 
-    unsafe fn run_modal_dialog(params: ModalDialogParams<'_>) -> Option<ModalOutcome> {
+    unsafe fn run_modal_dialog(
+        params: ModalDialogParams<'_>,
+        theme: ThemePalette,
+    ) -> Option<ModalOutcome> {
         let class_wide = encode_wide_null(MODAL_CLASS_NAME);
         let cursor = LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default();
         let wc = WNDCLASSEXW {
@@ -8127,6 +9734,7 @@ mod platform {
         };
 
         let dwm_backdrop_active = apply_fluent_glass_backdrop(dlg);
+        apply_window_dark_mode_attribute(dlg, theme.is_light);
 
         let (edit_primary, edit_secondary) = match params.kind {
             ModalKind::RenameDevice | ModalKind::RenameSavedFriend => (
@@ -8298,11 +9906,15 @@ mod platform {
             }
         };
 
-        let d2d = D2dUiRenderer::new_with_backdrop(params.dpi, dwm_backdrop_active).ok();
+        let mut d2d = D2dUiRenderer::new_with_backdrop(params.dpi, dwm_backdrop_active).ok();
+        if let Some(ref mut renderer) = d2d {
+            renderer.set_theme(theme);
+        }
         let mctx = Box::new(ModalContext {
             kind: params.kind,
             dpi: Cell::new(params.dpi),
             dwm_backdrop_active,
+            theme,
             gdi: params.gdi,
             owned_fonts: RefCell::new((HFONT::default(), HFONT::default())),
             edit_primary,
@@ -8527,9 +10139,54 @@ mod platform {
                 limit: 512,
             },
         );
+        let edit_activity_search = create_dark_edit(
+            hwnd,
+            hinstance,
+            dpi,
+            dwm_backdrop_active,
+            DarkEditSpec {
+                box_dip: activity_search_edit_box_dip(DASHBOARD_W as f32, false),
+                id: ID_EDIT_ACTIVITY_SEARCH,
+                text: "",
+                font: gdi.font_ui,
+                limit: 128,
+            },
+        );
+        let edit_drop_input = create_dark_edit(
+            hwnd,
+            hinstance,
+            dpi,
+            dwm_backdrop_active,
+            DarkEditSpec {
+                box_dip: drop_input_edit_box_dip(DASHBOARD_W as f32, DASHBOARD_H as f32),
+                id: ID_EDIT_DROP_INPUT,
+                text: "",
+                font: gdi.font_ui,
+                limit: 2048,
+            },
+        );
+        let edit_phone_sms = create_dark_edit(
+            hwnd,
+            hinstance,
+            dpi,
+            dwm_backdrop_active,
+            DarkEditSpec {
+                box_dip: phone_sms_edit_box_dip(DASHBOARD_W as f32, DASHBOARD_H as f32),
+                id: ID_EDIT_PHONE_SMS,
+                text: "",
+                font: gdi.font_ui,
+                limit: 1024,
+            },
+        );
         unsafe {
             let _ = ShowWindow(edit_search, SW_HIDE);
+            let _ = ShowWindow(edit_activity_search, SW_HIDE);
+            let _ = ShowWindow(edit_drop_input, SW_HIDE);
+            let _ = ShowWindow(edit_phone_sms, SW_HIDE);
         }
+
+        let system_is_light = read_windows_apps_use_light_theme();
+        let initial_drop_store = load_persistent_drop_store(&config.config_dir);
 
         let fallback_settings_path = user_fallback_settings_path(&config.config_dir);
         let mut initial_settings =
@@ -8540,17 +10197,24 @@ mod platform {
             initial_settings.sanitize();
         }
         // Two-way sync with Task Manager → "App di avvio" (visible `HKCU\...\Run\Velox` entry).
-        let autostart_desired =
-            crate::service::reconcile_user_autostart(initial_settings.auto_start_windows);
-        if autostart_desired != initial_settings.auto_start_windows {
-            let mut synced = initial_settings.clone();
-            synced.auto_start_windows = autostart_desired;
-            let fallback = user_fallback_settings_path(&config.config_dir);
-            match save_settings_with_fallback(&config.config_dir, fallback.as_deref(), &synced, true)
-            {
-                Ok(_) => initial_settings = synced,
-                Err(err) => {
-                    tracing::warn!(error = %err, "sincronizzazione impostazione avvio automatico fallita")
+        // Skipped completely in Portable mode so zero registry/task entries are touched.
+        if !crate::service::is_portable_mode() {
+            let autostart_desired =
+                crate::service::reconcile_user_autostart(initial_settings.auto_start_windows);
+            if autostart_desired != initial_settings.auto_start_windows {
+                let mut synced = initial_settings.clone();
+                synced.auto_start_windows = autostart_desired;
+                let fallback = user_fallback_settings_path(&config.config_dir);
+                match save_settings_with_fallback(
+                    &config.config_dir,
+                    fallback.as_deref(),
+                    &synced,
+                    true,
+                ) {
+                    Ok(_) => initial_settings = synced,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "sincronizzazione impostazione avvio automatico fallita")
+                    }
                 }
             }
         }
@@ -8587,6 +10251,8 @@ mod platform {
         let code_connect_in_flight = Arc::new(AtomicBool::new(false));
         let code_connect_result = Arc::new(Mutex::new(None));
         let initial_friends_stamp = file_mtime_stamp(&config.config_dir.join(FRIENDS_FILENAME));
+        let initial_drop_history_stamp =
+            file_mtime_stamp(&drop_history_primary_path(&config.config_dir));
         let initial_settings_stamp = file_mtime_stamp(&config.config_dir.join(SETTINGS_FILENAME));
         let initial_fallback_settings_stamp =
             fallback_settings_path.as_deref().and_then(file_mtime_stamp);
@@ -8615,6 +10281,11 @@ mod platform {
         };
 
         let initial_anim = UiAnimState::new(live.host_accepting_connections);
+        let initial_theme = resolve_current_theme(&initial_settings, system_is_light);
+        unsafe {
+            apply_window_dark_mode_attribute(hwnd, initial_theme.is_light);
+        }
+        let initial_web_device_name = Arc::new(std::sync::RwLock::new(live.device_name.clone()));
         let ctx_box = Box::new(DashboardContext {
             config,
             dpi: Cell::new(dpi),
@@ -8622,6 +10293,9 @@ mod platform {
             clipboard_listener_registered: Cell::new(clipboard_listener_registered),
             hinstance,
             edit_search,
+            edit_activity_search,
+            edit_drop_input,
+            edit_phone_sms,
             hwnd_slot: Arc::clone(&hwnd_slot),
             connected_client,
             connected_session,
@@ -8629,6 +10303,10 @@ mod platform {
             kvm_controller: RefCell::new(None),
             kvm_active_key: RefCell::new(None),
             kvm_status_text,
+            notchie_controller: RefCell::new(None),
+            notchie_action_queue: Arc::new(Mutex::new(Vec::new())),
+            last_notchie_snapshot: RefCell::new(None),
+            notchie_hotkey_registered: Cell::new(false),
             client_feedback,
             update_ui,
             peer_refresh_state,
@@ -8646,6 +10324,15 @@ mod platform {
             card_transfer_cancels: Arc::new(Mutex::new(HashMap::new())),
             file_picker_in_flight: Arc::new(AtomicBool::new(false)),
             card_picker_result: Arc::new(Mutex::new(None)),
+            drop_picker_result: Arc::new(Mutex::new(None)),
+            qr_share_picker_result: Arc::new(Mutex::new(None)),
+            qr_share_ready_slot: Arc::new(Mutex::new(None)),
+            qr_share_start_in_flight: Arc::new(AtomicBool::new(false)),
+            qr_share_gen: Arc::new(AtomicU64::new(0)),
+            web_portal_ready_slot: Arc::new(Mutex::new(None)),
+            web_portal_start_in_flight: Arc::new(AtomicBool::new(false)),
+            web_portal_gen: Arc::new(AtomicU64::new(0)),
+            web_portal_device_name: initial_web_device_name,
             now_playing_poll_in_flight: Arc::new(AtomicBool::new(false)),
             now_playing_enabled: Arc::new(AtomicBool::new(false)),
             last_published_now_playing: Arc::new(Mutex::new((None, None))),
@@ -8658,6 +10345,7 @@ mod platform {
                 canvas_w: DASHBOARD_W as f32,
                 canvas_h: DASHBOARD_H as f32,
                 is_maximized: false,
+                system_is_light,
                 combo_items: initial_combo_items,
                 tailscale_peers: Vec::new(),
                 discovered_velox_peers: Vec::new(),
@@ -8673,10 +10361,56 @@ mod platform {
                 suppress_search_change: false,
                 last_search_layout: Some((DASHBOARD_W, false)),
                 last_search_visible: Some(false),
+                activity_filter: ActivityFilter::All,
+                activity_query: String::new(),
+                activity_search_focused: false,
+                suppress_activity_search_change: false,
+                last_activity_search_layout: Some((DASHBOARD_W, false)),
+                last_activity_search_visible: Some(false),
+                activity_scroll_y: 0.0,
+                activity_feedback: String::new(),
+                activity_feedback_is_err: false,
+                file_activity_log: Vec::new(),
+                drop_store: initial_drop_store,
+                drop_input_text: String::new(),
+                drop_input_focused: false,
+                suppress_drop_input_change: false,
+                last_drop_input_layout: Some((DASHBOARD_W, DASHBOARD_H)),
+                last_drop_input_visible: Some(false),
+                drop_scroll_y: 0.0,
+                drop_feedback: String::new(),
+                drop_feedback_is_err: false,
+                last_drop_inbox_stamp: None,
+                last_drop_history_stamp: initial_drop_history_stamp,
+                unread_drop_count: 0,
                 qr_code: None,
                 qr_error: None,
                 qr_feedback: String::new(),
                 qr_feedback_is_err: false,
+                active_qr_share: None,
+                active_web_portal: None,
+                web_portal_error: None,
+                web_portal_last_clients: 0,
+                share_scroll_y: 0.0,
+                phone_sub_tab: PhoneSubTab::Photos,
+                phone_data_state: None,
+                last_phone_data_ipc_stamp: None,
+                phone_selected_thread_id: None,
+                phone_sms_input_text: String::new(),
+                phone_sms_input_focused: false,
+                suppress_phone_sms_change: false,
+                last_phone_sms_layout: Some((DASHBOARD_W, DASHBOARD_H)),
+                last_phone_sms_visible: Some(false),
+                phone_photos_scroll_y: 0.0,
+                phone_sms_threads_scroll_y: 0.0,
+                phone_sms_messages_scroll_y: 0.0,
+                phone_contacts_scroll_y: 0.0,
+                phone_feedback: String::new(),
+                phone_feedback_is_err: false,
+                phone_backup_queue: Vec::new(),
+                phone_backup_active_id: None,
+                phone_req_seq: 0,
+                drag_hover_card_index: None,
                 pending_approval: None,
                 last_decided_approval_id: None,
                 selected_quality: 1, // Bilanciato default
@@ -8700,6 +10434,13 @@ mod platform {
                 seen_notification_ids: HashSet::new(),
                 dismissed_notification_ids: HashSet::new(),
                 last_notification_balloon_at: None,
+                phone_state: None,
+                last_phone_state_ipc_stamp: None,
+                phone_ringing_local: false,
+                phone_ringing_since: None,
+                last_otp_toast_stamp: None,
+                battery_alert_states: HashMap::new(),
+                explorer_context_menu_installed: is_explorer_context_menu_installed(),
                 rezume_items: Vec::new(),
                 last_rezume_ipc_stamp: None,
                 had_active_clients_for_aether_inbox: false,
@@ -8878,8 +10619,12 @@ mod platform {
         }
         unsafe {
             sync_pending_approval_from_disk(hwnd, &ctx_box, true);
+            let _ = consume_pending_explorer_action(hwnd, &ctx_box);
         }
         sync_kvm_controller(hwnd, &ctx_box);
+        unsafe {
+            sync_notchie_controller(hwnd, &ctx_box);
+        }
         spawn_background_update_check(hwnd, &ctx_box, false, Duration::from_secs(2));
 
         if !ctx_box.config.shutdown.load(Ordering::SeqCst) {
@@ -8931,6 +10676,31 @@ mod platform {
                     {
                         unsafe { execute_search_enter_action(hwnd, &ctx_box) };
                         continue;
+                    } else if vk == VK_RETURN.0
+                        && msg.hwnd == ctx_box.edit_drop_input
+                        && active_view == NavView::Drop
+                        && !ctrl_down
+                        && !alt_down
+                    {
+                        unsafe { handle_dashboard_hit(hwnd, &ctx_box, DashboardHit::DropSend) };
+                        continue;
+                    } else if vk == VK_RETURN.0
+                        && msg.hwnd == ctx_box.edit_phone_sms
+                        && active_view == NavView::Phone
+                        && !ctrl_down
+                        && !alt_down
+                    {
+                        unsafe {
+                            handle_dashboard_hit(hwnd, &ctx_box, DashboardHit::PhoneSmsSend)
+                        };
+                        continue;
+                    } else if vk == b'F' as u16
+                        && active_view == NavView::Activity
+                        && ctrl_down
+                        && !alt_down
+                    {
+                        unsafe { focus_activity_search_edit(hwnd, &ctx_box) };
+                        continue;
                     } else if vk == VK_ESCAPE.0 {
                         if active_view != NavView::Home {
                             unsafe { set_active_view(hwnd, &ctx_box, NavView::Home) };
@@ -8965,7 +10735,18 @@ mod platform {
             }
         }
 
-        // Deterministic teardown of approval watcher, Software KVM hooks & QUIC session.
+        // Deterministic teardown of approval watcher, QR share, Velox Web, Notchie & KVM hooks.
+        stop_active_qr_share(&ctx_box);
+        stop_active_web_portal(&ctx_box);
+        if let Some(ctrl) = ctx_box.notchie_controller.borrow_mut().take() {
+            ctrl.set_visible(false);
+            ctrl.shutdown();
+        }
+        if ctx_box.notchie_hotkey_registered.replace(false) {
+            unsafe {
+                let _ = UnregisterHotKey(hwnd, HOTKEY_NOTCHIE_ID);
+            }
+        }
         approval_watch_stop_flag.store(true, Ordering::Release);
         if let Some(ref ev) = approval_watch_stop_event {
             let _ = crate::service::signal_event_handle(ev);
@@ -8990,29 +10771,93 @@ mod platform {
     }
 
     unsafe fn sync_dashboard_edit_visibility(hwnd: HWND, ctx: &DashboardContext) {
-        let (active_view, has_pending_approval, search_focused, has_query, canvas_w, layout_changed) = {
+        let active_name = current_active_client_name(ctx);
+        let phone_connected = {
+            let st = ctx.state.borrow();
+            has_active_phone_controls(&st, active_name.as_deref())
+        };
+        let (
+            active_view,
+            phone_sub_tab,
+            phone_has_thread,
+            sms_perm_missing,
+            has_pending_approval,
+            search_focused,
+            has_query,
+            act_focused,
+            has_act_query,
+            drop_focused,
+            has_drop_text,
+            sms_focused,
+            has_sms_text,
+            canvas_w,
+            canvas_h,
+            search_layout_changed,
+            act_layout_changed,
+            drop_layout_changed,
+            sms_layout_changed,
+        ) = {
             let mut st = ctx.state.borrow_mut();
             let hq = !st.search_query.is_empty();
+            let haq = !st.activity_query.is_empty();
+            let hdt = !st.drop_input_text.is_empty();
+            let hst = !st.phone_sms_input_text.is_empty();
+            let has_thread = st
+                .phone_data_state
+                .as_ref()
+                .is_some_and(|pd| !pd.sms_threads.is_empty());
+            let sms_perm = st
+                .phone_data_state
+                .as_ref()
+                .is_some_and(|pd| pd.sms_permission_missing);
             let cw = st.canvas_w.max(DASHBOARD_MIN_W as f32);
-            let key = (cw.round() as i32, hq);
-            let changed = st.last_search_layout != Some(key);
-            if changed {
-                st.last_search_layout = Some(key);
+            let ch = st.canvas_h.max(DASHBOARD_MIN_H as f32);
+            let s_key = (cw.round() as i32, hq);
+            let s_ch = st.last_search_layout != Some(s_key);
+            if s_ch {
+                st.last_search_layout = Some(s_key);
+            }
+            let a_key = (cw.round() as i32, haq);
+            let a_ch = st.last_activity_search_layout != Some(a_key);
+            if a_ch {
+                st.last_activity_search_layout = Some(a_key);
+            }
+            let d_key = (cw.round() as i32, ch.round() as i32);
+            let d_ch = st.last_drop_input_layout != Some(d_key);
+            if d_ch {
+                st.last_drop_input_layout = Some(d_key);
+            }
+            let p_ch = st.last_phone_sms_layout != Some(d_key);
+            if p_ch {
+                st.last_phone_sms_layout = Some(d_key);
             }
             (
                 st.active_view,
+                st.phone_sub_tab,
+                has_thread,
+                sms_perm,
                 st.pending_approval.is_some(),
                 st.search_focused,
                 hq,
+                st.activity_search_focused,
+                haq,
+                st.drop_input_focused,
+                hdt,
+                st.phone_sms_input_focused,
+                hst,
                 cw,
-                changed,
+                ch,
+                s_ch,
+                a_ch,
+                d_ch,
+                p_ch,
             )
         };
 
-        if layout_changed {
+        let dpi = ctx.dpi.get();
+        let s = |dip: i32| scale_px(dip, dpi);
+        if search_layout_changed {
             let (x, y, w, h) = search_edit_box_dip(canvas_w, has_query);
-            let dpi = ctx.dpi.get();
-            let s = |dip: i32| scale_px(dip, dpi);
             let _ = MoveWindow(
                 ctx.edit_search,
                 s(x + 6),
@@ -9022,27 +10867,139 @@ mod platform {
                 true,
             );
         }
+        if act_layout_changed {
+            let (x, y, w, h) = activity_search_edit_box_dip(canvas_w, has_act_query);
+            let _ = MoveWindow(
+                ctx.edit_activity_search,
+                s(x + 4),
+                s(y + (h - 22) / 2),
+                s(w - 8),
+                s(22),
+                true,
+            );
+        }
+        if drop_layout_changed {
+            let (x, y, w, h) = drop_input_edit_box_dip(canvas_w, canvas_h);
+            let _ = MoveWindow(
+                ctx.edit_drop_input,
+                s(x + 4),
+                s(y + (h - 22) / 2),
+                s(w - 8),
+                s(22),
+                true,
+            );
+        }
+        if sms_layout_changed {
+            let (x, y, w, h) = phone_sms_edit_box_dip(canvas_w, canvas_h);
+            let _ = MoveWindow(
+                ctx.edit_phone_sms,
+                s(x + 4),
+                s(y + (h - 22) / 2),
+                s(w - 8),
+                s(22),
+                true,
+            );
+        }
 
-        let show_search = active_view == NavView::Home
-            && !has_pending_approval
-            && !ctx.modal_open.get()
-            && (search_focused || has_query);
-        let vis_changed = {
+        let blocked = has_pending_approval || ctx.modal_open.get();
+        let show_search =
+            active_view == NavView::Home && !blocked && (search_focused || has_query);
+        let show_act =
+            active_view == NavView::Activity && !blocked && (act_focused || has_act_query);
+        let show_drop =
+            active_view == NavView::Drop && !blocked && (drop_focused || has_drop_text);
+        let show_sms = active_view == NavView::Phone
+            && phone_sub_tab == PhoneSubTab::Messages
+            && phone_connected
+            && phone_has_thread
+            && !sms_perm_missing
+            && !blocked
+            && (sms_focused || has_sms_text);
+
+        let (s_vis_ch, a_vis_ch, d_vis_ch, p_vis_ch) = {
             let mut st = ctx.state.borrow_mut();
-            let changed = st.last_search_visible != Some(show_search);
-            if changed {
+            let sv = st.last_search_visible != Some(show_search);
+            if sv {
                 st.last_search_visible = Some(show_search);
             }
-            changed
+            let av = st.last_activity_search_visible != Some(show_act);
+            if av {
+                st.last_activity_search_visible = Some(show_act);
+            }
+            let dv = st.last_drop_input_visible != Some(show_drop);
+            if dv {
+                st.last_drop_input_visible = Some(show_drop);
+            }
+            let pv = st.last_phone_sms_visible != Some(show_sms);
+            if pv {
+                st.last_phone_sms_visible = Some(show_sms);
+            }
+            (sv, av, dv, pv)
         };
-        if vis_changed {
+        if s_vis_ch {
             let _ = ShowWindow(ctx.edit_search, if show_search { SW_SHOW } else { SW_HIDE });
         }
+        if a_vis_ch {
+            let _ = ShowWindow(
+                ctx.edit_activity_search,
+                if show_act { SW_SHOW } else { SW_HIDE },
+            );
+        }
+        if d_vis_ch {
+            let _ = ShowWindow(
+                ctx.edit_drop_input,
+                if show_drop { SW_SHOW } else { SW_HIDE },
+            );
+        }
+        if p_vis_ch {
+            let _ = ShowWindow(
+                ctx.edit_phone_sms,
+                if show_sms { SW_SHOW } else { SW_HIDE },
+            );
+        }
 
-        if !show_search && search_focused {
-            ctx.state.borrow_mut().search_focused = false;
+        if (!show_search && search_focused)
+            || (!show_act && act_focused)
+            || (!show_drop && drop_focused)
+            || (!show_sms && sms_focused)
+        {
+            let mut st = ctx.state.borrow_mut();
+            if !show_search {
+                st.search_focused = false;
+            }
+            if !show_act {
+                st.activity_search_focused = false;
+            }
+            if !show_drop {
+                st.drop_input_focused = false;
+            }
+            if !show_sms {
+                st.phone_sms_input_focused = false;
+            }
+            drop(st);
             let _ = SetFocus(hwnd);
         }
+    }
+
+    unsafe fn focus_activity_search_edit(hwnd: HWND, ctx: &DashboardContext) {
+        ctx.state.borrow_mut().activity_search_focused = true;
+        sync_dashboard_edit_visibility(hwnd, ctx);
+        let _ = SetFocus(ctx.edit_activity_search);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+
+    unsafe fn focus_drop_input_edit(hwnd: HWND, ctx: &DashboardContext) {
+        ctx.state.borrow_mut().drop_input_focused = true;
+        sync_dashboard_edit_visibility(hwnd, ctx);
+        let _ = SetFocus(ctx.edit_drop_input);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+
+    unsafe fn focus_phone_sms_edit(hwnd: HWND, ctx: &DashboardContext) {
+        ctx.state.borrow_mut().phone_sms_input_focused = true;
+        sync_dashboard_edit_visibility(hwnd, ctx);
+        let _ = SetFocus(ctx.edit_phone_sms);
+        let _ = InvalidateRect(hwnd, None, false);
     }
 
     unsafe fn is_window_visible_and_active(hwnd: HWND) -> bool {
@@ -9119,9 +11076,15 @@ mod platform {
     }
 
     fn sync_kvm_controller(hwnd: HWND, ctx: &DashboardContext) {
-        let (edge, target_id) = {
+        let (edge, target_id, edge_res_ms, arrival_guard_ms, jump_hotkey_enabled) = {
             let st = ctx.state.borrow();
-            (st.settings.kvm_edge, st.settings.kvm_target_velox_id.clone())
+            (
+                st.settings.kvm_edge,
+                st.settings.kvm_target_velox_id.clone(),
+                st.settings.kvm_edge_resistance_ms,
+                st.settings.kvm_arrival_guard_ms,
+                st.settings.kvm_jump_hotkey_enabled,
+            )
         };
 
         if edge == KvmEdge::Off {
@@ -9151,7 +11114,13 @@ mod platform {
             return;
         };
 
-        let desired_key = (edge, friend.velox_id.clone());
+        let desired_key = (
+            edge,
+            friend.velox_id.clone(),
+            edge_res_ms,
+            arrival_guard_ms,
+            jump_hotkey_enabled,
+        );
         if ctx.kvm_active_key.borrow().as_ref() == Some(&desired_key)
             && ctx.kvm_controller.borrow().is_some()
         {
@@ -9170,7 +11139,12 @@ mod platform {
             edge,
             target_friend: friend,
         };
-        match crate::kvm::EdgeKvmController::start(cfg, move |msg, is_err| {
+        let tuning = crate::kvm::KvmTuningConfig {
+            edge_resistance_ms: edge_res_ms,
+            arrival_guard_ms,
+            jump_hotkey_enabled,
+        };
+        match crate::kvm::EdgeKvmController::start_with_tuning(cfg, tuning, move |msg, is_err| {
             if let Ok(mut s) = status_slot.lock() {
                 *s = msg.clone();
             }
@@ -9202,6 +11176,68 @@ mod platform {
             QuickCommandAction::OpenQr => {
                 handle_dashboard_hit(hwnd, ctx, DashboardHit::ClearSearch);
                 handle_dashboard_hit(hwnd, ctx, DashboardHit::OpenQrModal);
+            }
+            QuickCommandAction::OpenActivity => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::ClearSearch);
+                set_active_view(hwnd, ctx, NavView::Activity);
+            }
+            QuickCommandAction::OpenDrop => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::ClearSearch);
+                set_active_view(hwnd, ctx, NavView::Drop);
+                focus_drop_input_edit(hwnd, ctx);
+            }
+            QuickCommandAction::StartQrShareFile => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::ClearSearch);
+                set_active_view(hwnd, ctx, NavView::Share);
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::QrSharePickFile);
+            }
+            QuickCommandAction::CycleThemeMode => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::ClearSearch);
+                let next_theme = match ctx.state.borrow().settings.ui_theme_mode {
+                    UiThemeMode::Dark => UiThemeMode::Light,
+                    UiThemeMode::Light => UiThemeMode::System,
+                    UiThemeMode::System => UiThemeMode::Dark,
+                };
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::SettingUiTheme(next_theme));
+                let lbl = match next_theme {
+                    UiThemeMode::Dark => tr("Tema: Scuro"),
+                    UiThemeMode::Light => tr("Tema: Chiaro"),
+                    UiThemeMode::System => tr("Tema: Sistema"),
+                };
+                set_home_feedback(ctx, lbl.to_owned(), false);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            QuickCommandAction::ToggleStyleMode => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::ClearSearch);
+                let next_style = match ctx.state.borrow().settings.ui_style_mode {
+                    UiStyleMode::Glass => UiStyleMode::Simple,
+                    UiStyleMode::Simple => UiStyleMode::Glass,
+                };
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::SettingUiStyle(next_style));
+                let lbl = match next_style {
+                    UiStyleMode::Glass => tr("Stile: Glass"),
+                    UiStyleMode::Simple => tr("Stile: Simple"),
+                };
+                set_home_feedback(ctx, lbl.to_owned(), false);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            QuickCommandAction::ConnectDeviceByPrefix(prefix) => {
+                let top_idx = {
+                    let st = ctx.state.borrow();
+                    let (cards, _) = build_home_cards_and_guests_vm(&st.combo_items, &prefix);
+                    select_top_search_card_index(&cards)
+                };
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::ClearSearch);
+                if let Some(card_idx) = top_idx {
+                    handle_dashboard_hit(hwnd, ctx, DashboardHit::CardConnect(card_idx));
+                } else {
+                    set_home_feedback(
+                        ctx,
+                        tr("Nessun dispositivo trovato per questa ricerca.").to_owned(),
+                        true,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
             QuickCommandAction::ToggleAccepting => {
                 handle_dashboard_hit(hwnd, ctx, DashboardHit::ClearSearch);
@@ -9361,7 +11397,14 @@ mod platform {
     }
 
     fn clamp_dashboard_scrolls(ctx: &DashboardContext) {
-        let has_active_session = current_active_client_name(ctx).is_some();
+        let active_client_name = current_active_client_name(ctx);
+        let has_active_session = active_client_name.is_some();
+        let has_now_playing = has_active_session
+            && ctx
+                .last_published_now_playing
+                .lock()
+                .ok()
+                .is_some_and(|g| g.0.is_some());
         let mut st = ctx.state.borrow_mut();
         let (cards, guests) = build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
         let own_tag = st
@@ -9393,6 +11436,8 @@ mod platform {
             canvas_w: st.canvas_w,
             canvas_h: st.canvas_h,
             has_active_session,
+            has_phone_controls: has_active_phone_controls(&st, active_client_name.as_deref()),
+            has_now_playing,
             has_universal_cta: has_universal,
             pending_friend_count: st.pending_cloud_requests.len(),
             cloud_search_count: cloud_count,
@@ -9422,6 +11467,63 @@ mod platform {
             st.canvas_h,
         );
         st.notifications_scroll_y = st.notifications_scroll_y.clamp(0.0, max_notif);
+
+        let activity_feed = build_unified_activity_feed(&st);
+        let activity_filtered_len = activity_feed
+            .filter(st.activity_filter.to_kind(), &st.activity_query)
+            .len();
+        let max_act = compute_activity_max_scroll(activity_filtered_len, st.canvas_w, st.canvas_h);
+        st.activity_scroll_y = st.activity_scroll_y.clamp(0.0, max_act);
+
+        let max_drop = compute_drop_max_scroll(st.drop_store.len(), st.canvas_w, st.canvas_h);
+        st.drop_scroll_y = st.drop_scroll_y.clamp(0.0, max_drop);
+
+        let qr_share_active = st
+            .active_qr_share
+            .as_ref()
+            .is_some_and(|h| h.session.is_active());
+        let web_portal_active = st.active_web_portal.is_some();
+        let max_share = compute_share_max_scroll(
+            qr_share_active,
+            web_portal_active,
+            st.canvas_w,
+            st.canvas_h,
+        );
+        st.share_scroll_y = st.share_scroll_y.clamp(0.0, max_share);
+
+        let (photo_cnt, contact_cnt, thread_cnt, msg_cnt) = if let Some(ref pd) = st.phone_data_state
+        {
+            let m_cnt = st
+                .phone_selected_thread_id
+                .as_deref()
+                .and_then(|id| pd.sms_threads.iter().find(|t| t.thread_id == id))
+                .or_else(|| pd.sms_threads.first())
+                .map(|t| t.messages.len())
+                .unwrap_or(0);
+            (
+                pd.photos.len(),
+                pd.contacts.len(),
+                pd.sms_threads.len(),
+                m_cnt,
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
+        st.phone_photos_scroll_y = st
+            .phone_photos_scroll_y
+            .clamp(0.0, compute_phone_photos_max_scroll(photo_cnt, st.canvas_w, st.canvas_h));
+        st.phone_contacts_scroll_y = st.phone_contacts_scroll_y.clamp(
+            0.0,
+            compute_phone_contacts_max_scroll(contact_cnt, st.canvas_w, st.canvas_h),
+        );
+        st.phone_sms_threads_scroll_y = st.phone_sms_threads_scroll_y.clamp(
+            0.0,
+            compute_phone_sms_threads_max_scroll(thread_cnt, st.canvas_w, st.canvas_h),
+        );
+        st.phone_sms_messages_scroll_y = st.phone_sms_messages_scroll_y.clamp(
+            0.0,
+            compute_phone_sms_messages_max_scroll(msg_cnt, st.canvas_w, st.canvas_h),
+        );
     }
 
     unsafe fn refresh_share_qr_state(ctx: &DashboardContext) {
@@ -9475,6 +11577,66 @@ mod platform {
             }
         } else if view == NavView::Share {
             refresh_share_qr_state(ctx);
+            clamp_dashboard_scrolls(ctx);
+        } else if view == NavView::Phone {
+            let (active_count, _) = current_active_clients(ctx);
+            let _ = sync_phone_data_ipc(ctx, active_count, true);
+            let active_name = current_active_client_name(ctx);
+            let phone_connected = {
+                let st = ctx.state.borrow();
+                has_active_phone_controls(&st, active_name.as_deref())
+            };
+            if phone_connected {
+                let initial_req = {
+                    let st = ctx.state.borrow();
+                    let pd = st.phone_data_state.as_ref();
+                    match st.phone_sub_tab {
+                        PhoneSubTab::Photos
+                            if pd.is_none_or(|d| d.photos.is_empty() && !d.photos_permission_missing) =>
+                        {
+                            Some(AetherPhoneDataPayload::RequestPhotoList {
+                                album: None,
+                                offset: 0,
+                                limit: 24,
+                            })
+                        }
+                        PhoneSubTab::Messages
+                            if pd.is_none_or(|d| {
+                                d.sms_threads.is_empty() && !d.sms_permission_missing
+                            }) =>
+                        {
+                            Some(AetherPhoneDataPayload::RequestSmsThreads { limit: 20 })
+                        }
+                        PhoneSubTab::Contacts
+                            if pd.is_none_or(|d| {
+                                d.contacts.is_empty() && !d.contacts_permission_missing
+                            }) =>
+                        {
+                            Some(AetherPhoneDataPayload::RequestContacts {
+                                query: String::new(),
+                                limit: 50,
+                            })
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(payload) = initial_req {
+                    let _ = send_phone_data_req_from_ui(ctx, payload);
+                }
+            }
+            clamp_dashboard_scrolls(ctx);
+        } else if view == NavView::Activity {
+            let (active_count, _) = current_active_clients(ctx);
+            if active_count > 0 {
+                let _ = merge_clipboard_history_from_ipc(ctx, true);
+                let _ = sync_aether_inboxes_session_lifecycle(ctx, active_count, true, true);
+            }
+            let _ = sync_drop_inbox_from_ipc(ctx, true);
+            clamp_dashboard_scrolls(ctx);
+        } else if view == NavView::Drop {
+            ctx.state.borrow_mut().unread_drop_count = 0;
+            let _ = sync_drop_inbox_from_ipc(ctx, true);
+            clamp_dashboard_scrolls(ctx);
         } else if view == NavView::Clipboard {
             let (active_count, _) = current_active_clients(ctx);
             if active_count > 0 {
@@ -9822,25 +11984,319 @@ mod platform {
                     BridgedNotificationVm {
                         index: idx,
                         notification_id: notif.notification_id.clone(),
-                        app_name,
+                        app_name: app_name.clone(),
                         source_device,
                         title,
                         body: body_clean,
                         time_label: format_relative_clipboard_time(ts_secs, now_unix),
+                        is_app_muted: st.settings.is_notification_app_muted(&app_name),
                     }
                 })
                 .collect();
+
+            let now_playing: Option<NowPlayingVm> = if active_client_name.is_some() {
+                ctx.last_published_now_playing
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.0.clone())
+                    .map(|np| NowPlayingVm {
+                        title: if np.title.trim().is_empty() {
+                            tr("In riproduzione").to_owned()
+                        } else {
+                            sanitize_single_line_ui_text(&np.title, 72)
+                        },
+                        artist: sanitize_single_line_ui_text(&np.artist, 48),
+                        is_playing: np.is_playing,
+                    })
+            } else {
+                None
+            };
+
+            let active_device_icon = active_client_name
+                .as_deref()
+                .and_then(|active| {
+                    cards
+                        .iter()
+                        .find(|c| peer_name_matches_active(active, &c.title))
+                        .map(|c| c.icon)
+                })
+                .unwrap_or(DeviceIconKind::AndroidPhone);
+
+            let phone_quick_state: Option<PhoneQuickStateVm> =
+                if has_active_phone_controls(&st, active_client_name.as_deref()) {
+                if let Some(ref ps) = st.phone_state {
+                    let storage_label = ps
+                        .storage_used_gb
+                        .zip(ps.storage_total_gb)
+                        .filter(|(_, tot)| *tot > 0)
+                        .map(|(used, tot)| format!("{used}/{tot} GB"));
+                    Some(PhoneQuickStateVm {
+                        ringing: st.phone_ringing_local,
+                        dnd_enabled: ps.dnd_enabled,
+                        torch_on: ps.torch_on,
+                        ringer_mode: ps.ringer_mode,
+                        storage_label,
+                        call_active: ps.call_state != AetherCallState::Idle,
+                    })
+                } else {
+                    Some(PhoneQuickStateVm {
+                        ringing: st.phone_ringing_local,
+                        dnd_enabled: false,
+                        torch_on: false,
+                        ringer_mode: AetherRingerMode::Normal,
+                        storage_label: None,
+                        call_active: false,
+                    })
+                }
+            } else {
+                None
+            };
+
+            let theme = resolve_current_theme(&st.settings, st.system_is_light);
+
+            let activity_feed = build_unified_activity_feed(&st);
+            let activity_items: Vec<ActivityItemVm> = activity_feed
+                .filter(st.activity_filter.to_kind(), &st.activity_query)
+                .into_iter()
+                .enumerate()
+                .map(|(idx, item)| ActivityItemVm {
+                    index: idx,
+                    kind: item.kind,
+                    title: item.title.clone(),
+                    subtitle: item.subtitle.clone(),
+                    source_device: item.source_device.clone(),
+                    time_label: format_relative_clipboard_time(item.timestamp_unix, now_unix),
+                    has_copy: item.copy_payload.is_some(),
+                })
+                .collect();
+
+            let drop_entries: Vec<DropMessageVm> = st
+                .drop_store
+                .entries_newest_first()
+                .iter()
+                .enumerate()
+                .map(|(idx, entry)| DropMessageVm {
+                    index: idx,
+                    sender_device: entry.sender_device.clone(),
+                    target_label: entry.target_device.clone(),
+                    kind: entry.kind,
+                    text: entry.text.clone(),
+                    file_name: entry.file_name.clone(),
+                    file_size_label: entry.file_size.map(format_human_bytes_short),
+                    time_label: format_relative_clipboard_time(entry.timestamp_unix, now_unix),
+                    from_self: entry.from_self,
+                    is_safe_url: entry.kind == AetherDropKind::Link
+                        && validate_safe_http_url(&entry.text).is_ok(),
+                })
+                .collect();
+
+            let qr_share = if let Some(ref handle) = st.active_qr_share {
+                if handle.session.is_active() {
+                    let rem_secs = handle.session.remaining_secs();
+                    let rem_mins = rem_secs.div_ceil(60).max(1);
+                    let dl_count = handle.session.download_count();
+                    let status_label = pick(
+                        format!(
+                            "Scade tra {rem_mins}m · {dl_count}/{} download",
+                            handle.session.max_downloads
+                        ),
+                        format!(
+                            "Expires in {rem_mins}m · {dl_count}/{} downloads",
+                            handle.session.max_downloads
+                        ),
+                    );
+                    QrShareSessionVm {
+                        active: true,
+                        title: handle.title.clone(),
+                        url: handle.session.url.clone(),
+                        qr_code: Some(handle.session.qr_code.clone()),
+                        status_label,
+                        is_file: handle.is_file,
+                    }
+                } else {
+                    QrShareSessionVm::default()
+                }
+            } else {
+                QrShareSessionVm::default()
+            };
+
+            let web_portal = if let Some(ref wp) = st.active_web_portal {
+                WebPortalSessionVm {
+                    active: true,
+                    starting: false,
+                    base_url: wp.base_url(),
+                    pair_code_display: format_web_portal_code(wp.pair_code()),
+                    qr_code: Some(wp.qr_code().clone()),
+                    connected_clients: wp.connected_clients(),
+                    status_label: tr(
+                        "Inquadra il QR o apri l'indirizzo dal browser su iPhone, Mac o Linux.",
+                    )
+                    .to_owned(),
+                    error: None,
+                }
+            } else {
+                WebPortalSessionVm {
+                    active: false,
+                    starting: ctx.web_portal_start_in_flight.load(Ordering::Acquire),
+                    error: st.web_portal_error.clone(),
+                    ..WebPortalSessionVm::default()
+                }
+            };
+
+            let thumbs_dir = ctx.config.config_dir.join(PHONE_THUMBS_DIRNAME);
+            let now_secs_vm = now_unix_secs_u64();
+            let phone_connected = has_active_phone_controls(&st, active_client_name.as_deref());
+            let phone_device_name = if phone_connected {
+                st.phone_data_state
+                    .as_ref()
+                    .map(|d| d.device_name.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| active_client_name.clone())
+                    .unwrap_or_else(|| tr("Telefono").to_owned())
+            } else {
+                tr("Telefono").to_owned()
+            };
+            let phone = if let Some(ref pd) = st.phone_data_state {
+                let photos = pd
+                    .photos
+                    .iter()
+                    .map(|item| {
+                        let size_label = if item.size_bytes >= 1024 * 1024 {
+                            format!("{:.1} MB", (item.size_bytes as f64) / (1024.0 * 1024.0))
+                        } else if item.size_bytes >= 1024 {
+                            format!("{} KB", item.size_bytes / 1024)
+                        } else {
+                            format!("{} B", item.size_bytes)
+                        };
+                        let thumb_path = item.thumb_file.as_deref().map(|f| thumbs_dir.join(f));
+                        let saved = pd.saved_photo_ids.iter().any(|id| id == &item.photo_id);
+                        PhonePhotoTileVm {
+                            photo_id: item.photo_id.clone(),
+                            file_name: item.file_name.clone(),
+                            album: item.album.clone(),
+                            size_label,
+                            thumb_path,
+                            saved,
+                        }
+                    })
+                    .collect();
+                let sms_threads = pd
+                    .sms_threads
+                    .iter()
+                    .map(|th| {
+                        let display_name = th
+                            .contact_name
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| th.address.clone());
+                        let messages = th
+                            .messages
+                            .iter()
+                            .map(|m| PhoneSmsMessageVm {
+                                id: m.id.clone(),
+                                body: m.body.clone(),
+                                incoming: m.incoming,
+                                time_label: format_relative_clipboard_time(
+                                    m.timestamp_unix,
+                                    now_secs_vm,
+                                ),
+                            })
+                            .collect();
+                        PhoneSmsThreadVm {
+                            thread_id: th.thread_id.clone(),
+                            address: th.address.clone(),
+                            display_name,
+                            snippet: th.snippet.clone(),
+                            unread_count: th.unread_count,
+                            time_label: format_relative_clipboard_time(
+                                th.timestamp_unix,
+                                now_secs_vm,
+                            ),
+                            messages,
+                        }
+                    })
+                    .collect();
+                let contacts = pd
+                    .contacts
+                    .iter()
+                    .map(|ct| PhoneContactVm {
+                        contact_id: ct.contact_id.clone(),
+                        display_name: if ct.display_name.trim().is_empty() {
+                            ct.phone_number.clone()
+                        } else {
+                            ct.display_name.clone()
+                        },
+                        phone_number: ct.phone_number.clone(),
+                    })
+                    .collect();
+                PhoneStageVm {
+                    connected: phone_connected,
+                    device_name: phone_device_name,
+                    sub_tab: st.phone_sub_tab,
+                    photos,
+                    photos_total_count: pd.photos_total_count,
+                    photos_permission_missing: pd.photos_permission_missing,
+                    backup_in_progress: st.phone_backup_active_id.is_some()
+                        || !st.phone_backup_queue.is_empty(),
+                    sms_threads,
+                    sms_permission_missing: pd.sms_permission_missing,
+                    selected_thread_id: st.phone_selected_thread_id.clone(),
+                    sms_composer_text: st.phone_sms_input_text.clone(),
+                    sms_composer_focused: st.phone_sms_input_focused,
+                    contacts,
+                    contacts_permission_missing: pd.contacts_permission_missing,
+                    photos_scroll_y: st.phone_photos_scroll_y,
+                    sms_threads_scroll_y: st.phone_sms_threads_scroll_y,
+                    sms_messages_scroll_y: st.phone_sms_messages_scroll_y,
+                    contacts_scroll_y: st.phone_contacts_scroll_y,
+                    feedback: st.phone_feedback.clone(),
+                    feedback_is_err: st.phone_feedback_is_err,
+                }
+            } else {
+                PhoneStageVm {
+                    connected: phone_connected,
+                    device_name: phone_device_name,
+                    sub_tab: st.phone_sub_tab,
+                    sms_composer_text: st.phone_sms_input_text.clone(),
+                    sms_composer_focused: st.phone_sms_input_focused,
+                    feedback: st.phone_feedback.clone(),
+                    feedback_is_err: st.phone_feedback_is_err,
+                    ..PhoneStageVm::default()
+                }
+            };
 
             DashboardRenderVm {
                 canvas_w,
                 canvas_h,
                 is_maximized,
+                theme,
                 active_view: st.active_view,
+                portable_mode: is_portable_mode(),
                 version_tag: APP_VERSION_TAG.to_owned(),
                 device_name: live.device_name.clone(),
                 accepting_connections: live.host_accepting_connections,
                 active_client_name,
                 active_session_rtt_ms: live.active_client_rtt_ms.map(u32::from),
+                active_device_battery_pct: st
+                    .phone_state
+                    .as_ref()
+                    .and_then(|p| p.battery_pct)
+                    .or(live.active_client_battery_pct),
+                active_device_charging: st
+                    .phone_state
+                    .as_ref()
+                    .map(|p| p.charging)
+                    .unwrap_or(live.active_client_charging),
+                active_device_network_badge: st
+                    .phone_state
+                    .as_ref()
+                    .and_then(|p| p.network_label.clone())
+                    .or_else(|| live.active_client_network_kind.clone()),
+                active_device_icon,
+                phone_quick_state,
+                now_playing,
+                drag_hover_card_index: st.drag_hover_card_index,
+                unread_drop_count: st.unread_drop_count,
                 search_query: st.search_query.clone(),
                 search_focused: st.search_focused,
                 universal_connect_cta,
@@ -9853,6 +12309,10 @@ mod platform {
                 qr_access_code,
                 qr_feedback: st.qr_feedback.clone(),
                 qr_feedback_is_err: st.qr_feedback_is_err,
+                qr_share,
+                web_portal,
+                phone,
+                share_scroll_y: st.share_scroll_y,
                 pending_approval,
                 header_update_label,
                 header_update_clickable,
@@ -9867,6 +12327,13 @@ mod platform {
                 grid_scroll_y: st.grid_scroll_y,
                 home_feedback: home_fb,
                 home_feedback_is_err: home_fb_err,
+                activity_filter: st.activity_filter,
+                activity_query: st.activity_query.clone(),
+                activity_search_focused: st.activity_search_focused,
+                activity_items,
+                activity_scroll_y: st.activity_scroll_y,
+                activity_feedback: st.activity_feedback.clone(),
+                activity_feedback_is_err: st.activity_feedback_is_err,
                 clipboard_sub_tab: st.clipboard_sub_tab,
                 clipboard_entries,
                 rezume_items,
@@ -9875,11 +12342,18 @@ mod platform {
                 notifications_scroll_y: st.notifications_scroll_y,
                 clipboard_feedback: st.clipboard_feedback.clone(),
                 clipboard_feedback_is_err: st.clipboard_feedback_is_err,
+                drop_entries,
+                drop_input_text: st.drop_input_text.clone(),
+                drop_input_focused: st.drop_input_focused,
+                drop_scroll_y: st.drop_scroll_y,
+                drop_feedback: st.drop_feedback.clone(),
+                drop_feedback_is_err: st.drop_feedback_is_err,
                 show_advanced_settings: st.show_advanced_settings,
                 settings_scroll_y: st.settings_scroll_y,
                 selected_quality: st.selected_quality,
                 selected_codec: st.selected_codec,
                 settings: st.settings.clone(),
+                explorer_context_menu_installed: st.explorer_context_menu_installed,
                 settings_feedback: st.settings_feedback.clone(),
                 settings_feedback_is_err: st.settings_feedback_is_err,
                 user_tag_display,
@@ -11183,6 +13657,7 @@ mod platform {
                             } else {
                                 live.port
                             },
+                            mac: discover_primary_lan_mac(),
                         };
                         let ct = encrypt_friend_response_payload(
                             &req.from_inbox_pubkey,
@@ -11455,15 +13930,32 @@ mod platform {
         }
     }
 
+    unsafe fn invalidate_visible_dashboard_edits(ctx: &DashboardContext) {
+        for edit in [
+            ctx.edit_search,
+            ctx.edit_activity_search,
+            ctx.edit_drop_input,
+            ctx.edit_phone_sms,
+        ] {
+            if !edit.0.is_null() && IsWindowVisible(edit).as_bool() {
+                let _ = InvalidateRect(edit, None, true);
+            }
+        }
+    }
+
     unsafe fn run_child_modal(
         hwnd: HWND,
         ctx: &DashboardContext,
         params: ModalDialogParams<'_>,
     ) -> Option<ModalOutcome> {
         let _guard = ModalOpenGuard::try_enter(&ctx.modal_open, &ctx.modal_open_atomic)?;
+        let theme = {
+            let st = ctx.state.borrow();
+            resolve_current_theme(&st.settings, st.system_is_light)
+        };
         sync_dashboard_edit_visibility(hwnd, ctx);
         ensure_ui_anim_timer(hwnd, ctx);
-        let outcome = run_modal_dialog(params);
+        let outcome = run_modal_dialog(params, theme);
         drop(_guard);
         sync_dashboard_edit_visibility(hwnd, ctx);
         ensure_ui_anim_timer(hwnd, ctx);
@@ -11890,6 +14382,793 @@ mod platform {
             DashboardHit::NavClipboard => {
                 set_active_view(hwnd, ctx, NavView::Clipboard);
             }
+            DashboardHit::SidebarActiveDevice => {
+                set_active_view(hwnd, ctx, NavView::Home);
+            }
+            DashboardHit::ActiveHeroSendFiles => {
+                let target_combo = current_active_client_name(ctx).and_then(|active_name| {
+                    let st = ctx.state.borrow();
+                    st.combo_items
+                        .iter()
+                        .find(|item| match item {
+                            ComboEntry::RemoteFriend { entry, .. } => {
+                                peer_name_matches_active(&active_name, &entry.name)
+                            }
+                            ComboEntry::DiscoveredPeer(p) => {
+                                peer_name_matches_active(&active_name, &p.name)
+                            }
+                            ComboEntry::TailscalePeer(p) => {
+                                peer_name_matches_active(&active_name, &p.name)
+                            }
+                            ComboEntry::LocalInvite { .. } => false,
+                        })
+                        .cloned()
+                });
+                if let Some(combo_snapshot) = target_combo {
+                    if !ctx.file_picker_in_flight.swap(true, Ordering::AcqRel) {
+                        let picker_flag = Arc::clone(&ctx.file_picker_in_flight);
+                        let picker_slot = Arc::clone(&ctx.card_picker_result);
+                        let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+                        let hwnd_raw = hwnd.0 as isize;
+                        let spawned = std::thread::Builder::new()
+                            .name("velox-hero-file-picker".to_owned())
+                            .spawn(move || {
+                                let picked =
+                                    velox_client_windows::file_dialog::pick_files_to_send(
+                                        HWND::default(),
+                                    );
+                                if !picked.is_empty() {
+                                    if let Ok(mut slot) = picker_slot.lock() {
+                                        *slot = Some((combo_snapshot, picked));
+                                    }
+                                    let _ = post_message_if_alive(
+                                        &hwnd_slot,
+                                        hwnd_raw,
+                                        WM_VELOX_CARD_FILES_PICKED,
+                                    );
+                                }
+                                picker_flag.store(false, Ordering::Release);
+                            });
+                        if spawned.is_err() {
+                            ctx.file_picker_in_flight.store(false, Ordering::Release);
+                        }
+                    }
+                } else {
+                    set_home_feedback(
+                        ctx,
+                        tr("Nessun dispositivo connesso a questo PC.").to_owned(),
+                        true,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::ActiveHeroOpenDrop => {
+                set_active_view(hwnd, ctx, NavView::Drop);
+                focus_drop_input_edit(hwnd, ctx);
+            }
+            DashboardHit::PhoneQuickRing => {
+                let next_ring = {
+                    let mut st = ctx.state.borrow_mut();
+                    let next = !st.phone_ringing_local;
+                    st.phone_ringing_local = next;
+                    st.phone_ringing_since = next.then(Instant::now);
+                    next
+                };
+                if next_ring {
+                    dispatch_phone_quick_action(
+                        hwnd,
+                        ctx,
+                        AetherPhoneAction::RingPhone,
+                        tr("Squillo inviato al telefono").to_owned(),
+                    );
+                } else {
+                    dispatch_phone_quick_action(
+                        hwnd,
+                        ctx,
+                        AetherPhoneAction::StopRing,
+                        tr("Squillo interrotto").to_owned(),
+                    );
+                }
+            }
+            DashboardHit::PhoneQuickDnd => {
+                let next_dnd = {
+                    let mut st = ctx.state.borrow_mut();
+                    let next = !st.phone_state.as_ref().is_some_and(|p| p.dnd_enabled);
+                    if let Some(ref mut ps) = st.phone_state {
+                        ps.dnd_enabled = next;
+                    }
+                    next
+                };
+                dispatch_phone_quick_action(
+                    hwnd,
+                    ctx,
+                    AetherPhoneAction::SetDnd { enabled: next_dnd },
+                    if next_dnd {
+                        tr("Non disturbare attivato sul telefono").to_owned()
+                    } else {
+                        tr("Non disturbare disattivato sul telefono").to_owned()
+                    },
+                );
+            }
+            DashboardHit::PhoneQuickTorch => {
+                let next_torch = {
+                    let mut st = ctx.state.borrow_mut();
+                    let next = !st.phone_state.as_ref().is_some_and(|p| p.torch_on);
+                    if let Some(ref mut ps) = st.phone_state {
+                        ps.torch_on = next;
+                    }
+                    next
+                };
+                dispatch_phone_quick_action(
+                    hwnd,
+                    ctx,
+                    AetherPhoneAction::SetTorch {
+                        enabled: next_torch,
+                    },
+                    if next_torch {
+                        tr("Torcia accesa sul telefono").to_owned()
+                    } else {
+                        tr("Torcia spenta sul telefono").to_owned()
+                    },
+                );
+            }
+            DashboardHit::PhoneQuickRingerCycle => {
+                let next_mode = {
+                    let mut st = ctx.state.borrow_mut();
+                    let cur = st
+                        .phone_state
+                        .as_ref()
+                        .map(|p| p.ringer_mode)
+                        .unwrap_or(AetherRingerMode::Normal);
+                    let next = match cur {
+                        AetherRingerMode::Normal => AetherRingerMode::Vibrate,
+                        AetherRingerMode::Vibrate => AetherRingerMode::Silent,
+                        AetherRingerMode::Silent => AetherRingerMode::Normal,
+                    };
+                    if let Some(ref mut ps) = st.phone_state {
+                        ps.ringer_mode = next;
+                    }
+                    next
+                };
+                let msg = match next_mode {
+                    AetherRingerMode::Normal => tr("Suoneria telefono: Normale"),
+                    AetherRingerMode::Vibrate => tr("Suoneria telefono: Vibrazione"),
+                    AetherRingerMode::Silent => tr("Suoneria telefono: Silenzioso"),
+                };
+                dispatch_phone_quick_action(
+                    hwnd,
+                    ctx,
+                    AetherPhoneAction::SetRingerMode { mode: next_mode },
+                    msg.to_owned(),
+                );
+            }
+            DashboardHit::MediaPrev => {
+                let _ = crate::inject_remote_media_action(RemoteMediaAction::PrevTrack);
+            }
+            DashboardHit::MediaPlayPause => {
+                let _ = crate::inject_remote_media_action(RemoteMediaAction::PlayPause);
+            }
+            DashboardHit::MediaNext => {
+                let _ = crate::inject_remote_media_action(RemoteMediaAction::NextTrack);
+            }
+            DashboardHit::ActivityFilterSelect(filter) => {
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.activity_filter = filter;
+                    st.activity_scroll_y = 0.0;
+                }
+                clamp_dashboard_scrolls(ctx);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::ActivityFocusSearch => {
+                focus_activity_search_edit(hwnd, ctx);
+            }
+            DashboardHit::ActivityClearSearch => {
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.suppress_activity_search_change = true;
+                    st.activity_query.clear();
+                    st.activity_scroll_y = 0.0;
+                }
+                set_window_text(ctx.edit_activity_search, "");
+                ctx.state.borrow_mut().suppress_activity_search_change = false;
+                clamp_dashboard_scrolls(ctx);
+                sync_dashboard_edit_visibility(hwnd, ctx);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::ActivityCopyItem(idx) => {
+                let payload_opt = {
+                    let st = ctx.state.borrow();
+                    let feed = build_unified_activity_feed(&st);
+                    feed.filter(st.activity_filter.to_kind(), &st.activity_query)
+                        .get(idx)
+                        .and_then(|item| item.copy_payload.clone())
+                };
+                if let Some(payload) = payload_opt {
+                    let ok = write_local_clipboard_text_safe(&payload);
+                    let mut st = ctx.state.borrow_mut();
+                    if ok {
+                        st.last_self_copied_clip =
+                            Some((payload, Instant::now() + Duration::from_secs(2)));
+                    }
+                    st.activity_feedback = if ok {
+                        tr("Copiato negli appunti").to_owned()
+                    } else {
+                        tr("Errore copia negli appunti.").to_owned()
+                    };
+                    st.activity_feedback_is_err = !ok;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::DropFocusInput => {
+                focus_drop_input_edit(hwnd, ctx);
+            }
+            DashboardHit::DropAttachFile => {
+                if !ctx.file_picker_in_flight.swap(true, Ordering::AcqRel) {
+                    let picker_flag = Arc::clone(&ctx.file_picker_in_flight);
+                    let picker_slot = Arc::clone(&ctx.drop_picker_result);
+                    let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+                    let hwnd_raw = hwnd.0 as isize;
+                    let spawned = std::thread::Builder::new()
+                        .name("velox-drop-file-picker".to_owned())
+                        .spawn(move || {
+                            let picked =
+                                velox_client_windows::file_dialog::pick_files_to_send(
+                                    HWND::default(),
+                                );
+                            if !picked.is_empty() {
+                                if let Ok(mut slot) = picker_slot.lock() {
+                                    *slot = Some(picked);
+                                }
+                                let _ = post_message_if_alive(
+                                    &hwnd_slot,
+                                    hwnd_raw,
+                                    WM_VELOX_DROP_FILES_PICKED,
+                                );
+                            }
+                            picker_flag.store(false, Ordering::Release);
+                        });
+                    if spawned.is_err() {
+                        ctx.file_picker_in_flight.store(false, Ordering::Release);
+                    }
+                }
+            }
+            DashboardHit::DropSend => {
+                let raw_text = read_window_text(ctx.edit_drop_input);
+                let trimmed = raw_text.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let (kind, clean_text) = if let Ok(safe_url) = validate_safe_http_url(trimmed) {
+                    (AetherDropKind::Link, safe_url)
+                } else {
+                    (AetherDropKind::Text, raw_text)
+                };
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.suppress_drop_input_change = true;
+                    st.drop_input_text.clear();
+                }
+                set_window_text(ctx.edit_drop_input, "");
+                ctx.state.borrow_mut().suppress_drop_input_change = false;
+                send_drop_message_from_ui(hwnd, ctx, kind, clean_text, None, None);
+                sync_dashboard_edit_visibility(hwnd, ctx);
+            }
+            DashboardHit::DropCopyEntry(idx) => {
+                let text_opt = {
+                    let st = ctx.state.borrow();
+                    st.drop_store.entries_newest_first().get(idx).map(|e| {
+                        if !e.text.trim().is_empty() {
+                            e.text.clone()
+                        } else {
+                            e.file_name.clone().unwrap_or_default()
+                        }
+                    })
+                };
+                if let Some(txt) = text_opt.filter(|s| !s.is_empty()) {
+                    let ok = write_local_clipboard_text_safe(&txt);
+                    let mut st = ctx.state.borrow_mut();
+                    if ok {
+                        st.last_self_copied_clip =
+                            Some((txt, Instant::now() + Duration::from_secs(2)));
+                    }
+                    st.drop_feedback = if ok {
+                        tr("Copiato negli appunti").to_owned()
+                    } else {
+                        tr("Errore copia negli appunti.").to_owned()
+                    };
+                    st.drop_feedback_is_err = !ok;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::DropOpenLink(idx) => {
+                let url_opt = {
+                    let st = ctx.state.borrow();
+                    st.drop_store
+                        .entries_newest_first()
+                        .get(idx)
+                        .and_then(|e| validate_safe_http_url(&e.text).ok())
+                };
+                if let Some(safe_url) = url_opt {
+                    std::thread::spawn(move || {
+                        let _ = crate::execute_remote_open_url(&safe_url);
+                    });
+                    let mut st = ctx.state.borrow_mut();
+                    st.drop_feedback = tr("Link aperto nel browser").to_owned();
+                    st.drop_feedback_is_err = false;
+                } else {
+                    let mut st = ctx.state.borrow_mut();
+                    st.drop_feedback = tr("URL non valido o bloccato per sicurezza.").to_owned();
+                    st.drop_feedback_is_err = true;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::DropClearAll => {
+                let snapshot = {
+                    let mut st = ctx.state.borrow_mut();
+                    st.drop_store.clear();
+                    st.drop_scroll_y = 0.0;
+                    st.unread_drop_count = 0;
+                    st.drop_feedback = tr("Cronologia Drop svuotata").to_owned();
+                    st.drop_feedback_is_err = false;
+                    st.drop_store.clone()
+                };
+                save_persistent_drop_store(&ctx.config.config_dir, &snapshot);
+                ctx.state.borrow_mut().last_drop_history_stamp =
+                    file_mtime_stamp(&drop_history_primary_path(&ctx.config.config_dir));
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::QrSharePickFile => {
+                if !ctx.file_picker_in_flight.swap(true, Ordering::AcqRel) {
+                    let picker_flag = Arc::clone(&ctx.file_picker_in_flight);
+                    let picker_slot = Arc::clone(&ctx.qr_share_picker_result);
+                    let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+                    let hwnd_raw = hwnd.0 as isize;
+                    let spawned = std::thread::Builder::new()
+                        .name("velox-qr-share-picker".to_owned())
+                        .spawn(move || {
+                            let picked =
+                                velox_client_windows::file_dialog::pick_files_to_send(
+                                    HWND::default(),
+                                );
+                            if let Some(first) = picked.into_iter().next() {
+                                if let Ok(mut slot) = picker_slot.lock() {
+                                    *slot = Some(first);
+                                }
+                                let _ = post_message_if_alive(
+                                    &hwnd_slot,
+                                    hwnd_raw,
+                                    WM_VELOX_QR_SHARE_FILE_PICKED,
+                                );
+                            }
+                            picker_flag.store(false, Ordering::Release);
+                        });
+                    if spawned.is_err() {
+                        ctx.file_picker_in_flight.store(false, Ordering::Release);
+                    }
+                }
+            }
+            DashboardHit::QrShareClipboard => {
+                if let Some(text) = read_local_clipboard_text_safe() {
+                    if is_sensitive_velox_clipboard_text(&text) {
+                        let mut st = ctx.state.borrow_mut();
+                        st.qr_feedback =
+                            tr("Contenuto sensibile protetto: non condivisibile via QR.").to_owned();
+                        st.qr_feedback_is_err = true;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    } else {
+                        let title = tr("Appunti condivisi").to_owned();
+                        match QrSharePayload::text(&title, text) {
+                            Ok(payload) => {
+                                spawn_qr_share_session(hwnd, ctx, payload, title, false);
+                            }
+                            Err(err) => {
+                                let mut st = ctx.state.borrow_mut();
+                                st.qr_feedback = pick(
+                                    format!("Appunti non condivisibili: {err}"),
+                                    format!("Clipboard cannot be shared: {err}"),
+                                );
+                                st.qr_feedback_is_err = true;
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        }
+                    }
+                } else {
+                    let mut st = ctx.state.borrow_mut();
+                    st.qr_feedback = tr("Gli appunti sono vuoti o protetti.").to_owned();
+                    st.qr_feedback_is_err = true;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::QrShareCopyUrl => {
+                let url_opt = ctx
+                    .state
+                    .borrow()
+                    .active_qr_share
+                    .as_ref()
+                    .map(|h| h.session.url.clone());
+                if let Some(url) = url_opt {
+                    let ok = write_local_clipboard_text_safe(&url);
+                    let mut st = ctx.state.borrow_mut();
+                    st.qr_feedback = if ok {
+                        tr("Link QR copiato negli appunti!").to_owned()
+                    } else {
+                        tr("Errore copia negli appunti.").to_owned()
+                    };
+                    st.qr_feedback_is_err = !ok;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::QrShareStop => {
+                stop_active_qr_share(ctx);
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.qr_feedback = tr("Condivisione QR fermata.").to_owned();
+                    st.qr_feedback_is_err = false;
+                }
+                clamp_dashboard_scrolls(ctx);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::WebPortalToggle => {
+                let is_active = ctx.state.borrow().active_web_portal.is_some();
+                if is_active {
+                    stop_active_web_portal(ctx);
+                    {
+                        let mut st = ctx.state.borrow_mut();
+                        st.web_portal_error = None;
+                        st.web_portal_last_clients = 0;
+                        st.qr_feedback = tr("Velox Web fermato.").to_owned();
+                        st.qr_feedback_is_err = false;
+                    }
+                    clamp_dashboard_scrolls(ctx);
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else {
+                    spawn_web_portal_session(hwnd, ctx);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::WebPortalCopyLink => {
+                let url_opt = ctx
+                    .state
+                    .borrow()
+                    .active_web_portal
+                    .as_ref()
+                    .map(|wp| wp.pair_url());
+                if let Some(url) = url_opt {
+                    let ok = write_sensitive_clipboard_text_safe(&url);
+                    let mut st = ctx.state.borrow_mut();
+                    st.qr_feedback = if ok {
+                        tr("Link Velox Web copiato negli appunti").to_owned()
+                    } else {
+                        tr("Errore copia negli appunti.").to_owned()
+                    };
+                    st.qr_feedback_is_err = !ok;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::WebPortalCopyCode => {
+                let code_opt = ctx
+                    .state
+                    .borrow()
+                    .active_web_portal
+                    .as_ref()
+                    .map(|wp| wp.pair_code().to_owned());
+                if let Some(code) = code_opt {
+                    let ok = write_sensitive_clipboard_text_safe(&code);
+                    let mut st = ctx.state.borrow_mut();
+                    st.qr_feedback = if ok {
+                        tr("Codice Velox Web copiato negli appunti").to_owned()
+                    } else {
+                        tr("Errore copia negli appunti.").to_owned()
+                    };
+                    st.qr_feedback_is_err = !ok;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::PhoneSubTabSelect(tab) => {
+                let need_fetch = {
+                    let mut st = ctx.state.borrow_mut();
+                    st.phone_sub_tab = tab;
+                    st.hovered = None;
+                    st.pressed = None;
+                    let pd = st.phone_data_state.as_ref();
+                    match tab {
+                        PhoneSubTab::Photos => pd
+                            .is_none_or(|d| d.photos.is_empty() && !d.photos_permission_missing)
+                            .then_some(AetherPhoneDataPayload::RequestPhotoList {
+                                album: None,
+                                offset: 0,
+                                limit: 24,
+                            }),
+                        PhoneSubTab::Messages => pd
+                            .is_none_or(|d| d.sms_threads.is_empty() && !d.sms_permission_missing)
+                            .then_some(AetherPhoneDataPayload::RequestSmsThreads { limit: 20 }),
+                        PhoneSubTab::Contacts => pd
+                            .is_none_or(|d| d.contacts.is_empty() && !d.contacts_permission_missing)
+                            .then_some(AetherPhoneDataPayload::RequestContacts {
+                                query: String::new(),
+                                limit: 50,
+                            }),
+                    }
+                };
+                let phone_connected = {
+                    let active_name = current_active_client_name(ctx);
+                    let st = ctx.state.borrow();
+                    has_active_phone_controls(&st, active_name.as_deref())
+                };
+                if phone_connected {
+                    if let Some(payload) = need_fetch {
+                        let _ = send_phone_data_req_from_ui(ctx, payload);
+                    }
+                }
+                clamp_dashboard_scrolls(ctx);
+                sync_dashboard_edit_visibility(hwnd, ctx);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::PhoneRefresh => {
+                let phone_connected = {
+                    let active_name = current_active_client_name(ctx);
+                    let st = ctx.state.borrow();
+                    has_active_phone_controls(&st, active_name.as_deref())
+                };
+                if !phone_connected {
+                    set_active_view_feedback(
+                        ctx,
+                        tr("Nessun telefono collegato al momento.").to_owned(),
+                        true,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return;
+                }
+                let tab = ctx.state.borrow().phone_sub_tab;
+                if tab == PhoneSubTab::Photos {
+                    if let Ok(mut d2d) = ctx.d2d.try_borrow_mut() {
+                        if let Some(ref mut renderer) = *d2d {
+                            renderer.clear_photo_bitmap_cache();
+                        }
+                    }
+                }
+                let payload = match tab {
+                    PhoneSubTab::Photos => AetherPhoneDataPayload::RequestPhotoList {
+                        album: None,
+                        offset: 0,
+                        limit: 24,
+                    },
+                    PhoneSubTab::Messages => AetherPhoneDataPayload::RequestSmsThreads { limit: 20 },
+                    PhoneSubTab::Contacts => AetherPhoneDataPayload::RequestContacts {
+                        query: String::new(),
+                        limit: 50,
+                    },
+                };
+                match send_phone_data_req_from_ui(ctx, payload) {
+                    Ok(()) => set_active_view_feedback(
+                        ctx,
+                        tr("Aggiornamento dati telefono richiesto…").to_owned(),
+                        false,
+                    ),
+                    Err(err) => set_active_view_feedback(ctx, err, true),
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::PhoneSavePhoto(idx) => {
+                let photo_id = ctx
+                    .state
+                    .borrow()
+                    .phone_data_state
+                    .as_ref()
+                    .and_then(|pd| pd.photos.get(idx))
+                    .map(|p| p.photo_id.clone());
+                if let Some(pid) = photo_id {
+                    match send_phone_data_req_from_ui(
+                        ctx,
+                        AetherPhoneDataPayload::RequestPhotoFull { photo_id: pid },
+                    ) {
+                        Ok(()) => set_active_view_feedback(
+                            ctx,
+                            tr("Download foto richiesto dal telefono…").to_owned(),
+                            false,
+                        ),
+                        Err(err) => set_active_view_feedback(ctx, err, true),
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::PhoneBackupNewPhotos => {
+                let unsaved: Vec<String> = {
+                    let st = ctx.state.borrow();
+                    if let Some(ref pd) = st.phone_data_state {
+                        pd.photos
+                            .iter()
+                            .filter(|p| !pd.saved_photo_ids.iter().any(|s| s == &p.photo_id))
+                            .map(|p| p.photo_id.clone())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if unsaved.is_empty() {
+                    set_active_view_feedback(
+                        ctx,
+                        tr("Tutte le foto visibili sono già state salvate.").to_owned(),
+                        false,
+                    );
+                } else {
+                    let first = unsaved[0].clone();
+                    let rest = unsaved[1..].to_vec();
+                    let total = unsaved.len();
+                    {
+                        let mut st = ctx.state.borrow_mut();
+                        st.phone_backup_active_id = Some(first.clone());
+                        st.phone_backup_queue = rest;
+                        st.phone_feedback = pick(
+                            format!("Backup sequenziale avviato ({total} foto)…"),
+                            format!("Sequential backup started ({total} photos)…"),
+                        );
+                        st.phone_feedback_is_err = false;
+                    }
+                    let _ = send_phone_data_req_from_ui(
+                        ctx,
+                        AetherPhoneDataPayload::RequestPhotoFull { photo_id: first },
+                    );
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::PhoneTakeRemotePhoto => {
+                match send_phone_data_req_from_ui(
+                    ctx,
+                    AetherPhoneDataPayload::TakeRemotePhoto {
+                        mode: AetherRemoteCaptureMode::Photo,
+                    },
+                ) {
+                    Ok(()) => set_active_view_feedback(
+                        ctx,
+                        tr("Fotocamera remota richiesta sul telefono…").to_owned(),
+                        false,
+                    ),
+                    Err(err) => set_active_view_feedback(ctx, err, true),
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::PhoneScanDocument => {
+                match send_phone_data_req_from_ui(
+                    ctx,
+                    AetherPhoneDataPayload::TakeRemotePhoto {
+                        mode: AetherRemoteCaptureMode::DocumentScan,
+                    },
+                ) {
+                    Ok(()) => set_active_view_feedback(
+                        ctx,
+                        tr("Scansione documento richiesta sul telefono…").to_owned(),
+                        false,
+                    ),
+                    Err(err) => set_active_view_feedback(ctx, err, true),
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::PhoneSelectSmsThread(idx) => {
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    if let Some(tid) = st
+                        .phone_data_state
+                        .as_ref()
+                        .and_then(|pd| pd.sms_threads.get(idx))
+                        .map(|t| t.thread_id.clone())
+                    {
+                        st.phone_selected_thread_id = Some(tid);
+                        st.phone_sms_messages_scroll_y = 0.0;
+                    }
+                }
+                clamp_dashboard_scrolls(ctx);
+                sync_dashboard_edit_visibility(hwnd, ctx);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::PhoneSmsCopyMessage(idx) => {
+                let body_opt = {
+                    let st = ctx.state.borrow();
+                    st.phone_data_state.as_ref().and_then(|pd| {
+                        let thread = st
+                            .phone_selected_thread_id
+                            .as_deref()
+                            .and_then(|sel| pd.sms_threads.iter().find(|t| t.thread_id == sel))
+                            .or_else(|| pd.sms_threads.first())?;
+                        thread
+                            .messages
+                            .get(idx)
+                            .map(|m| m.body.clone())
+                            .filter(|b| !b.is_empty())
+                    })
+                };
+                if let Some(body) = body_opt {
+                    let ok = write_sensitive_clipboard_text_safe(&body);
+                    set_active_view_feedback(
+                        ctx,
+                        if ok {
+                            pick(
+                                "Messaggio SMS copiato negli appunti".to_owned(),
+                                "SMS message copied to clipboard".to_owned(),
+                            )
+                        } else {
+                            tr("Errore copia negli appunti.").to_owned()
+                        },
+                        !ok,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::PhoneSmsFocusInput => {
+                focus_phone_sms_edit(hwnd, ctx);
+            }
+            DashboardHit::PhoneSmsSend => {
+                let raw_body = read_window_text(ctx.edit_phone_sms);
+                let trimmed = raw_body.trim().to_owned();
+                let target_addr = {
+                    let st = ctx.state.borrow();
+                    st.phone_data_state.as_ref().and_then(|pd| {
+                        st.phone_selected_thread_id
+                            .as_deref()
+                            .and_then(|sel| pd.sms_threads.iter().find(|t| t.thread_id == sel))
+                            .or_else(|| pd.sms_threads.first())
+                            .map(|t| t.address.clone())
+                    })
+                };
+                if trimmed.is_empty() || target_addr.is_none() {
+                    set_active_view_feedback(
+                        ctx,
+                        tr("Seleziona una conversazione e scrivi un messaggio.").to_owned(),
+                        true,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return;
+                }
+                let Some(address) = target_addr else {
+                    return;
+                };
+                match send_phone_data_req_from_ui(
+                    ctx,
+                    AetherPhoneDataPayload::SendSms {
+                        address,
+                        body: trimmed,
+                    },
+                ) {
+                    Ok(()) => {
+                        {
+                            let mut st = ctx.state.borrow_mut();
+                            st.suppress_phone_sms_change = true;
+                            st.phone_sms_input_text.clear();
+                            st.phone_feedback = tr("SMS inviato al telefono…").to_owned();
+                            st.phone_feedback_is_err = false;
+                        }
+                        set_window_text(ctx.edit_phone_sms, "");
+                        ctx.state.borrow_mut().suppress_phone_sms_change = false;
+                        sync_dashboard_edit_visibility(hwnd, ctx);
+                    }
+                    Err(err) => set_active_view_feedback(ctx, err, true),
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::PhoneDialContact(idx) => {
+                let phone_num = ctx
+                    .state
+                    .borrow()
+                    .phone_data_state
+                    .as_ref()
+                    .and_then(|pd| pd.contacts.get(idx))
+                    .map(|c| c.phone_number.clone());
+                if let Some(phone_number) = phone_num {
+                    match send_phone_data_req_from_ui(
+                        ctx,
+                        AetherPhoneDataPayload::DialPhone { phone_number },
+                    ) {
+                        Ok(()) => set_active_view_feedback(
+                            ctx,
+                            tr("Chiamata avviata sul telefono").to_owned(),
+                            false,
+                        ),
+                        Err(err) => set_active_view_feedback(ctx, err, true),
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
             DashboardHit::ClipboardSubTabClipboard => {
                 {
                     let mut st = ctx.state.borrow_mut();
@@ -12287,6 +15566,36 @@ mod platform {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
+            DashboardHit::MuteNotificationApp(idx) => {
+                let target_app = {
+                    let st = ctx.state.borrow();
+                    st.bridged_notifications
+                        .get(idx)
+                        .map(|n| n.app_name.clone())
+                        .filter(|s| !s.trim().is_empty())
+                };
+                if let Some(app_name) = target_app {
+                    let mut now_muted = false;
+                    let saved = apply_and_save_setting(hwnd, ctx, false, |s| {
+                        now_muted = s.toggle_muted_notification_app(&app_name);
+                    });
+                    if saved {
+                        let msg = if now_muted {
+                            pick(
+                                format!("Notifiche di {app_name} silenziate"),
+                                format!("Muted notifications from {app_name}"),
+                            )
+                        } else {
+                            pick(
+                                format!("Notifiche di {app_name} riattivate"),
+                                format!("Unmuted notifications from {app_name}"),
+                            )
+                        };
+                        set_clipboard_feedback(ctx, msg, false);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            }
             DashboardHit::CancelCardTransfer(idx) => {
                 let matched_key = {
                     let st = ctx.state.borrow();
@@ -12535,6 +15844,18 @@ mod platform {
                 }
             }
             DashboardHit::InstallOrElevateService => {
+                if crate::service::is_portable_mode() {
+                    set_active_view_feedback(
+                        ctx,
+                        pick(
+                            "Non disponibile in modalità Portable".to_owned(),
+                            "Unavailable in Portable mode".to_owned(),
+                        ),
+                        false,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return;
+                }
                 use std::sync::atomic::AtomicU64;
                 use std::time::{SystemTime, UNIX_EPOCH};
                 static LAST_ELEVATE_MS: AtomicU64 = AtomicU64::new(0);
@@ -12610,10 +15931,49 @@ mod platform {
                     };
                     update_tray_tooltip(hwnd, accepting);
                     sync_kvm_controller(hwnd, ctx);
+                    push_notchie_snapshot_if_changed(ctx);
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }
+            DashboardHit::SettingUiTheme(mode) => {
+                let _ = apply_and_save_setting(hwnd, ctx, false, |s| {
+                    s.ui_theme_mode = mode;
+                });
+                let theme = {
+                    let st = ctx.state.borrow();
+                    resolve_current_theme(&st.settings, st.system_is_light)
+                };
+                apply_window_dark_mode_attribute(hwnd, theme.is_light);
+                invalidate_visible_dashboard_edits(ctx);
+                push_notchie_snapshot_if_changed(ctx);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::SettingUiStyle(style) => {
+                let _ = apply_and_save_setting(hwnd, ctx, false, |s| {
+                    s.ui_style_mode = style;
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::SettingUiAccent(accent) => {
+                let _ = apply_and_save_setting(hwnd, ctx, false, |s| {
+                    s.ui_accent_color = accent;
+                });
+                push_notchie_snapshot_if_changed(ctx);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             DashboardHit::SettingAutoStartWindows(enabled) => {
+                if crate::service::is_portable_mode() {
+                    set_active_view_feedback(
+                        ctx,
+                        pick(
+                            "Non disponibile in modalità Portable".to_owned(),
+                            "Unavailable in Portable mode".to_owned(),
+                        ),
+                        false,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return;
+                }
                 match crate::service::configure_windows_autostart(enabled) {
                     Ok(()) => {
                         let saved = apply_and_save_setting(hwnd, ctx, true, |s| {
@@ -12649,6 +16009,92 @@ mod platform {
                 let _ = apply_and_save_setting(hwnd, ctx, true, |s| {
                     s.host_audio_enabled = enabled;
                 });
+            }
+            DashboardHit::SettingAutoOtpCopy(enabled) => {
+                let _ = apply_and_save_setting(hwnd, ctx, true, |s| {
+                    s.auto_otp_copy = enabled;
+                });
+            }
+            DashboardHit::SettingCallPauseMedia(enabled) => {
+                let _ = apply_and_save_setting(hwnd, ctx, true, |s| {
+                    s.call_pause_media = enabled;
+                });
+            }
+            DashboardHit::SettingBatteryAlerts(enabled) => {
+                let _ = apply_and_save_setting(hwnd, ctx, false, |s| {
+                    s.battery_alerts_enabled = enabled;
+                });
+            }
+            DashboardHit::SettingFollowPhoneDnd(enabled) => {
+                let _ = apply_and_save_setting(hwnd, ctx, true, |s| {
+                    s.follow_phone_dnd = enabled;
+                });
+            }
+            DashboardHit::SettingExplorerContextMenu(enabled) => {
+                if crate::service::is_portable_mode() {
+                    set_active_view_feedback(
+                        ctx,
+                        pick(
+                            "Non disponibile in modalità Portable".to_owned(),
+                            "Unavailable in Portable mode".to_owned(),
+                        ),
+                        false,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return;
+                }
+                let op_res = if enabled {
+                    std::env::current_exe()
+                        .map_err(|e| format!("current_exe failed: {e}"))
+                        .and_then(|exe| crate::service::install_explorer_context_menu(&exe))
+                } else {
+                    crate::service::uninstall_explorer_context_menu()
+                };
+                let installed_now = is_explorer_context_menu_installed();
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.explorer_context_menu_installed = installed_now;
+                    match op_res {
+                        Ok(()) => {
+                            st.settings_feedback = if installed_now {
+                                tr("Menu click destro Explorer attivato").to_owned()
+                            } else {
+                                tr("Menu click destro Explorer rimosso").to_owned()
+                            };
+                            st.settings_feedback_is_err = false;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to toggle Explorer context menu"
+                            );
+                            st.settings_feedback = pick(
+                                format!("Impossibile aggiornare il menu Explorer: {err}"),
+                                format!("Could not update Explorer context menu: {err}"),
+                            );
+                            st.settings_feedback_is_err = true;
+                        }
+                    }
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::SettingNotchieEnabled(enabled) => {
+                let saved = apply_and_save_setting(hwnd, ctx, false, |s| {
+                    s.notchie_enabled = enabled;
+                });
+                if saved {
+                    sync_notchie_controller(hwnd, ctx);
+                    set_active_view_feedback(
+                        ctx,
+                        if enabled {
+                            tr("Notchie attivato (Ctrl+Alt+N per espandere)").to_owned()
+                        } else {
+                            tr("Notchie disattivato").to_owned()
+                        },
+                        false,
+                    );
+                }
+                let _ = InvalidateRect(hwnd, None, false);
             }
             DashboardHit::QualityProfile(idx) => {
                 ctx.state.borrow_mut().selected_quality = idx.min(2);
@@ -13244,6 +16690,36 @@ mod platform {
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }
+            DashboardHit::SettingKvmResistanceMs(ms) => {
+                let saved = apply_and_save_setting(hwnd, ctx, false, |s| {
+                    s.kvm_edge_resistance_ms = ms;
+                });
+                if saved {
+                    sync_kvm_controller(hwnd, ctx);
+                    set_active_view_feedback(ctx, tr("Impostazioni KVM aggiornate.").to_owned(), false);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::SettingKvmArrivalGuardMs(ms) => {
+                let saved = apply_and_save_setting(hwnd, ctx, false, |s| {
+                    s.kvm_arrival_guard_ms = ms;
+                });
+                if saved {
+                    sync_kvm_controller(hwnd, ctx);
+                    set_active_view_feedback(ctx, tr("Impostazioni KVM aggiornate.").to_owned(), false);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::SettingKvmJumpHotkey(enabled) => {
+                let saved = apply_and_save_setting(hwnd, ctx, false, |s| {
+                    s.kvm_jump_hotkey_enabled = enabled;
+                });
+                if saved {
+                    sync_kvm_controller(hwnd, ctx);
+                    set_active_view_feedback(ctx, tr("Impostazioni KVM aggiornate.").to_owned(), false);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             DashboardHit::CycleHostMaxClients => {
                 let cur = ctx.state.borrow().settings.host_max_clients;
                 let next = if cur >= 4 || cur == 0 { 1 } else { cur + 1 };
@@ -13321,6 +16797,7 @@ mod platform {
                     overlay_client_settings(s, &defaults);
                 });
                 sync_kvm_controller(hwnd, ctx);
+                sync_notchie_controller(hwnd, ctx);
                 {
                     let mut st = ctx.state.borrow_mut();
                     st.selected_quality = 1;
@@ -13382,6 +16859,82 @@ mod platform {
         }
     }
 
+    #[derive(Debug, Clone)]
+    struct WolBridgeCandidate {
+        name: String,
+        velox_id: String,
+        friend_secret: String,
+        is_windows: bool,
+        cached_online: bool,
+    }
+
+    fn select_live_wol_bridges(
+        candidates: &[WolBridgeCandidate],
+        live_presence: Option<&HashMap<String, CloudPeerSummary>>,
+    ) -> Vec<(String, String, String)> {
+        if let Some(statuses) = live_presence {
+            let mut scored: Vec<(u8, String, String, String)> = candidates
+                .iter()
+                .filter_map(|cand| {
+                    let key = cand.velox_id.trim().to_ascii_uppercase();
+                    let summary = statuses.get(&key)?;
+                    if !(summary.inbox_online || summary.online) {
+                        return None;
+                    }
+                    let prio = match (summary.online, cand.is_windows) {
+                        (true, true) => 4u8,
+                        (false, true) => 3u8,
+                        (true, false) => 2u8,
+                        (false, false) => 1u8,
+                    };
+                    Some((
+                        prio,
+                        cand.name.clone(),
+                        key,
+                        cand.friend_secret.clone(),
+                    ))
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            scored.truncate(3);
+            return scored
+                .into_iter()
+                .map(|(_, bname, bvid, bsec)| (bname, bvid, bsec))
+                .collect();
+        }
+
+        // Offline/timeout fallback: reuse cached presence priority.
+        let mut fallback: Vec<(u8, String, String, String)> = candidates
+            .iter()
+            .map(|cand| {
+                let prio = match (cand.cached_online, cand.is_windows) {
+                    (true, true) => 3u8,
+                    (true, false) => 2u8,
+                    (false, true) => 1u8,
+                    (false, false) => 0u8,
+                };
+                (
+                    prio,
+                    cand.name.clone(),
+                    cand.velox_id.trim().to_ascii_uppercase(),
+                    cand.friend_secret.clone(),
+                )
+            })
+            .collect();
+        fallback.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let has_online = fallback.first().is_some_and(|b| b.0 >= 2);
+        if has_online {
+            fallback.retain(|b| b.0 >= 2);
+            fallback.truncate(3);
+        } else {
+            fallback.truncate(2);
+        }
+        fallback
+            .into_iter()
+            .map(|(_, bname, bvid, bsec)| (bname, bvid, bsec))
+            .collect()
+    }
+
     unsafe fn wake_friend_entry(hwnd: HWND, ctx: &DashboardContext, entry: &FriendEntry) {
         let target = {
             let mut st = ctx.state.borrow_mut();
@@ -13411,7 +16964,7 @@ mod platform {
                         .effective_cloud_signaling_url()
                         .map(str::to_owned);
                     let own_vid = st.live.velox_id.trim().to_ascii_uppercase();
-                    let mut bridges: Vec<(u8, String, String, String)> = Vec::new();
+                    let mut bridge_candidates: Vec<WolBridgeCandidate> = Vec::new();
                     if cloud_url.is_some() && !own_vid.is_empty() {
                         for item in &st.combo_items {
                             if let ComboEntry::RemoteFriend {
@@ -13421,49 +16974,36 @@ mod platform {
                             } = item
                             {
                                 let cand_vid = cand.velox_id.trim().to_ascii_uppercase();
+                                let has_inbox_pubkey = cand
+                                    .inbox_pubkey
+                                    .as_deref()
+                                    .is_some_and(|pk| !pk.trim().is_empty());
                                 if !cand_vid.is_empty()
                                     && !cand_vid.starts_with("INV-")
                                     && !cand_vid.eq_ignore_ascii_case(&target_vid)
                                     && !cand_vid.eq_ignore_ascii_case(&own_vid)
                                     && !cand.friend_secret.trim().is_empty()
+                                    && has_inbox_pubkey
                                 {
-                                    let is_win = cand.os.eq_ignore_ascii_case("windows");
-                                    let prio = match (*online, is_win) {
-                                        (true, true) => 3u8,
-                                        (true, false) => 2u8,
-                                        (false, true) => 1u8,
-                                        (false, false) => 0u8,
-                                    };
-                                    bridges.push((
-                                        prio,
-                                        cand.name.clone(),
-                                        cand_vid,
-                                        cand.friend_secret.clone(),
-                                    ));
+                                    bridge_candidates.push(WolBridgeCandidate {
+                                        name: cand.name.clone(),
+                                        velox_id: cand_vid,
+                                        friend_secret: cand.friend_secret.clone(),
+                                        is_windows: cand.os.eq_ignore_ascii_case("windows"),
+                                        cached_online: *online,
+                                    });
                                 }
                             }
                         }
-                        bridges.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                        let has_online = bridges.first().is_some_and(|b| b.0 >= 2);
-                        if has_online {
-                            bridges.retain(|b| b.0 >= 2);
-                            bridges.truncate(3);
-                        } else {
-                            bridges.truncate(2);
-                        }
                     }
-                    let bridge_targets: Vec<(String, String, String)> = bridges
-                        .into_iter()
-                        .map(|(_, bname, bvid, bsec)| (bname, bvid, bsec))
-                        .collect();
-                    Some((name, mac, lan_ip, cloud_url, own_vid, bridge_targets))
+                    Some((name, mac, lan_ip, cloud_url, own_vid, bridge_candidates))
                 } else {
                     None
                 }
             }
         };
-        if let Some((name, mac, lan_ip, cloud_url_opt, own_vid, bridge_targets)) = target {
-            let has_bridge = cloud_url_opt.is_some() && !bridge_targets.is_empty();
+        if let Some((name, mac, lan_ip, cloud_url_opt, own_vid, bridge_candidates)) = target {
+            let has_bridge = cloud_url_opt.is_some() && !bridge_candidates.is_empty();
             set_home_feedback(
                 ctx,
                 if has_bridge {
@@ -13489,18 +17029,34 @@ mod platform {
             let _ = std::thread::Builder::new()
                 .name("velox-wol".to_owned())
                 .spawn(move || {
-                    let local_res = velox_core::wol::send_wake_on_lan(&mac, lan_ip.as_deref());
+                    let parsed_ip_hint = lan_ip
+                        .as_deref()
+                        .and_then(|raw| raw.trim().parse::<std::net::Ipv4Addr>().ok());
+                    let wol_ifaces = crate::discover_local_wol_interfaces();
+                    let local_res = velox_core::send_wake_on_lan_on_interfaces(
+                        &mac,
+                        parsed_ip_hint,
+                        &wol_ifaces,
+                    );
 
                     let mut relayed_bridge: Option<String> = None;
                     let cloud_auth = cloud_url_opt
                         .as_deref()
-                        .filter(|_| !bridge_targets.is_empty() && !own_vid.is_empty())
+                        .filter(|_| !bridge_candidates.is_empty() && !own_vid.is_empty())
                         .and_then(|url| {
                             load_or_create_cloud_owner_token(&config_dir)
                                 .ok()
                                 .map(|tok| (url, tok))
                         });
                     if let Some((cloud_url, owner_token)) = cloud_auth {
+                        let cand_ids: Vec<String> = bridge_candidates
+                            .iter()
+                            .map(|c| c.velox_id.clone())
+                            .collect();
+                        let live_presence =
+                            cloud_presence(cloud_url, &own_vid, &owner_token, &cand_ids).ok();
+                        let bridge_targets =
+                            select_live_wol_bridges(&bridge_candidates, live_presence.as_ref());
                         let now_unix = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map_or(0, |d| d.as_secs());
@@ -14236,6 +17792,21 @@ mod platform {
                             if let Some(fb) = upd.feedback {
                                 last_fb = Some(fb);
                             }
+                            if !upd.vm.active && upd.vm.completed && !upd.vm.filename.is_empty() {
+                                let ts = now_unix_secs_u64();
+                                st.file_activity_log.insert(
+                                    0,
+                                    FileActivityRecord {
+                                        id: format!("file:{ts}:{}", upd.vm.filename),
+                                        file_name: upd.vm.filename.clone(),
+                                        size_bytes: 0,
+                                        peer_device: upd.target_key.clone(),
+                                        incoming: false,
+                                        timestamp_unix: ts,
+                                    },
+                                );
+                                st.file_activity_log.truncate(50);
+                            }
                             st.card_transfers.insert(
                                 upd.target_key,
                                 CardTransferState {
@@ -14265,6 +17836,288 @@ mod platform {
                         .and_then(|mut slot| slot.take())
                     {
                         start_card_file_transfer(hwnd, ctx, entry, paths);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_VELOX_DROP_FILES_PICKED => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    if let Some(paths) = ctx
+                        .drop_picker_result
+                        .lock()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        let raw_paths: Vec<String> = paths
+                            .iter()
+                            .filter_map(|p| p.to_str().map(str::to_owned))
+                            .collect();
+                        if raw_paths.len() != paths.len() {
+                            let mut st = ctx.state.borrow_mut();
+                            st.drop_feedback = pick(
+                                "Percorso file non valido (caratteri non UTF-8).".to_owned(),
+                                "Invalid file path (non-UTF-8 characters).".to_owned(),
+                            );
+                            st.drop_feedback_is_err = true;
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return LRESULT(0);
+                        }
+                        let safe_paths = match validate_safe_drop_paths(&raw_paths) {
+                            Ok(valid) => valid,
+                            Err(err) => {
+                                let mut st = ctx.state.borrow_mut();
+                                st.drop_feedback = pick(
+                                    format!("File non consentito in Drop: {err}"),
+                                    format!("File disallowed in Drop: {err}"),
+                                );
+                                st.drop_feedback_is_err = true;
+                                let _ = InvalidateRect(hwnd, None, false);
+                                return LRESULT(0);
+                            }
+                        };
+                        if let Some(first) = safe_paths.first() {
+                            let fname = first
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("file")
+                                .to_owned();
+                            let fsize = std::fs::symlink_metadata(first).ok().map(|m| m.len());
+                            let lower = fname.to_ascii_lowercase();
+                            let is_img = lower.ends_with(".png")
+                                || lower.ends_with(".jpg")
+                                || lower.ends_with(".jpeg")
+                                || lower.ends_with(".webp")
+                                || lower.ends_with(".gif");
+                            let kind = if is_img {
+                                AetherDropKind::ImageNotice
+                            } else {
+                                AetherDropKind::FileNotice
+                            };
+                            let ts = now_unix_secs_u64();
+                            {
+                                let mut st = ctx.state.borrow_mut();
+                                let peer_device = st.live.device_name.clone();
+                                st.file_activity_log.insert(
+                                    0,
+                                    FileActivityRecord {
+                                        id: format!("dropfile:{ts}:{fname}"),
+                                        file_name: fname.clone(),
+                                        size_bytes: fsize.unwrap_or(0),
+                                        peer_device,
+                                        incoming: false,
+                                        timestamp_unix: ts,
+                                    },
+                                );
+                                st.file_activity_log.truncate(50);
+                            }
+                            // Also initiate file transfer to active connected peer if one is connected
+                            if let Some(active_name) = current_active_client_name(ctx) {
+                                let match_combo = {
+                                    let st = ctx.state.borrow();
+                                    st.combo_items
+                                        .iter()
+                                        .find(|item| match item {
+                                            ComboEntry::RemoteFriend { entry, .. } => {
+                                                peer_name_matches_active(&active_name, &entry.name)
+                                            }
+                                            ComboEntry::DiscoveredPeer(p) => {
+                                                peer_name_matches_active(&active_name, &p.name)
+                                            }
+                                            ComboEntry::TailscalePeer(p) => {
+                                                peer_name_matches_active(&active_name, &p.name)
+                                            }
+                                            ComboEntry::LocalInvite { .. } => false,
+                                        })
+                                        .cloned()
+                                };
+                                if let Some(entry) = match_combo {
+                                    start_card_file_transfer(hwnd, ctx, entry, safe_paths);
+                                }
+                            }
+                            send_drop_message_from_ui(
+                                hwnd,
+                                ctx,
+                                kind,
+                                String::new(),
+                                Some(fname),
+                                fsize,
+                            );
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_VELOX_QR_SHARE_FILE_PICKED => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    if let Some(path) = ctx
+                        .qr_share_picker_result
+                        .lock()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        match QrSharePayload::from_file(&path) {
+                            Ok(payload) => {
+                                let title = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("File")
+                                    .to_owned();
+                                spawn_qr_share_session(hwnd, ctx, payload, title, true);
+                            }
+                            Err(err) => {
+                                let mut st = ctx.state.borrow_mut();
+                                st.qr_feedback = pick(
+                                    format!("File non condivisibile via QR: {err}"),
+                                    format!("File cannot be shared via QR: {err}"),
+                                );
+                                st.qr_feedback_is_err = true;
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_VELOX_QR_SHARE_READY => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    if let Some((ready_gen, res)) = ctx
+                        .qr_share_ready_slot
+                        .lock()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        let current_gen = ctx.qr_share_gen.load(Ordering::Acquire);
+                        if ready_gen != current_gen {
+                            if let Ok(stale_handle) = res {
+                                stale_handle.session.cancel();
+                            }
+                        } else {
+                            {
+                                let mut st = ctx.state.borrow_mut();
+                                match res {
+                                    Ok(handle) => {
+                                        if let Some(prev) = st.active_qr_share.replace(handle) {
+                                            prev.session.cancel();
+                                        }
+                                        st.qr_feedback = tr(
+                                            "Condivisione QR pronta sulla rete locale!",
+                                        )
+                                        .to_owned();
+                                        st.qr_feedback_is_err = false;
+                                    }
+                                    Err(msg) => {
+                                        st.qr_feedback = msg;
+                                        st.qr_feedback_is_err = true;
+                                    }
+                                }
+                            }
+                            clamp_dashboard_scrolls(ctx);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_VELOX_WEB_PORTAL_READY => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    if let Some((ready_gen, res)) = ctx
+                        .web_portal_ready_slot
+                        .lock()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        let current_gen = ctx.web_portal_gen.load(Ordering::Acquire);
+                        if ready_gen != current_gen {
+                            if let Ok(stale) = res {
+                                stale.cancel();
+                            }
+                        } else {
+                            {
+                                let mut st = ctx.state.borrow_mut();
+                                match res {
+                                    Ok(session) => {
+                                        if let Some(prev) = st.active_web_portal.replace(session) {
+                                            prev.cancel();
+                                        }
+                                        st.web_portal_error = None;
+                                        st.web_portal_last_clients = 0;
+                                        st.qr_feedback = tr(
+                                            "Velox Web avviato — inquadra il QR o inserisci il codice dal browser.",
+                                        )
+                                        .to_owned();
+                                        st.qr_feedback_is_err = false;
+                                    }
+                                    Err(msg) => {
+                                        st.web_portal_error = Some(msg.clone());
+                                        st.qr_feedback = msg;
+                                        st.qr_feedback_is_err = true;
+                                    }
+                                }
+                            }
+                            clamp_dashboard_scrolls(ctx);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_VELOX_NOTCHIE_ACTION => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    let actions: Vec<crate::notchie::NotchieAction> = ctx
+                        .notchie_action_queue
+                        .lock()
+                        .ok()
+                        .map(|mut q| std::mem::take(&mut *q))
+                        .unwrap_or_default();
+                    for action in actions {
+                        handle_notchie_action(hwnd, ctx, action);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_HOTKEY => {
+                if !ptr.is_null() && (wparam.0 as i32) == HOTKEY_NOTCHIE_ID {
+                    let ctx = &*ptr;
+                    if let Some(ref ctrl) = *ctx.notchie_controller.borrow() {
+                        ctrl.toggle_expanded();
+                    }
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_ACTIVATE => {
+                if !ptr.is_null() && (wparam.0 & 0xFFFF) != 0 {
+                    let ctx = &*ptr;
+                    if !ctx.modal_open.get() {
+                        let _ = consume_pending_explorer_action(hwnd, ctx);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_SETTINGCHANGE => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    let is_light_now = read_windows_apps_use_light_theme();
+                    let changed = {
+                        let mut st = ctx.state.borrow_mut();
+                        let prev = st.system_is_light;
+                        st.system_is_light = is_light_now;
+                        prev != is_light_now && st.settings.ui_theme_mode == UiThemeMode::System
+                    };
+                    if changed {
+                        let theme = {
+                            let st = ctx.state.borrow();
+                            resolve_current_theme(&st.settings, st.system_is_light)
+                        };
+                        apply_window_dark_mode_attribute(hwnd, theme.is_light);
+                        invalidate_visible_dashboard_edits(ctx);
+                        push_notchie_snapshot_if_changed(ctx);
+                        let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
                 LRESULT(0)
@@ -14353,8 +18206,11 @@ mod platform {
                     }
                 } else if wparam.0 == TIMER_LIVE_STATUS_ID && !ptr.is_null() {
                     let ctx = &*ptr;
-                    if crate::service::poll_show_existing_ui_event() && !ctx.modal_open.get() {
+                    if !ctx.modal_open.get() && crate::service::poll_show_existing_ui_event() {
                         show_dashboard_window(hwnd);
+                    }
+                    if !ctx.modal_open.get() && crate::service::poll_explorer_action_event() {
+                        let _ = consume_pending_explorer_action(hwnd, ctx);
                     }
                     // Always check for pending in-app approvals AND incoming cloud friend requests,
                     // even while hidden/minimized in Tray.
@@ -14370,9 +18226,11 @@ mod platform {
                             st.hidden_timer_ticks = st.hidden_timer_ticks.wrapping_add(1);
                             st.hidden_timer_ticks.is_multiple_of(HIDDEN_BADGE_SYNC_STRIDE)
                         };
-                        if do_badge_sync {
-                            sync_live_status_from_sources(ctx);
-                        }
+                        let live_dirty_hidden = if do_badge_sync {
+                            sync_live_status_from_sources(ctx)
+                        } else {
+                            false
+                        };
                         let (active_client_count, _) = current_active_clients(ctx);
                         tick_now_playing_publisher(ctx, active_client_count);
                         let _ = sync_clipboard_session_lifecycle(ctx, active_client_count);
@@ -14385,7 +18243,19 @@ mod platform {
                         if let Some((b_title, b_body)) = maybe_balloon {
                             show_tray_notification_balloon(hwnd, &b_title, &b_body);
                         }
+                        let (phone_dirty_hidden, otp_balloon_hidden) =
+                            sync_phone_state_and_otp_ipc(ctx, active_client_count, false);
+                        if let Some((b_title, b_body)) = otp_balloon_hidden {
+                            show_tray_notification_balloon(hwnd, &b_title, &b_body);
+                        }
+                        if live_dirty_hidden || phone_dirty_hidden {
+                            if let Some((b_title, b_body)) = evaluate_battery_alert_balloon(ctx) {
+                                show_tray_notification_balloon(hwnd, &b_title, &b_body);
+                            }
+                        }
+                        let _ = sync_phone_data_ipc(ctx, active_client_count, false);
                         let _ = tick_card_transfers_and_ipc_status(ctx);
+                        push_notchie_snapshot_if_changed(ctx);
                     } else {
                         let (just_restored, due_periodic) = {
                             let mut st = ctx.state.borrow_mut();
@@ -14421,7 +18291,58 @@ mod platform {
                         if let Some((b_title, b_body)) = maybe_balloon {
                             show_tray_notification_balloon(hwnd, &b_title, &b_body);
                         }
+                        let (phone_dirty, otp_balloon) =
+                            sync_phone_state_and_otp_ipc(ctx, active_client_count, false);
+                        let phone_data_dirty = sync_phone_data_ipc(ctx, active_client_count, false);
+                        if let Some((b_title, b_body)) = otp_balloon {
+                            show_tray_notification_balloon(hwnd, &b_title, &b_body);
+                        }
+                        if live_dirty || phone_dirty {
+                            if let Some((b_title, b_body)) = evaluate_battery_alert_balloon(ctx) {
+                                show_tray_notification_balloon(hwnd, &b_title, &b_body);
+                            }
+                        }
+                        let web_portal_active = ctx.state.borrow().active_web_portal.is_some();
+                        let drop_dirty = if active_client_count > 0 || web_portal_active {
+                            sync_drop_inbox_from_ipc(ctx, false)
+                        } else {
+                            false
+                        };
+                        let qr_share_dirty = {
+                            let mut st = ctx.state.borrow_mut();
+                            let q_dirty = if let Some(ref h) = st.active_qr_share {
+                                if !h.session.is_active() {
+                                    st.active_qr_share = None;
+                                    true
+                                } else {
+                                    st.active_view == NavView::Share
+                                }
+                            } else {
+                                false
+                            };
+                            let wp_dirty = if let Some(ref wp) = st.active_web_portal {
+                                let c = wp.connected_clients();
+                                if c != st.web_portal_last_clients {
+                                    st.web_portal_last_clients = c;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            q_dirty || wp_dirty
+                        };
+                        if live_dirty {
+                            let dev_now = ctx.state.borrow().live.device_name.clone();
+                            if let Ok(mut guard) = ctx.web_portal_device_name.write() {
+                                if *guard != dev_now {
+                                    *guard = dev_now;
+                                }
+                            }
+                        }
                         let tx_dirty = tick_card_transfers_and_ipc_status(ctx);
+                        push_notchie_snapshot_if_changed(ctx);
                         sync_dashboard_edit_visibility(hwnd, ctx);
                         ensure_ui_anim_timer(hwnd, ctx);
                         let has_approval_countdown = ctx.state.borrow().pending_approval.is_some();
@@ -14429,6 +18350,10 @@ mod platform {
                             || live_dirty
                             || clip_dirty
                             || aether_inbox_dirty
+                            || phone_dirty
+                            || phone_data_dirty
+                            || drop_dirty
+                            || qr_share_dirty
                             || tx_dirty
                             || has_approval_countdown
                         {
@@ -14566,6 +18491,15 @@ mod platform {
             WM_VELOX_QUIT => {
                 if !ptr.is_null() {
                     let ctx = &*ptr;
+                    stop_active_qr_share(ctx);
+                    stop_active_web_portal(ctx);
+                    if let Some(ctrl) = ctx.notchie_controller.borrow_mut().take() {
+                        ctrl.set_visible(false);
+                        ctrl.shutdown();
+                    }
+                    if ctx.notchie_hotkey_registered.replace(false) {
+                        let _ = UnregisterHotKey(hwnd, HOTKEY_NOTCHIE_ID);
+                    }
                     cancel_pending_approval_if_open(ctx);
                     ctx.hwnd_slot.store(0, Ordering::SeqCst);
                     ctx.config.shutdown.store(true, Ordering::SeqCst);
@@ -14609,13 +18543,20 @@ mod platform {
                     }
                     if let Ok(mut gdi) = ctx.gdi.try_borrow_mut() {
                         let (old_ui, old_mono) = gdi.replace_fonts_for_dpi(new_dpi);
-                        SendMessageW(
+                        for edit in [
                             ctx.edit_search,
-                            WM_SETFONT,
-                            WPARAM(gdi.font_ui.0 as usize),
-                            LPARAM(1),
-                        );
-                        apply_edit_padding(ctx.edit_search, new_dpi);
+                            ctx.edit_activity_search,
+                            ctx.edit_drop_input,
+                            ctx.edit_phone_sms,
+                        ] {
+                            SendMessageW(
+                                edit,
+                                WM_SETFONT,
+                                WPARAM(gdi.font_ui.0 as usize),
+                                LPARAM(1),
+                            );
+                            apply_edit_padding(edit, new_dpi);
+                        }
                         if !old_ui.0.is_null() {
                             let _ = DeleteObject(HGDIOBJ(old_ui.0));
                         }
@@ -14636,6 +18577,9 @@ mod platform {
                         }
                         st.is_maximized = IsZoomed(hwnd).as_bool();
                         st.last_search_layout = None;
+                        st.last_activity_search_layout = None;
+                        st.last_drop_input_layout = None;
+                        st.last_phone_sms_layout = None;
                     }
                     clamp_dashboard_scrolls(ctx);
                     sync_dashboard_edit_visibility(hwnd, ctx);
@@ -14654,10 +18598,23 @@ mod platform {
                 if !ptr.is_null() {
                     let ctx = &*ptr;
                     let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
-                    SetTextColor(hdc, COL_TEXT_PRIMARY);
-                    SetBkColor(hdc, COL_INPUT_BG);
-                    if let Ok(gdi) = ctx.gdi.try_borrow() {
-                        return LRESULT(gdi.brush_input.0 as isize);
+                    let is_light = ctx
+                        .state
+                        .try_borrow()
+                        .map(|st| resolve_current_theme(&st.settings, st.system_is_light).is_light)
+                        .unwrap_or(false);
+                    if is_light {
+                        SetTextColor(hdc, COL_TEXT_PRIMARY_LIGHT);
+                        SetBkColor(hdc, COL_INPUT_BG_LIGHT);
+                        if let Ok(gdi) = ctx.gdi.try_borrow() {
+                            return LRESULT(gdi.brush_input_light.0 as isize);
+                        }
+                    } else {
+                        SetTextColor(hdc, COL_TEXT_PRIMARY);
+                        SetBkColor(hdc, COL_INPUT_BG);
+                        if let Ok(gdi) = ctx.gdi.try_borrow() {
+                            return LRESULT(gdi.brush_input.0 as isize);
+                        }
                     }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -14726,6 +18683,8 @@ mod platform {
                         None
                             | Some(DashboardHit::ModalBackdropConsume)
                             | Some(DashboardHit::FocusSearch)
+                            | Some(DashboardHit::ActivityFocusSearch)
+                            | Some(DashboardHit::DropFocusInput)
                             | Some(DashboardHit::WindowMinimize)
                             | Some(DashboardHit::WindowMaximizeRestore)
                             | Some(DashboardHit::WindowClose)
@@ -14743,25 +18702,43 @@ mod platform {
                     let ctx = &*ptr;
                     let (dx, dy) = lparam_to_dip(lparam, ctx.dpi.get());
                     let hit = hit_test(&ctx.hits.borrow(), dx, dy);
-                    let clicked_search_box = {
+                    let (clicked_search_box, clicked_act_search, clicked_drop_input) = {
                         let st = ctx.state.borrow();
-                        st.active_view == NavView::Home
+                        let s_box = st.active_view == NavView::Home
                             && st.pending_approval.is_none()
                             && hit == Some(DashboardHit::FocusSearch)
-                            && search_box_rect(st.canvas_w).contains(dx, dy)
+                            && search_box_rect(st.canvas_w).contains(dx, dy);
+                        let a_box = st.active_view == NavView::Activity
+                            && st.pending_approval.is_none()
+                            && hit == Some(DashboardHit::ActivityFocusSearch)
+                            && activity_search_box_rect(st.canvas_w).contains(dx, dy);
+                        let d_box = st.active_view == NavView::Drop
+                            && st.pending_approval.is_none()
+                            && hit == Some(DashboardHit::DropFocusInput)
+                            && drop_input_bar_rect(st.canvas_w, st.canvas_h).contains(dx, dy);
+                        (s_box, a_box, d_box)
                     };
-                    let had_search_focus = {
+                    let had_any_edit_focus = {
                         let mut st = ctx.state.borrow_mut();
                         st.pressed = hit;
                         if hit.is_some() {
                             st.anim.trigger_press(true, Instant::now());
                         }
-                        st.search_focused
+                        st.search_focused || st.activity_search_focused || st.drop_input_focused
                     };
                     if clicked_search_box {
                         focus_search_edit(hwnd, ctx);
-                    } else if had_search_focus {
-                        ctx.state.borrow_mut().search_focused = false;
+                    } else if clicked_act_search {
+                        focus_activity_search_edit(hwnd, ctx);
+                    } else if clicked_drop_input {
+                        focus_drop_input_edit(hwnd, ctx);
+                    } else if had_any_edit_focus {
+                        {
+                            let mut st = ctx.state.borrow_mut();
+                            st.search_focused = false;
+                            st.activity_search_focused = false;
+                            st.drop_input_focused = false;
+                        }
                         let _ = SetFocus(hwnd);
                         sync_dashboard_edit_visibility(hwnd, ctx);
                     }
@@ -14797,7 +18774,14 @@ mod platform {
                 if !ptr.is_null() {
                     let ctx = &*ptr;
                     let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
-                    let has_active_session = current_active_client_name(ctx).is_some();
+                    let active_client_name = current_active_client_name(ctx);
+                    let has_active_session = active_client_name.is_some();
+                    let has_now_playing = has_active_session
+                        && ctx
+                            .last_published_now_playing
+                            .lock()
+                            .ok()
+                            .is_some_and(|g| g.0.is_some());
                     let changed = {
                         let mut st = ctx.state.borrow_mut();
                         if st.pending_approval.is_some() {
@@ -14839,6 +18823,11 @@ mod platform {
                                 canvas_w: st.canvas_w,
                                 canvas_h: st.canvas_h,
                                 has_active_session,
+                                has_phone_controls: has_active_phone_controls(
+                                    &st,
+                                    active_client_name.as_deref(),
+                                ),
+                                has_now_playing,
                                 has_universal_cta: has_universal,
                                 pending_friend_count: st.pending_cloud_requests.len(),
                                 cloud_search_count: cloud_count,
@@ -14859,6 +18848,195 @@ mod platform {
                                 true
                             } else {
                                 false
+                            }
+                        } else if st.active_view == NavView::Activity {
+                            let feed = build_unified_activity_feed(&st);
+                            let count = feed
+                                .filter(st.activity_filter.to_kind(), &st.activity_query)
+                                .len();
+                            let max_scroll =
+                                compute_activity_max_scroll(count, st.canvas_w, st.canvas_h);
+                            if max_scroll > 0.0 {
+                                let base = st.activity_scroll_y.min(max_scroll);
+                                let next =
+                                    (base - (delta as f32 / 120.0) * 44.0).clamp(0.0, max_scroll);
+                                let ch = (next - st.activity_scroll_y).abs() > 0.5;
+                                st.activity_scroll_y = next;
+                                ch
+                            } else if st.activity_scroll_y > 0.0 {
+                                st.activity_scroll_y = 0.0;
+                                true
+                            } else {
+                                false
+                            }
+                        } else if st.active_view == NavView::Drop {
+                            let max_scroll = compute_drop_max_scroll(
+                                st.drop_store.len(),
+                                st.canvas_w,
+                                st.canvas_h,
+                            );
+                            if max_scroll > 0.0 {
+                                let base = st.drop_scroll_y.min(max_scroll);
+                                let next =
+                                    (base - (delta as f32 / 120.0) * 44.0).clamp(0.0, max_scroll);
+                                let ch = (next - st.drop_scroll_y).abs() > 0.5;
+                                st.drop_scroll_y = next;
+                                ch
+                            } else if st.drop_scroll_y > 0.0 {
+                                st.drop_scroll_y = 0.0;
+                                true
+                            } else {
+                                false
+                            }
+                        } else if st.active_view == NavView::Share {
+                            let active = st
+                                .active_qr_share
+                                .as_ref()
+                                .is_some_and(|h| h.session.is_active());
+                            let wp_active = st.active_web_portal.is_some();
+                            let max_scroll = compute_share_max_scroll(
+                                active,
+                                wp_active,
+                                st.canvas_w,
+                                st.canvas_h,
+                            );
+                            if max_scroll > 0.0 {
+                                let base = st.share_scroll_y.min(max_scroll);
+                                let next =
+                                    (base - (delta as f32 / 120.0) * 44.0).clamp(0.0, max_scroll);
+                                let ch = (next - st.share_scroll_y).abs() > 0.5;
+                                st.share_scroll_y = next;
+                                ch
+                            } else if st.share_scroll_y > 0.0 {
+                                st.share_scroll_y = 0.0;
+                                true
+                            } else {
+                                false
+                            }
+                        } else if st.active_view == NavView::Phone {
+                            match st.phone_sub_tab {
+                                PhoneSubTab::Photos => {
+                                    let count = st
+                                        .phone_data_state
+                                        .as_ref()
+                                        .map(|d| d.photos.len())
+                                        .unwrap_or(0);
+                                    let max_scroll = compute_phone_photos_max_scroll(
+                                        count,
+                                        st.canvas_w,
+                                        st.canvas_h,
+                                    );
+                                    if max_scroll > 0.0 {
+                                        let base = st.phone_photos_scroll_y.min(max_scroll);
+                                        let next = (base - (delta as f32 / 120.0) * 44.0)
+                                            .clamp(0.0, max_scroll);
+                                        let ch = (next - st.phone_photos_scroll_y).abs() > 0.5;
+                                        st.phone_photos_scroll_y = next;
+                                        ch
+                                    } else if st.phone_photos_scroll_y > 0.0 {
+                                        st.phone_photos_scroll_y = 0.0;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                PhoneSubTab::Messages => {
+                                    let mut pt = POINT::default();
+                                    let _ = GetCursorPos(&mut pt);
+                                    let _ = ScreenToClient(hwnd, &mut pt);
+                                    let dpi_scale = 96.0 / (ctx.dpi.get().max(96) as f32);
+                                    let dx = (pt.x as f32) * dpi_scale;
+                                    let (left_pane, _) = phone_sms_panes(st.canvas_w, st.canvas_h);
+                                    let in_left = dx <= left_pane.x + left_pane.w;
+                                    if in_left {
+                                        let count = st
+                                            .phone_data_state
+                                            .as_ref()
+                                            .map(|d| d.sms_threads.len())
+                                            .unwrap_or(0);
+                                        let max_scroll = compute_phone_sms_threads_max_scroll(
+                                            count,
+                                            st.canvas_w,
+                                            st.canvas_h,
+                                        );
+                                        if max_scroll > 0.0 {
+                                            let base =
+                                                st.phone_sms_threads_scroll_y.min(max_scroll);
+                                            let next = (base - (delta as f32 / 120.0) * 40.0)
+                                                .clamp(0.0, max_scroll);
+                                            let ch =
+                                                (next - st.phone_sms_threads_scroll_y).abs() > 0.5;
+                                            st.phone_sms_threads_scroll_y = next;
+                                            ch
+                                        } else if st.phone_sms_threads_scroll_y > 0.0 {
+                                            st.phone_sms_threads_scroll_y = 0.0;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        let count = st
+                                            .phone_data_state
+                                            .as_ref()
+                                            .and_then(|pd| {
+                                                st.phone_selected_thread_id
+                                                    .as_deref()
+                                                    .and_then(|sel| {
+                                                        pd.sms_threads
+                                                            .iter()
+                                                            .find(|t| t.thread_id == sel)
+                                                    })
+                                                    .or_else(|| pd.sms_threads.first())
+                                                    .map(|t| t.messages.len())
+                                            })
+                                            .unwrap_or(0);
+                                        let max_scroll = compute_phone_sms_messages_max_scroll(
+                                            count,
+                                            st.canvas_w,
+                                            st.canvas_h,
+                                        );
+                                        if max_scroll > 0.0 {
+                                            let base =
+                                                st.phone_sms_messages_scroll_y.min(max_scroll);
+                                            let next = (base - (delta as f32 / 120.0) * 40.0)
+                                                .clamp(0.0, max_scroll);
+                                            let ch =
+                                                (next - st.phone_sms_messages_scroll_y).abs() > 0.5;
+                                            st.phone_sms_messages_scroll_y = next;
+                                            ch
+                                        } else if st.phone_sms_messages_scroll_y > 0.0 {
+                                            st.phone_sms_messages_scroll_y = 0.0;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                }
+                                PhoneSubTab::Contacts => {
+                                    let count = st
+                                        .phone_data_state
+                                        .as_ref()
+                                        .map(|d| d.contacts.len())
+                                        .unwrap_or(0);
+                                    let max_scroll = compute_phone_contacts_max_scroll(
+                                        count,
+                                        st.canvas_w,
+                                        st.canvas_h,
+                                    );
+                                    if max_scroll > 0.0 {
+                                        let base = st.phone_contacts_scroll_y.min(max_scroll);
+                                        let next = (base - (delta as f32 / 120.0) * 44.0)
+                                            .clamp(0.0, max_scroll);
+                                        let ch = (next - st.phone_contacts_scroll_y).abs() > 0.5;
+                                        st.phone_contacts_scroll_y = next;
+                                        ch
+                                    } else if st.phone_contacts_scroll_y > 0.0 {
+                                        st.phone_contacts_scroll_y = 0.0;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
                             }
                         } else if st.active_view == NavView::Clipboard {
                             match st.clipboard_sub_tab {
@@ -14966,6 +19144,8 @@ mod platform {
                                     st.grid_scroll_y = 0.0;
                                     let eligible = trimmed.len() >= 3
                                         && !trimmed.starts_with('/')
+                                        && !trimmed.starts_with('>')
+                                        && !trimmed.starts_with('@')
                                         && parse_home_search_connect_input(&trimmed).is_none()
                                         && st.settings.effective_cloud_signaling_url().is_some();
                                     if !eligible {
@@ -14984,6 +19164,83 @@ mod platform {
                                     );
                                 }
                                 ensure_ui_anim_timer(hwnd, ctx);
+                                sync_dashboard_edit_visibility(hwnd, ctx);
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            return LRESULT(0);
+                        }
+                    }
+                    if cmd == ID_EDIT_ACTIVITY_SEARCH {
+                        if notif == EN_SETFOCUS {
+                            ctx.state.borrow_mut().activity_search_focused = true;
+                            sync_dashboard_edit_visibility(hwnd, ctx);
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return LRESULT(0);
+                        }
+                        if notif == EN_KILLFOCUS {
+                            ctx.state.borrow_mut().activity_search_focused = false;
+                            sync_dashboard_edit_visibility(hwnd, ctx);
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return LRESULT(0);
+                        }
+                        if notif == EN_CHANGE {
+                            let suppressed = ctx.state.borrow().suppress_activity_search_change;
+                            if !suppressed {
+                                let new_q = read_window_text(ctx.edit_activity_search);
+                                {
+                                    let mut st = ctx.state.borrow_mut();
+                                    st.activity_query = new_q;
+                                    st.activity_scroll_y = 0.0;
+                                }
+                                clamp_dashboard_scrolls(ctx);
+                                sync_dashboard_edit_visibility(hwnd, ctx);
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            return LRESULT(0);
+                        }
+                    }
+                    if cmd == ID_EDIT_DROP_INPUT {
+                        if notif == EN_SETFOCUS {
+                            ctx.state.borrow_mut().drop_input_focused = true;
+                            sync_dashboard_edit_visibility(hwnd, ctx);
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return LRESULT(0);
+                        }
+                        if notif == EN_KILLFOCUS {
+                            ctx.state.borrow_mut().drop_input_focused = false;
+                            sync_dashboard_edit_visibility(hwnd, ctx);
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return LRESULT(0);
+                        }
+                        if notif == EN_CHANGE {
+                            let suppressed = ctx.state.borrow().suppress_drop_input_change;
+                            if !suppressed {
+                                let new_t = read_window_text(ctx.edit_drop_input);
+                                ctx.state.borrow_mut().drop_input_text = new_t;
+                                sync_dashboard_edit_visibility(hwnd, ctx);
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            return LRESULT(0);
+                        }
+                    }
+                    if cmd == ID_EDIT_PHONE_SMS {
+                        if notif == EN_SETFOCUS {
+                            ctx.state.borrow_mut().phone_sms_input_focused = true;
+                            sync_dashboard_edit_visibility(hwnd, ctx);
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return LRESULT(0);
+                        }
+                        if notif == EN_KILLFOCUS {
+                            ctx.state.borrow_mut().phone_sms_input_focused = false;
+                            sync_dashboard_edit_visibility(hwnd, ctx);
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return LRESULT(0);
+                        }
+                        if notif == EN_CHANGE {
+                            let suppressed = ctx.state.borrow().suppress_phone_sms_change;
+                            if !suppressed {
+                                let new_t = read_window_text(ctx.edit_phone_sms);
+                                ctx.state.borrow_mut().phone_sms_input_text = new_t;
                                 sync_dashboard_edit_visibility(hwnd, ctx);
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
@@ -15069,6 +19326,11 @@ mod platform {
                         let ctx = &*ptr;
                         ctx.state.borrow_mut().window_was_visible_active = false;
                         stop_ui_anim_timer(hwnd, ctx);
+                        if let Ok(mut d2d) = ctx.d2d.try_borrow_mut() {
+                            if let Some(ref mut renderer) = *d2d {
+                                renderer.clear_photo_bitmap_cache();
+                            }
+                        }
                     }
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 } else if !ptr.is_null() {
@@ -15099,6 +19361,15 @@ mod platform {
                         for flag in map.values() {
                             flag.store(true, Ordering::SeqCst);
                         }
+                    }
+                    stop_active_qr_share(ctx);
+                    stop_active_web_portal(ctx);
+                    if let Some(ctrl) = ctx.notchie_controller.borrow_mut().take() {
+                        ctrl.set_visible(false);
+                        ctrl.shutdown();
+                    }
+                    if ctx.notchie_hotkey_registered.replace(false) {
+                        let _ = UnregisterHotKey(hwnd, HOTKEY_NOTCHIE_ID);
                     }
                     cancel_pending_approval_if_open(ctx);
                     ctx.kvm_controller.borrow_mut().take();
@@ -15674,10 +19945,10 @@ mod platform {
             assert!(summarize_client_failure("handshake timed out").contains("raggiungibile"));
             assert!(summarize_client_failure("connection rejected by host").contains("rifiutata"));
 
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 23, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 24, 0));
             assert!(
                 parse_velox_window_version(WINDOW_TITLE)
-                    > parse_velox_window_version("Velox v0.22.0")
+                    > parse_velox_window_version("Velox v0.23.0")
             );
 
             // Verify canonical relay token parity across --fp (mixed case), --pair velox://..., and env passphrase/hex.
@@ -15836,6 +20107,7 @@ mod platform {
                 tailscale_ip: None,
                 port: 47984,
                 cert_sha256: TEST_SHA.to_owned(),
+                mac_address: Some("AA:BB:CC:DD:EE:FF".to_owned()),
             })
             .expect("build qr uri");
             let qr_args = super::build_qr_launch_args_with_cloud(
@@ -16406,6 +20678,30 @@ mod platform {
             );
             assert_eq!(super::parse_quick_command("/kvm"), super::QuickCommandAction::ToggleKvm);
             assert_eq!(
+                super::parse_quick_command("> activity"),
+                super::QuickCommandAction::OpenActivity
+            );
+            assert_eq!(
+                super::parse_quick_command("> drop"),
+                super::QuickCommandAction::OpenDrop
+            );
+            assert_eq!(
+                super::parse_quick_command("> qr-file"),
+                super::QuickCommandAction::StartQrShareFile
+            );
+            assert_eq!(
+                super::parse_quick_command("> theme"),
+                super::QuickCommandAction::CycleThemeMode
+            );
+            assert_eq!(
+                super::parse_quick_command("> style"),
+                super::QuickCommandAction::ToggleStyleMode
+            );
+            assert_eq!(
+                super::parse_quick_command("@Pixel 9"),
+                super::QuickCommandAction::ConnectDeviceByPrefix("Pixel 9".to_owned())
+            );
+            assert_eq!(
                 super::parse_quick_command("Gaming-PC"),
                 super::QuickCommandAction::ConnectTopResult
             );
@@ -16835,6 +21131,226 @@ mod platform {
                 Some(t0),
                 t0 + std::time::Duration::from_secs(3)
             ));
+        }
+
+        #[test]
+        fn resolve_local_lan_ipv4_accepts_private_and_link_local_and_rejects_public_wan() {
+            use std::net::Ipv4Addr;
+            assert_eq!(
+                super::resolve_local_lan_ipv4("192.168.1.42"),
+                Some(Ipv4Addr::new(192, 168, 1, 42))
+            );
+            assert_eq!(
+                super::resolve_local_lan_ipv4("10.0.0.5"),
+                Some(Ipv4Addr::new(10, 0, 0, 5))
+            );
+            assert_eq!(
+                super::resolve_local_lan_ipv4("172.16.4.9"),
+                Some(Ipv4Addr::new(172, 16, 4, 9))
+            );
+            assert_eq!(
+                super::resolve_local_lan_ipv4("169.254.12.34"),
+                Some(Ipv4Addr::new(169, 254, 12, 34))
+            );
+
+            // Public WAN / loopback / unspecified / CGNAT must NEVER be accepted from `live_lan_ip`.
+            for bad in ["8.8.8.8", "203.0.113.10", "127.0.0.1", "0.0.0.0", "100.64.0.1"] {
+                let parsed: Ipv4Addr = bad.parse().unwrap();
+                if let Some(res) = super::resolve_local_lan_ipv4(bad) {
+                    assert_ne!(res, parsed, "public/non-LAN IP {bad} must be rejected");
+                    assert!(
+                        res.is_private() || res.is_link_local(),
+                        "fallback IP must remain strictly LAN-only: {res}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn format_phone_data_status_detail_humanizes_all_known_codes() {
+            for code in [
+                "open_velox_on_phone",
+                "camera_opened",
+                "camera_unavailable",
+                "camera_permission_denied",
+                "uploaded",
+                "upload_failed",
+                "sms_permission_missing",
+                "invalid_recipient",
+            ] {
+                let msg = super::format_phone_data_status_detail(code, false);
+                assert!(!msg.is_empty());
+                assert_ne!(msg, code, "raw snake_case status code leaked: {code}");
+                assert!(!msg.contains('_'), "unexpected underscore in humanized message: {msg}");
+            }
+            assert!(!super::format_phone_data_status_detail("", true).is_empty());
+            assert!(!super::format_phone_data_status_detail("", false).is_empty());
+            assert_eq!(
+                super::format_phone_data_status_detail("Custom detail", true),
+                "Custom detail"
+            );
+        }
+
+        #[test]
+        fn select_live_wol_bridges_uses_inbox_online_and_excludes_offline_peers() {
+            use std::collections::HashMap;
+            use crate::cloud_signaling::CloudPeerSummary;
+            let candidates = vec![
+                super::WolBridgeCandidate {
+                    name: "Pixel Home".to_owned(),
+                    velox_id: "VLX-PHON-1111".to_owned(),
+                    friend_secret: "SEC-PHONE-1111-2222".to_owned(),
+                    is_windows: false,
+                    cached_online: false,
+                },
+                super::WolBridgeCandidate {
+                    name: "Paused PC".to_owned(),
+                    velox_id: "VLX-PAUS-2222".to_owned(),
+                    friend_secret: "SEC-PAUSE-1111-2222".to_owned(),
+                    is_windows: true,
+                    cached_online: false,
+                },
+                super::WolBridgeCandidate {
+                    name: "Dead Laptop".to_owned(),
+                    velox_id: "VLX-DEAD-3333".to_owned(),
+                    friend_secret: "SEC-DEAD-1111-2222".to_owned(),
+                    is_windows: true,
+                    cached_online: true,
+                },
+            ];
+            let mut live = HashMap::new();
+            live.insert(
+                "VLX-PHON-1111".to_owned(),
+                CloudPeerSummary {
+                    velox_id: "VLX-PHON-1111".to_owned(),
+                    user_tag: "Phone#11111".to_owned(),
+                    display_name: "Pixel Home".to_owned(),
+                    os: "android".to_owned(),
+                    online: false,
+                    inbox_online: true,
+                    cert_sha256: "0".repeat(64),
+                    inbox_pubkey: "A".repeat(44),
+                },
+            );
+            live.insert(
+                "VLX-PAUS-2222".to_owned(),
+                CloudPeerSummary {
+                    velox_id: "VLX-PAUS-2222".to_owned(),
+                    user_tag: "PC#22222".to_owned(),
+                    display_name: "Paused PC".to_owned(),
+                    os: "windows".to_owned(),
+                    online: false,
+                    inbox_online: true,
+                    cert_sha256: "1".repeat(64),
+                    inbox_pubkey: "B".repeat(44),
+                },
+            );
+            live.insert(
+                "VLX-DEAD-3333".to_owned(),
+                CloudPeerSummary {
+                    velox_id: "VLX-DEAD-3333".to_owned(),
+                    user_tag: "Dead#33333".to_owned(),
+                    display_name: "Dead Laptop".to_owned(),
+                    os: "windows".to_owned(),
+                    online: false,
+                    inbox_online: false,
+                    cert_sha256: "2".repeat(64),
+                    inbox_pubkey: "C".repeat(44),
+                },
+            );
+
+            let selected = super::select_live_wol_bridges(&candidates, Some(&live));
+            assert_eq!(selected.len(), 2);
+            // Paused Windows PC with inbox_online=true ranks first, Android phone with inbox_online=true ranks second,
+            // Dead Laptop with online=false & inbox_online=false is excluded even though cached_online was true.
+            assert_eq!(selected[0].1, "VLX-PAUS-2222");
+            assert_eq!(selected[1].1, "VLX-PHON-1111");
+        }
+
+        #[test]
+        fn active_client_phone_detection_and_dnd_balloon_suppression_behave_strictly() {
+            let items = vec![
+                ComboEntry::RemoteFriend {
+                    entry: FriendEntry {
+                        velox_id: "VLX-ANDR-1111".to_owned(),
+                        user_tag: None,
+                        name: "Pixel 9 Pro".to_owned(),
+                        cert_sha256: "0".repeat(64),
+                        friend_secret: "ABCD-EFGH-IJKL-MNOP".to_owned(),
+                        access: FriendAccess::AskApproval,
+                        os: "android".to_owned(),
+                        port: 47984,
+                        lan_ip: None,
+                        public_endpoint: None,
+                        tailscale_ip: None,
+                        signaling_server: None,
+                        mac_address: None,
+                        inbox_pubkey: None,
+                    },
+                    online: true,
+                    telemetry: Default::default(),
+                },
+                ComboEntry::RemoteFriend {
+                    entry: FriendEntry {
+                        velox_id: "VLX-WINP-2222".to_owned(),
+                        user_tag: None,
+                        name: "Gaming-PC".to_owned(),
+                        cert_sha256: "1".repeat(64),
+                        friend_secret: "QRST-UVWX-2345-6789".to_owned(),
+                        access: FriendAccess::AskApproval,
+                        os: "windows".to_owned(),
+                        port: 47984,
+                        lan_ip: None,
+                        public_endpoint: None,
+                        tailscale_ip: None,
+                        signaling_server: None,
+                        mac_address: None,
+                        inbox_pubkey: None,
+                    },
+                    online: true,
+                    telemetry: Default::default(),
+                },
+            ];
+            // Known Android peer -> true; known Windows PC -> false; unknown guest PC -> false!
+            assert!(super::combo_items_match_android_peer(&items, "Pixel 9 Pro"));
+            assert!(!super::combo_items_match_android_peer(&items, "Gaming-PC"));
+            assert!(!super::combo_items_match_android_peer(
+                &items,
+                "Unknown Guest Laptop"
+            ));
+
+            // DND balloon suppression requires BOTH follow_phone_dnd=true AND phone dnd_enabled=true.
+            let dnd_on = crate::service::AetherPhoneStateIpc {
+                client_id: 1,
+                device_name: "Pixel 9 Pro".to_owned(),
+                dnd_enabled: true,
+                torch_on: false,
+                ringer_mode: velox_core::protocol::AetherRingerMode::Normal,
+                media_volume_pct: 50,
+                call_state: velox_core::protocol::AetherCallState::Idle,
+                caller_label: None,
+                battery_pct: Some(12),
+                charging: false,
+                storage_used_gb: None,
+                storage_total_gb: None,
+                network_label: None,
+                updated_unix: 1_700_000_000,
+            };
+            let mut dnd_off = dnd_on.clone();
+            dnd_off.dnd_enabled = false;
+            assert!(super::should_suppress_balloon_for_phone_dnd(
+                true,
+                Some(&dnd_on)
+            ));
+            assert!(!super::should_suppress_balloon_for_phone_dnd(
+                false,
+                Some(&dnd_on)
+            ));
+            assert!(!super::should_suppress_balloon_for_phone_dnd(
+                true,
+                Some(&dnd_off)
+            ));
+            assert!(!super::should_suppress_balloon_for_phone_dnd(true, None));
         }
     }
 }

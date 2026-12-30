@@ -159,6 +159,8 @@ fun QuickControlsPanel(
     onToggleAudioMute: () -> Unit = {},
     fileTransferActive: Boolean = false,
     onOpenFileTransfer: () -> Unit = {},
+    onOpenDrop: () -> Unit = {},
+    onOpenActivity: () -> Unit = {},
     onSendClipboardNow: () -> Unit = {},
     hostMediaState: HostMediaState = HostMediaState(),
     onMediaControlV2: (FfiRemoteMediaAction?, Int?, Boolean?) -> Unit = { _, _, _ -> },
@@ -167,6 +169,9 @@ fun QuickControlsPanel(
     onOpenUrlOnPc: (String) -> Unit = {},
     laserModeEnabled: Boolean = false,
     onToggleLaserMode: () -> Unit = {},
+    gamepadOverlayEnabled: Boolean = false,
+    onToggleGamepadOverlay: () -> Unit = {},
+    onEnterPip: (() -> Unit)? = null,
 ) {
     var keysExpanded by remember(hostPlatform) { mutableStateOf(ctrlSticky || altSticky) }
     var pcActionsExpanded by remember(hostPlatform) { mutableStateOf(false) }
@@ -250,6 +255,7 @@ fun QuickControlsPanel(
                         if (audioMuted) append(" · $mutedLabel")
                         if (micEnabled) append(" · Mic")
                         if (laserModeEnabled) append(" · Laser")
+                        if (gamepadOverlayEnabled) append(" · Gamepad")
                         if (privacyModeEnabled && hostPlatform != FfiPlatform.ANDROID) {
                             append(" · $blackScreenLabel")
                         }
@@ -350,6 +356,33 @@ fun QuickControlsPanel(
                     onClick = {
                         onSendClipboardNow()
                         onDismiss()
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                QuickActionTile(
+                    title = tr("Drop"),
+                    subtitle = tr("Chat rapida"),
+                    active = false,
+                    onClick = {
+                        onDismiss()
+                        onOpenDrop()
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+
+                QuickActionTile(
+                    title = tr("Activity"),
+                    subtitle = tr("Cronologia unificata"),
+                    active = false,
+                    onClick = {
+                        onDismiss()
+                        onOpenActivity()
                     },
                     modifier = Modifier.weight(1f),
                 )
@@ -469,6 +502,47 @@ fun QuickControlsPanel(
                         onClick = { onSwitchDisplay(nextDisplay.index.toInt()) },
                         modifier = Modifier.weight(1f),
                     )
+                }
+            }
+
+            // On-Screen Gamepad Overlay over live video + Picture-in-Picture (PiP)
+            if (hostPlatform != FfiPlatform.ANDROID || onEnterPip != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (hostPlatform != FfiPlatform.ANDROID) {
+                        QuickActionTile(
+                            title = tr("Gamepad"),
+                            subtitle = if (gamepadOverlayEnabled) {
+                                tr("Overlay attivo")
+                            } else {
+                                tr("Controller su schermo")
+                            },
+                            active = gamepadOverlayEnabled,
+                            showIndicatorDot = gamepadOverlayEnabled,
+                            trailingBadgeText = if (gamepadOverlayEnabled) "ON" else null,
+                            onClick = {
+                                val turningOn = !gamepadOverlayEnabled
+                                onToggleGamepadOverlay()
+                                if (turningOn) onDismiss()
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    if (onEnterPip != null) {
+                        QuickActionTile(
+                            title = tr("PiP"),
+                            subtitle = tr("Finestra mobile"),
+                            active = false,
+                            onClick = {
+                                onDismiss()
+                                onEnterPip()
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
             }
 

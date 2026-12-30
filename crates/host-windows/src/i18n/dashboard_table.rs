@@ -365,6 +365,166 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         "Kick ospite" => "Kick guest",
         "Kick & Blocca (5m)" => "Kick & Block (5m)",
 
+        // ── TwinDesk × Aether Glass: Sidebar, Theme, Activity, Drop, Zero-Install QR Share ──
+        "Condividi" => "Share",
+        "Tutti i dispositivi" => "All devices",
+        "Invia file" => "Send files",
+        "Rilascia file qui" => "Drop files here",
+        "Tema" => "Theme",
+        "Aspetto chiaro, scuro o automatico con Windows" => {
+            "Light, dark, or automatic Windows appearance"
+        }
+        "Scuro" => "Dark",
+        "Chiaro" => "Light",
+        "Sistema" => "System",
+        "Stile" => "Style",
+        "Superfici Glass con aurora oppure Simple minimale" => {
+            "Frosted Glass with aurora or clean flat Simple"
+        }
+        "Accento" => "Accent",
+        "Colore principale di pulsanti, pillole attive e Drop" => {
+            "Primary accent for buttons, active pills, and Drop"
+        }
+        "Cronologia unificata di Appunti, Notifiche, File e Drop" => {
+            "Unified timeline of Clipboard, Notifications, Files, and Drop"
+        }
+        "Tutti" => "All",
+        "File" => "Files",
+        "Chiamata" => "Call",
+        "Filtra attività..." => "Filter activity...",
+        "Nessuna attività recente" => "No recent activity",
+        "Appunti, notifiche, file e messaggi Drop appariranno qui in ordine cronologico" => {
+            "Clipboard items, notifications, files, and Drop messages will appear here chronologically"
+        }
+        "A: Tutti" => "To: All",
+        "Invia note, link e file istantaneamente a tutti i tuoi dispositivi connessi" => {
+            "Send notes, links, and files instantly across all your connected devices"
+        }
+        "Nessun messaggio Drop" => "No Drop messages yet",
+        "Scrivi un messaggio qui sotto o allega un file per condividerlo con i tuoi dispositivi" => {
+            "Type a message below or attach a file to share it with your devices"
+        }
+        "+ File" => "+ File",
+        "Scrivi un messaggio o incolla un link per Drop..." => {
+            "Type a message or paste a link for Drop..."
+        }
+        "Inquadra il QR dal telefono o condividi file e testo senza app" => {
+            "Scan the QR from your phone or share files and text with no app required"
+        }
+        "CONDIVIDI FILE O TESTO VIA QR (SENZA APP)" => "SHARE FILE OR TEXT VIA QR (NO APP)",
+        "Genera un QR temporaneo sulla tua rete LAN: qualsiasi telefono può scaricare il file o copiare il testo dal browser." => {
+            "Generate a temporary LAN QR code: any phone can download the file or copy text right in the browser."
+        }
+        "Scegli file…" => "Choose file…",
+        "Condividi appunti" => "Share clipboard",
+        "CONDIVISIONE QR ATTIVA (SENZA APP)" => "QR SHARE ACTIVE (NO APP)",
+        "CONDIVISIONE FILE VIA QR (SENZA APP)" => "FILE QR SHARE ACTIVE (NO APP)",
+        "Copia link" => "Copy link",
+        "Ferma" => "Stop",
+
+        // ── Fase B: Phone Quick Actions, Notification Mute & General Intelligence Settings ──
+        "Squilla" => "Ring",
+        "Torcia" => "Torch",
+        "Suoneria" => "Ringer",
+        "Vibra" => "Vibrate",
+        "Silenzioso" => "Silent",
+        "Silenzia" => "Mute",
+        "Riattiva" => "Unmute",
+        "Auto-OTP 2FA" => "Auto-OTP 2FA",
+        "Copia automaticamente i codici 2FA ricevuti dal telefono negli appunti" => {
+            "Automatically copy 2FA codes received from your phone to clipboard"
+        }
+        "Pausa media su chiamata" => "Pause media on call",
+        "Metti in pausa musica o video su questo PC durante le chiamate" => {
+            "Pause music or video on this PC during phone calls"
+        }
+        "Avvisi batteria" => "Battery alerts",
+        "Notifica quando il telefono connesso è scarico (≤15%) o carico (100%)" => {
+            "Notify when the connected phone is low (≤15%) or fully charged (100%)"
+        }
+        "Menu click destro Explorer" => "Explorer right-click menu",
+        "Aggiungi «Invia con Velox» e «Condividi via QR» al menu di Windows" => {
+            "Add «Send with Velox» and «Share via QR» to the Windows context menu"
+        }
+
+        // Fase B2 — Telefono (Foto/Messaggi/Contatti), Velox Web, Notchie & KVM Pro
+        "Telefono" => "Phone",
+        "Foto" => "Photos",
+        "Messaggi" => "Messages",
+        "Contatti" => "Contacts",
+        "Aggiorna" => "Refresh",
+        "Backup nuove" => "Backup new",
+        "Backup…" => "Backing up…",
+        "Scatta foto" => "Take photo",
+        "Scansiona doc" => "Scan doc",
+        "Salva" => "Save",
+        "Salvata" => "Saved",
+        "Chiama" => "Call",
+        "Scrivi un SMS…" => "Type an SMS…",
+        "Connetti il tuo telefono Android per accedere a foto, SMS e contatti" => {
+            "Connect your Android phone to browse photos, SMS, and contacts"
+        }
+        "Nessun telefono collegato" => "No phone connected",
+        "Collega il tuo smartphone Android con Velox per sfogliare foto, inviare SMS e avviare chiamate direttamente dal PC." => {
+            "Connect your Android phone with Velox to browse photos, send SMS, and place calls directly from your PC."
+        }
+        "Permesso Foto richiesto sul telefono" => "Photos permission required on phone",
+        "Apri Velox sul telefono Android e consenti l'accesso a Foto e media, poi clicca Aggiorna." => {
+            "Open Velox on your Android phone and allow Photos & media access, then click Refresh."
+        }
+        "Nessuna foto caricata" => "No photos loaded",
+        "Clicca Aggiorna per caricare le ultime foto dal telefono oppure usa Scatta foto." => {
+            "Click Refresh to load recent photos from your phone or use Take photo."
+        }
+        "Permesso SMS richiesto sul telefono" => "SMS permission required on phone",
+        "Apri Velox sul telefono Android e consenti lettura/invio SMS, poi clicca Aggiorna." => {
+            "Open Velox on your Android phone and allow SMS read/send access, then click Refresh."
+        }
+        "Nessun messaggio. Clicca Aggiorna." => "No messages. Click Refresh.",
+        "Seleziona una conversazione SMS a sinistra" => "Select an SMS conversation on the left",
+        "Permesso Contatti richiesto sul telefono" => "Contacts permission required on phone",
+        "Apri Velox sul telefono Android e consenti l'accesso ai Contatti, poi clicca Aggiorna." => {
+            "Open Velox on your Android phone and allow Contacts access, then click Refresh."
+        }
+        "Nessun contatto caricato" => "No contacts loaded",
+        "Clicca Aggiorna per sincronizzare la rubrica dal tuo telefono." => {
+            "Click Refresh to sync contacts from your phone."
+        }
+        "Modalità Invisibile attiva: riattiva Online nella barra laterale per accettare nuove connessioni." => {
+            "Invisible mode is active: switch back to Online in the sidebar to accept new connections."
+        }
+        "VELOX WEB — IPHONE, MAC & LINUX (SENZA APP)" => {
+            "VELOX WEB — IPHONE, MAC & LINUX (NO APP)"
+        }
+        "Apri schermo live, touchpad, audio, appunti, Drop e caricamento file da qualsiasi browser in rete LAN (zero installazione)." => {
+            "Open live screen, touchpad, audio, clipboard, Drop, and file upload from any browser on your LAN (zero install)."
+        }
+        "Avvia Velox Web" => "Start Velox Web",
+        "Avvio Velox Web…" => "Starting Velox Web…",
+        "VELOX WEB ATTIVO — IPHONE, MAC & LINUX" => "VELOX WEB ACTIVE — IPHONE, MAC & LINUX",
+        "Nessun browser connesso" => "No browsers connected",
+        "1 browser connesso" => "1 browser connected",
+        "Notchie (Dynamic Island)" => "Notchie (Dynamic Island)",
+        "Pillola flottante in alto con media, telefono e scaffale file (Ctrl+Alt+N)" => {
+            "Top floating pill with media, phone controls, and file shelf (Ctrl+Alt+N)"
+        }
+        "Segui Non Disturbare telefono" => "Follow phone Do Not Disturb",
+        "Silenzia i popup di Velox sul PC quando il telefono è in Non Disturbare" => {
+            "Silence Velox popups on this PC while your phone is in Do Not Disturb"
+        }
+        "Resistenza bordo KVM" => "KVM Edge Resistance",
+        "Ritardo al bordo schermo per evitare passaggi accidentali" => {
+            "Dwell delay at screen edge to prevent accidental crossings"
+        }
+        "Protezione arrivo KVM" => "KVM Arrival Guard",
+        "Tempo di grazia dopo l'arrivo prima del rientro sul bordo opposto" => {
+            "Grace cooldown after arriving before returning across the opposite edge"
+        }
+        "Salto rapido KVM (Ctrl+Alt+J)" => "KVM Quick Jump (Ctrl+Alt+J)",
+        "Salta istantaneamente al dispositivo KVM con Ctrl+Alt+J" => {
+            "Jump instantly to the KVM device with Ctrl+Alt+J"
+        }
+
         _ => return None,
     })
 }

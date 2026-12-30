@@ -51,6 +51,30 @@ pub struct KvmEdgeConfig {
     pub target_friend: FriendEntry,
 }
 
+/// Pro crossing-control tuning parameters for [`EdgeKvmController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvmTuningConfig {
+    /// Dwell duration in milliseconds the cursor must remain pressed against the outer edge
+    /// before crossing (`0` = instant crossing).
+    pub edge_resistance_ms: u16,
+    /// Cooldown in milliseconds after returning from the remote peer during which edge
+    /// re-crossing is ignored to prevent accidental bounce-back (`0` = disabled).
+    pub arrival_guard_ms: u16,
+    /// Enables the `Ctrl+Alt+J` Jump-to-Peer hotkey (with `AltGr` exclusion) to immediately
+    /// engage KVM remote control without touching the screen edge.
+    pub jump_hotkey_enabled: bool,
+}
+
+impl Default for KvmTuningConfig {
+    fn default() -> Self {
+        Self {
+            edge_resistance_ms: 80,
+            arrival_guard_ms: 250,
+            jump_hotkey_enabled: true,
+        }
+    }
+}
+
 /// Primary monitor bounds in virtual-screen pixels (`left..right`, `top..bottom`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenRect {
@@ -213,6 +237,62 @@ pub fn outer_desktop_edge_cross_allowed(
     Some((display_index, norm_pos))
 }
 
+/// Resolves the monitor `(display_index, rect)` owning the configured outer desktop `edge`
+/// across a multi-monitor topology (so manual engage via `Ctrl+Alt+J` / `Ctrl+Alt+S` always
+/// restores the cursor on exit to the true outer desktop edge rather than an internal bezel).
+pub fn outer_edge_owner_monitor(
+    monitors: &[ScreenRect],
+    primary_rect: ScreenRect,
+    edge: KvmEdge,
+) -> (u8, ScreenRect) {
+    if edge == KvmEdge::Off || monitors.is_empty() {
+        return (0, primary_rect);
+    }
+
+    let mut best: Option<(usize, ScreenRect)> = None;
+    for (idx, &m) in monitors.iter().enumerate() {
+        if m.right <= m.left || m.bottom <= m.top {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((_, cur)) => match edge {
+                KvmEdge::Right => m.right > cur.right,
+                KvmEdge::Left => m.left < cur.left,
+                KvmEdge::Top => m.top < cur.top,
+                KvmEdge::Bottom => m.bottom > cur.bottom,
+                KvmEdge::Off => false,
+            },
+        };
+        if better {
+            best = Some((idx, m));
+        }
+    }
+
+    match best {
+        Some((idx, rect)) => {
+            let display_index = u8::try_from(idx)
+                .unwrap_or(MAX_AETHER_KVM_MONITORS - 1)
+                .min(MAX_AETHER_KVM_MONITORS - 1);
+            (display_index, rect)
+        }
+        None => (0, primary_rect),
+    }
+}
+
+/// Routing decision for a physical keyboard transition (`WM_KEYDOWN`/`WM_SYSKEYDOWN` or
+/// `WM_KEYUP`/`WM_SYSKEYUP`) after global hotkey and triple-Esc handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvmKeyDecision {
+    /// Pass event through to local Windows (`CallNextHookEx`).
+    PassLocal,
+    /// Swallow event locally without forwarding to remote (e.g. Windows auto-repeat of a key
+    /// still physically held from before engaging KVM).
+    SwallowIgnore,
+    /// Swallow event locally and forward `InputEvent::Key` to the remote PC.
+    ForwardRemote,
+}
+
 /// Outcome of processing a single mouse move in [`KvmEdgeState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EdgeMoveOutcome {
@@ -254,6 +334,7 @@ pub enum DisengageReason {
 #[derive(Debug)]
 pub struct KvmEdgeState {
     edge: KvmEdge,
+    tuning: KvmTuningConfig,
     engaged: bool,
     engaged_at: Option<Instant>,
     edge_dwell_since: Option<Instant>,
@@ -268,14 +349,20 @@ pub struct KvmEdgeState {
     last_edge_norm_pos: u16,
     esc_down: bool,
     esc_press_times: VecDeque<Instant>,
+    locally_held_keys: HashSet<(u16, bool)>,
     pressed_keys: HashSet<(u16, bool)>,
     pressed_buttons: Vec<MouseButton>,
 }
 
 impl KvmEdgeState {
     pub fn new(edge: KvmEdge) -> Self {
+        Self::new_with_tuning(edge, KvmTuningConfig::default())
+    }
+
+    pub fn new_with_tuning(edge: KvmEdge, tuning: KvmTuningConfig) -> Self {
         Self {
             edge,
+            tuning,
             engaged: false,
             engaged_at: None,
             edge_dwell_since: None,
@@ -290,9 +377,31 @@ impl KvmEdgeState {
             last_edge_norm_pos: 32_768,
             esc_down: false,
             esc_press_times: VecDeque::with_capacity(EMERGENCY_ESC_PRESSES + 1),
+            locally_held_keys: HashSet::new(),
             pressed_keys: HashSet::new(),
             pressed_buttons: Vec::new(),
         }
+    }
+
+    pub fn tuning(&self) -> KvmTuningConfig {
+        self.tuning
+    }
+
+    pub fn edge_resistance(&self) -> Duration {
+        Duration::from_millis(u64::from(self.tuning.edge_resistance_ms))
+    }
+
+    pub fn arrival_guard(&self) -> Duration {
+        Duration::from_millis(u64::from(self.tuning.arrival_guard_ms))
+    }
+
+    fn arm_arrival_guard(&mut self, now: Instant) {
+        let guard = self.arrival_guard();
+        self.reengage_cooldown_until = if guard.is_zero() {
+            None
+        } else {
+            Some(now + guard)
+        };
     }
 
     pub fn edge(&self) -> KvmEdge {
@@ -398,39 +507,43 @@ impl KvmEdgeState {
                 return EdgeMoveOutcome::StayLocal;
             }
             if Self::is_at_edge(self.edge, x, y, outer_rect) {
-                match self.edge_dwell_since {
-                    None => {
-                        self.edge_dwell_since = Some(now);
-                        return EdgeMoveOutcome::StayLocal;
-                    }
-                    Some(since) if now.saturating_duration_since(since) < EDGE_DWELL_DURATION => {
-                        return EdgeMoveOutcome::StayLocal;
-                    }
-                    Some(_) => {
-                        let (ax, ay) = primary_rect.center();
-                        if !park_cursor(ax, ay) {
-                            self.edge_dwell_since = None;
-                            self.reengage_cooldown_until = Some(now + REENGAGE_COOLDOWN);
-                            return EdgeMoveOutcome::StayLocal;
+                let resistance = self.edge_resistance();
+                let ready = if resistance.is_zero() {
+                    true
+                } else {
+                    match self.edge_dwell_since {
+                        None => {
+                            self.edge_dwell_since = Some(now);
+                            false
                         }
-                        let (vx, vy) = Self::entry_virtual_coords(self.edge, x, y, outer_rect);
-                        self.engaged = true;
-                        self.engaged_at = Some(now);
-                        self.edge_dwell_since = None;
-                        self.vx = vx;
-                        self.vy = vy;
-                        self.anchor_x = ax;
-                        self.anchor_y = ay;
-                        self.esc_press_times.clear();
-                        let (x_norm, y_norm) = self.virtual_norm();
-                        return EdgeMoveOutcome::Engaged {
-                            x_norm,
-                            y_norm,
-                            anchor_x: ax,
-                            anchor_y: ay,
-                        };
+                        Some(since) => now.saturating_duration_since(since) >= resistance,
                     }
+                };
+                if !ready {
+                    return EdgeMoveOutcome::StayLocal;
                 }
+                let (ax, ay) = primary_rect.center();
+                if !park_cursor(ax, ay) {
+                    self.edge_dwell_since = None;
+                    self.reengage_cooldown_until = Some(now + REENGAGE_COOLDOWN);
+                    return EdgeMoveOutcome::StayLocal;
+                }
+                let (vx, vy) = Self::entry_virtual_coords(self.edge, x, y, outer_rect);
+                self.engaged = true;
+                self.engaged_at = Some(now);
+                self.edge_dwell_since = None;
+                self.vx = vx;
+                self.vy = vy;
+                self.anchor_x = ax;
+                self.anchor_y = ay;
+                self.esc_press_times.clear();
+                let (x_norm, y_norm) = self.virtual_norm();
+                return EdgeMoveOutcome::Engaged {
+                    x_norm,
+                    y_norm,
+                    anchor_x: ax,
+                    anchor_y: ay,
+                };
             } else {
                 self.edge_dwell_since = None;
                 self.edge_dwell_display = None;
@@ -472,9 +585,10 @@ impl KvmEdgeState {
             let (restore_x, restore_y) = self.local_restore_point(outer_rect);
             self.engaged = false;
             self.engaged_at = None;
+            self.active_entry_rect = None;
             self.edge_dwell_since = None;
             self.edge_dwell_display = None;
-            self.reengage_cooldown_until = Some(now + REENGAGE_COOLDOWN);
+            self.arm_arrival_guard(now);
             self.esc_press_times.clear();
             return EdgeMoveOutcome::Disengaged {
                 restore_x,
@@ -522,60 +636,63 @@ impl KvmEdgeState {
             if let Some((display_index, norm_pos)) =
                 outer_desktop_edge_cross_allowed(monitors, x, y, self.edge)
             {
-                if self.edge_dwell_display != Some(display_index) {
+                let resistance = self.edge_resistance();
+                let ready = if resistance.is_zero() {
+                    true
+                } else if self.edge_dwell_display != Some(display_index) {
                     self.edge_dwell_since = Some(now);
                     self.edge_dwell_display = Some(display_index);
+                    false
+                } else {
+                    match self.edge_dwell_since {
+                        None => {
+                            self.edge_dwell_since = Some(now);
+                            self.edge_dwell_display = Some(display_index);
+                            false
+                        }
+                        Some(since) => now.saturating_duration_since(since) >= resistance,
+                    }
+                };
+                if !ready {
                     return EdgeMoveOutcome::StayLocal;
                 }
-                match self.edge_dwell_since {
-                    None => {
-                        self.edge_dwell_since = Some(now);
-                        self.edge_dwell_display = Some(display_index);
-                        return EdgeMoveOutcome::StayLocal;
-                    }
-                    Some(since) if now.saturating_duration_since(since) < EDGE_DWELL_DURATION => {
-                        return EdgeMoveOutcome::StayLocal;
-                    }
-                    Some(_) => {
-                        let (ax, ay) = primary_rect.center();
-                        if !park_cursor(ax, ay) {
-                            self.edge_dwell_since = None;
-                            self.edge_dwell_display = None;
-                            self.reengage_cooldown_until = Some(now + REENGAGE_COOLDOWN);
-                            return EdgeMoveOutcome::StayLocal;
-                        }
-                        let (vx, vy) = match self.edge {
-                            KvmEdge::Right => (REMOTE_ENTRY_INSET_NORM, f64::from(norm_pos)),
-                            KvmEdge::Left => {
-                                (65_535.0 - REMOTE_ENTRY_INSET_NORM, f64::from(norm_pos))
-                            }
-                            KvmEdge::Bottom => (f64::from(norm_pos), REMOTE_ENTRY_INSET_NORM),
-                            KvmEdge::Top => {
-                                (f64::from(norm_pos), 65_535.0 - REMOTE_ENTRY_INSET_NORM)
-                            }
-                            KvmEdge::Off => (32_768.0, 32_768.0),
-                        };
-                        self.engaged = true;
-                        self.engaged_at = Some(now);
-                        self.edge_dwell_since = None;
-                        self.edge_dwell_display = None;
-                        self.vx = vx;
-                        self.vy = vy;
-                        self.anchor_x = ax;
-                        self.anchor_y = ay;
-                        self.active_display_index = display_index;
-                        self.active_entry_rect = monitors.get(usize::from(display_index)).copied();
-                        self.last_edge_norm_pos = norm_pos;
-                        self.esc_press_times.clear();
-                        let (x_norm, y_norm) = self.virtual_norm();
-                        return EdgeMoveOutcome::Engaged {
-                            x_norm,
-                            y_norm,
-                            anchor_x: ax,
-                            anchor_y: ay,
-                        };
-                    }
+                let (ax, ay) = primary_rect.center();
+                if !park_cursor(ax, ay) {
+                    self.edge_dwell_since = None;
+                    self.edge_dwell_display = None;
+                    self.reengage_cooldown_until = Some(now + REENGAGE_COOLDOWN);
+                    return EdgeMoveOutcome::StayLocal;
                 }
+                let (vx, vy) = match self.edge {
+                    KvmEdge::Right => (REMOTE_ENTRY_INSET_NORM, f64::from(norm_pos)),
+                    KvmEdge::Left => {
+                        (65_535.0 - REMOTE_ENTRY_INSET_NORM, f64::from(norm_pos))
+                    }
+                    KvmEdge::Bottom => (f64::from(norm_pos), REMOTE_ENTRY_INSET_NORM),
+                    KvmEdge::Top => {
+                        (f64::from(norm_pos), 65_535.0 - REMOTE_ENTRY_INSET_NORM)
+                    }
+                    KvmEdge::Off => (32_768.0, 32_768.0),
+                };
+                self.engaged = true;
+                self.engaged_at = Some(now);
+                self.edge_dwell_since = None;
+                self.edge_dwell_display = None;
+                self.vx = vx;
+                self.vy = vy;
+                self.anchor_x = ax;
+                self.anchor_y = ay;
+                self.active_display_index = display_index;
+                self.active_entry_rect = monitors.get(usize::from(display_index)).copied();
+                self.last_edge_norm_pos = norm_pos;
+                self.esc_press_times.clear();
+                let (x_norm, y_norm) = self.virtual_norm();
+                return EdgeMoveOutcome::Engaged {
+                    x_norm,
+                    y_norm,
+                    anchor_x: ax,
+                    anchor_y: ay,
+                };
             } else {
                 self.edge_dwell_since = None;
                 self.edge_dwell_display = None;
@@ -608,8 +725,12 @@ impl KvmEdgeState {
 
     /// Manually engages KVM (e.g. via `Ctrl+Alt+S` toggle) centered on the remote monitor,
     /// calling `park_cursor(anchor_x, anchor_y)` **BEFORE** confirming `engaged = true`.
+    ///
+    /// Uses `monitors` to resolve the monitor owning the configured outer desktop edge so exiting
+    /// KVM always restores the local cursor to that outer edge (never an internal primary bezel).
     pub fn try_engage_manual<F>(
         &mut self,
+        monitors: &[ScreenRect],
         primary_rect: ScreenRect,
         now: Instant,
         park_cursor: F,
@@ -621,6 +742,8 @@ impl KvmEdgeState {
         if !park_cursor(ax, ay) {
             return None;
         }
+        let (owner_display_index, owner_rect) =
+            outer_edge_owner_monitor(monitors, primary_rect, self.edge);
         self.engaged = true;
         self.engaged_at = Some(now);
         self.edge_dwell_since = None;
@@ -629,8 +752,8 @@ impl KvmEdgeState {
         self.vy = 32_768.0;
         self.anchor_x = ax;
         self.anchor_y = ay;
-        self.active_display_index = 0;
-        self.active_entry_rect = Some(primary_rect);
+        self.active_display_index = owner_display_index;
+        self.active_entry_rect = Some(owner_rect);
         self.last_edge_norm_pos = 32_768;
         self.esc_press_times.clear();
         let (x_norm, y_norm) = self.virtual_norm();
@@ -639,11 +762,34 @@ impl KvmEdgeState {
 
     /// Manually engages KVM (infallible helper for unit tests).
     pub fn engage_manual(&mut self, rect: ScreenRect, now: Instant) -> (u16, u16, i32, i32) {
-        self.try_engage_manual(rect, now, |_, _| true)
+        self.try_engage_manual(&[rect], rect, now, |_, _| true)
             .unwrap_or_else(|| {
                 let (ax, ay) = rect.center();
                 (32_768, 32_768, ax, ay)
             })
+    }
+
+    /// Immediately engages remote KVM via the Jump-to-Peer hotkey (`Ctrl+Alt+J`) without
+    /// touching a screen edge (and bypassing arrival guard), when `jump_hotkey_enabled` is true.
+    pub fn try_jump_hotkey_engage<F>(
+        &mut self,
+        modifiers: &KvmModifierState,
+        vk: u16,
+        monitors: &[ScreenRect],
+        primary_rect: ScreenRect,
+        now: Instant,
+        park_cursor: F,
+    ) -> Option<(u16, u16, i32, i32)>
+    where
+        F: FnOnce(i32, i32) -> bool,
+    {
+        if self.engaged || self.edge == KvmEdge::Off {
+            return None;
+        }
+        if !modifiers.is_jump_to_peer_hotkey(vk, self.tuning.jump_hotkey_enabled) {
+            return None;
+        }
+        self.try_engage_manual(monitors, primary_rect, now, park_cursor)
     }
 
     /// Forces immediate disengagement (hotkey toggle, triple-Esc, disconnect, or stop),
@@ -654,15 +800,17 @@ impl KvmEdgeState {
         now: Instant,
     ) -> ((i32, i32), Vec<InputEvent>) {
         let restore = if self.engaged {
-            self.local_restore_point(rect)
+            let restore_rect = self.active_entry_rect.unwrap_or(rect);
+            self.local_restore_point(restore_rect)
         } else {
             rect.center()
         };
         self.engaged = false;
         self.engaged_at = None;
+        self.active_entry_rect = None;
         self.edge_dwell_since = None;
         self.edge_dwell_display = None;
-        self.reengage_cooldown_until = Some(now + REENGAGE_COOLDOWN);
+        self.arm_arrival_guard(now);
         self.esc_press_times.clear();
         let releases = self.drain_release_events();
         (restore, releases)
@@ -693,6 +841,76 @@ impl KvmEdgeState {
         } else {
             false
         }
+    }
+
+    pub fn is_locally_held_key(&self, scan_code: u16, extended: bool) -> bool {
+        self.locally_held_keys.contains(&(scan_code, extended))
+    }
+
+    /// Seeds `locally_held_keys` with Ctrl/Alt modifiers already physically held at hook startup
+    /// so an immediate engage before those keys are lifted cannot leak auto-repeats into
+    /// `pressed_keys` or swallow their physical `KEYUP`.
+    pub fn seed_locally_held_modifiers(&mut self, modifiers: &KvmModifierState) {
+        if modifiers.lctrl_down {
+            self.locally_held_keys.insert((0x1D, false));
+        }
+        if modifiers.rctrl_down {
+            self.locally_held_keys.insert((0x1D, true));
+        }
+        if modifiers.lalt_down {
+            self.locally_held_keys.insert((0x38, false));
+        }
+        if modifiers.ralt_down {
+            self.locally_held_keys.insert((0x38, true));
+        }
+    }
+
+    /// Routes a physical keyboard transition while keeping `locally_held_keys` and `pressed_keys`
+    /// strictly separated:
+    /// - When `!engaged`: tracks physical local presses/releases in `locally_held_keys` and passes
+    ///   events through to local Windows (`PassLocal`).
+    /// - When `engaged`: if a key is still in `locally_held_keys` (e.g. `Ctrl`/`Alt` held across
+    ///   `Ctrl+Alt+J` / `Ctrl+Alt+S` or a key held across an edge crossing), Windows auto-repeat
+    ///   `KEYDOWN` is ignored (`SwallowIgnore`, NEVER added to `pressed_keys`), and the physical
+    ///   `KEYUP` removes it from `locally_held_keys` and returns `PassLocal` (`CallNextHookEx`) so
+    ///   local Windows always receives the release cleanly.
+    pub fn process_key_event(
+        &mut self,
+        scan_code: u16,
+        extended: bool,
+        pressed: bool,
+    ) -> KvmKeyDecision {
+        if !self.engaged {
+            if scan_code != 0 {
+                if pressed {
+                    self.locally_held_keys.insert((scan_code, extended));
+                } else {
+                    self.locally_held_keys.remove(&(scan_code, extended));
+                }
+            }
+            return KvmKeyDecision::PassLocal;
+        }
+
+        if scan_code == 0 {
+            return KvmKeyDecision::SwallowIgnore;
+        }
+
+        if self.locally_held_keys.contains(&(scan_code, extended)) {
+            if pressed {
+                return KvmKeyDecision::SwallowIgnore;
+            }
+            self.locally_held_keys.remove(&(scan_code, extended));
+            return KvmKeyDecision::PassLocal;
+        }
+
+        // Safety net for a key pressed locally before the hook started: never swallow an orphan
+        // key-up that was never pressed remotely.
+        if !pressed && !self.is_remote_key_pressed(scan_code, extended) {
+            return KvmKeyDecision::PassLocal;
+        }
+
+        self.track_remote_key(scan_code, extended, pressed);
+        KvmKeyDecision::ForwardRemote
     }
 
     pub fn is_remote_key_pressed(&self, scan_code: u16, extended: bool) -> bool {
@@ -760,6 +978,7 @@ impl KvmModifierState {
     pub const VK_RCONTROL: u16 = 0xA3;
     pub const VK_LMENU: u16 = 0xA4;
     pub const VK_RMENU: u16 = 0xA5;
+    pub const VK_J: u16 = b'J' as u16;
 
     pub fn on_key(&mut self, vk: u16, extended: bool, pressed: bool) {
         match vk {
@@ -785,12 +1004,17 @@ impl KvmModifierState {
         }
     }
 
-    /// Returns `true` when `Ctrl+Alt` is held for the `Ctrl+Alt+S` toggle shortcut,
+    /// Returns `true` when `Ctrl+Alt` is held for the `Ctrl+Alt+S` / `Ctrl+Alt+J` shortcuts,
     /// explicitly ignoring European/Italian `AltGr` (which emits synthetic `VK_LCONTROL` +
     /// extended `VK_RMENU`).
     pub fn is_ctrl_alt_hotkey_held(&self) -> bool {
         (self.lctrl_down && self.lalt_down && !self.ralt_down)
             || (self.rctrl_down && (self.lalt_down || self.ralt_down))
+    }
+
+    /// Returns `true` when the `Ctrl+Alt+J` Jump-to-Peer hotkey matches (with `AltGr` excluded).
+    pub fn is_jump_to_peer_hotkey(&self, vk: u16, jump_hotkey_enabled: bool) -> bool {
+        jump_hotkey_enabled && vk == Self::VK_J && self.is_ctrl_alt_hotkey_held()
     }
 }
 
@@ -878,7 +1102,7 @@ mod platform {
     use super::{
         format_kvm_client_name, kvm_edge_to_aether, ordered_kvm_candidate_addrs, pack_mouse_abs,
         unpack_mouse_abs, DisengageReason, EdgeMoveOutcome, KvmEdgeConfig, KvmEdgeState,
-        KvmModifierState, KvmStatusCallback, ScreenRect,
+        KvmKeyDecision, KvmModifierState, KvmStatusCallback, KvmTuningConfig, ScreenRect,
     };
 
     const LLMHF_INJECTED: u32 = 0x0000_0001;
@@ -958,6 +1182,7 @@ mod platform {
         mouse_slot: Arc<CoalescedMouseSlot>,
         net_tx: tokio_mpsc::UnboundedSender<KvmNetCmd>,
         s_hotkey_down: bool,
+        j_hotkey_down: bool,
     }
 
     thread_local! {
@@ -1303,6 +1528,14 @@ mod platform {
                     return false;
                 }
 
+                if !rt.state.is_engaged()
+                    && now.saturating_duration_since(rt.monitors_refreshed_at)
+                        >= MONITOR_TOPOLOGY_REFRESH_INTERVAL
+                {
+                    rt.monitors = enumerate_monitor_rects();
+                    rt.monitors_refreshed_at = now;
+                }
+
                 // Instant global toggle shortcut: `Ctrl+Alt+S` (works even while engaged; ignores AltGr).
                 if vk == b'S' as u16 {
                     if pressed && (rt.modifiers.is_ctrl_alt_hotkey_held() || rt.s_hotkey_down) {
@@ -1313,6 +1546,7 @@ mod platform {
                             } else {
                                 let primary_rect = primary_monitor_rect();
                                 let Some((x_norm, y_norm, _, _)) = rt.state.try_engage_manual(
+                                    &rt.monitors,
                                     primary_rect,
                                     now,
                                     park_cursor_checked,
@@ -1340,10 +1574,47 @@ mod platform {
                     }
                 }
 
+                // Jump-to-Peer hotkey: `Ctrl+Alt+J` (when enabled; excludes AltGr) immediately
+                // engages remote KVM without touching any screen edge.
+                if vk == KvmModifierState::VK_J {
+                    if pressed && rt.j_hotkey_down {
+                        return true;
+                    }
+                    if released && rt.j_hotkey_down {
+                        rt.j_hotkey_down = false;
+                        return true;
+                    }
+                    if pressed && !rt.state.is_engaged() {
+                        let primary_rect = primary_monitor_rect();
+                        if let Some((x_norm, y_norm, _, _)) = rt.state.try_jump_hotkey_engage(
+                            &rt.modifiers,
+                            vk,
+                            &rt.monitors,
+                            primary_rect,
+                            now,
+                            park_cursor_checked,
+                        ) {
+                            rt.j_hotkey_down = true;
+                            rt.engaged_flag.store(true, Ordering::Release);
+                            rt.mouse_slot.clear();
+                            let local_monitor_count = local_monitor_count_u8(&rt.monitors);
+                            let _ = rt.net_tx.send(KvmNetCmd::EngageAndSyncClipboard {
+                                initial_move: InputEvent::MouseMoveAbs { x_norm, y_norm },
+                                display_index: rt.state.active_display_index(),
+                                norm_pos: rt.state.last_edge_norm_pos(),
+                                local_monitor_count,
+                                manual: true,
+                            });
+                            return true;
+                        }
+                    }
+                }
+
                 if !rt.state.is_engaged() {
                     if vk == VK_ESCAPE.0 {
                         let _ = rt.state.record_esc_key(pressed, now);
                     }
+                    let _ = rt.state.process_key_event(scan_code, extended, pressed);
                     return false;
                 }
 
@@ -1353,20 +1624,18 @@ mod platform {
                     return true;
                 }
 
-                if scan_code != 0 {
-                    // Never swallow key-ups for keys pressed locally BEFORE engaging (e.g. Ctrl/Alt
-                    // released right after `Ctrl+Alt+S` engages KVM) so local modifiers never stick!
-                    if !pressed && !rt.state.is_remote_key_pressed(scan_code, extended) {
-                        return false;
+                match rt.state.process_key_event(scan_code, extended, pressed) {
+                    KvmKeyDecision::PassLocal => false,
+                    KvmKeyDecision::SwallowIgnore => true,
+                    KvmKeyDecision::ForwardRemote => {
+                        let _ = rt.net_tx.send(KvmNetCmd::Input(InputEvent::Key {
+                            scan_code,
+                            extended,
+                            pressed,
+                        }));
+                        true
                     }
-                    rt.state.track_remote_key(scan_code, extended, pressed);
-                    let _ = rt.net_tx.send(KvmNetCmd::Input(InputEvent::Key {
-                        scan_code,
-                        extended,
-                        pressed,
-                    }));
                 }
-                true
             })
         }))
         .unwrap_or(false);
@@ -1913,6 +2182,7 @@ mod platform {
     /// Active Software KVM Edge-Crossing controller with deterministic teardown on `stop()`/`Drop`.
     pub struct EdgeKvmController {
         config: KvmEdgeConfig,
+        tuning: KvmTuningConfig,
         engaged: Arc<AtomicBool>,
         stopped: AtomicBool,
         hook_tid: Arc<AtomicU32>,
@@ -1925,6 +2195,17 @@ mod platform {
 
     impl EdgeKvmController {
         pub fn start<F>(config: KvmEdgeConfig, status_cb: F) -> Result<Self, String>
+        where
+            F: Fn(String, bool) + Send + Sync + 'static,
+        {
+            Self::start_with_tuning(config, KvmTuningConfig::default(), status_cb)
+        }
+
+        pub fn start_with_tuning<F>(
+            config: KvmEdgeConfig,
+            tuning: KvmTuningConfig,
+            status_cb: F,
+        ) -> Result<Self, String>
         where
             F: Fn(String, bool) + Send + Sync + 'static,
         {
@@ -1980,6 +2261,7 @@ mod platform {
 
             let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<u32, String>>(1);
             let hook_edge = config.edge;
+            let hook_tuning = tuning;
             let hook_engaged = Arc::clone(&engaged);
             let hook_stop_requested = Arc::clone(&stop_requested);
             let hook_force_disengage = Arc::clone(&force_disengage_requested);
@@ -1992,10 +2274,13 @@ mod platform {
                 .spawn(move || {
                     // SAFETY: `GetCurrentThreadId` has no preconditions.
                     let tid = unsafe { GetCurrentThreadId() };
+                    let initial_mods = initial_modifier_state();
+                    let mut initial_state = KvmEdgeState::new_with_tuning(hook_edge, hook_tuning);
+                    initial_state.seed_locally_held_modifiers(&initial_mods);
                     HOOK_RUNTIME.with(|cell| {
                         *cell.borrow_mut() = Some(HookRuntime {
-                            state: KvmEdgeState::new(hook_edge),
-                            modifiers: initial_modifier_state(),
+                            state: initial_state,
+                            modifiers: initial_mods,
                             monitors: enumerate_monitor_rects(),
                             monitors_refreshed_at: Instant::now(),
                             engaged_flag: Arc::clone(&hook_engaged),
@@ -2004,6 +2289,7 @@ mod platform {
                             mouse_slot: Arc::clone(&hook_mouse_slot),
                             net_tx: hook_net_tx.clone(),
                             s_hotkey_down: false,
+                            j_hotkey_down: false,
                         });
                     });
 
@@ -2124,6 +2410,7 @@ mod platform {
                     );
                     Ok(Self {
                         config,
+                        tuning,
                         engaged,
                         stopped: AtomicBool::new(false),
                         hook_tid,
@@ -2156,6 +2443,10 @@ mod platform {
 
         pub fn config(&self) -> &KvmEdgeConfig {
             &self.config
+        }
+
+        pub fn tuning(&self) -> KvmTuningConfig {
+            self.tuning
         }
 
         pub fn is_engaged(&self) -> bool {
@@ -2193,14 +2484,26 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    use super::KvmEdgeConfig;
+    use super::{KvmEdgeConfig, KvmTuningConfig};
 
     pub struct EdgeKvmController {
         config: KvmEdgeConfig,
+        tuning: KvmTuningConfig,
     }
 
     impl EdgeKvmController {
-        pub fn start<F>(_config: KvmEdgeConfig, _status_cb: F) -> Result<Self, String>
+        pub fn start<F>(config: KvmEdgeConfig, status_cb: F) -> Result<Self, String>
+        where
+            F: Fn(String, bool) + Send + Sync + 'static,
+        {
+            Self::start_with_tuning(config, KvmTuningConfig::default(), status_cb)
+        }
+
+        pub fn start_with_tuning<F>(
+            _config: KvmEdgeConfig,
+            _tuning: KvmTuningConfig,
+            _status_cb: F,
+        ) -> Result<Self, String>
         where
             F: Fn(String, bool) + Send + Sync + 'static,
         {
@@ -2209,6 +2512,10 @@ mod platform {
 
         pub fn config(&self) -> &KvmEdgeConfig {
             &self.config
+        }
+
+        pub fn tuning(&self) -> KvmTuningConfig {
+            self.tuning
         }
 
         pub fn is_engaged(&self) -> bool {
@@ -2549,7 +2856,9 @@ mod tests {
         assert!(!st.is_engaged());
 
         // Manual engage also refuses to engage if `SetCursorPos` fails.
-        assert!(st.try_engage_manual(primary, t1 + Duration::from_secs(1), |_, _| false).is_none());
+        assert!(st
+            .try_engage_manual(&[primary], primary, t1 + Duration::from_secs(1), |_, _| false)
+            .is_none());
         assert!(!st.is_engaged());
 
         // After cooldown, outer right edge with successful `SetCursorPos` engages with anchor
@@ -2772,5 +3081,447 @@ mod tests {
         };
         assert_eq!(restore_x, 3839 - LOCAL_REENTRY_INSET_PX);
         assert!((restore_y - 940).abs() <= 2);
+    }
+
+    #[test]
+    fn tuning_edge_resistance_zero_is_instant_and_custom_delay_is_enforced() {
+        let r = rect_1080p();
+        let monitors = [r];
+        let t0 = Instant::now();
+
+        // Default tuning matches 80ms / 250ms / jump enabled.
+        let def = KvmTuningConfig::default();
+        assert_eq!(def.edge_resistance_ms, 80);
+        assert_eq!(def.arrival_guard_ms, 250);
+        assert!(def.jump_hotkey_enabled);
+
+        // 0ms edge resistance crosses INSTANTLY on the very first touch (single + multi monitor).
+        let instant_tuning = KvmTuningConfig {
+            edge_resistance_ms: 0,
+            arrival_guard_ms: 250,
+            jump_hotkey_enabled: true,
+        };
+        let mut st_instant = KvmEdgeState::new_with_tuning(KvmEdge::Right, instant_tuning);
+        assert_eq!(st_instant.tuning(), instant_tuning);
+        assert!(matches!(
+            st_instant.on_mouse_move(1919, 540, r, t0),
+            EdgeMoveOutcome::Engaged { .. }
+        ));
+        assert!(st_instant.is_engaged());
+
+        let mut st_instant_mon = KvmEdgeState::new_with_tuning(KvmEdge::Left, instant_tuning);
+        assert!(matches!(
+            st_instant_mon.on_mouse_move_monitors(0, 540, &monitors, r, t0, |_, _| true),
+            EdgeMoveOutcome::Engaged { .. }
+        ));
+        assert!(st_instant_mon.is_engaged());
+
+        // Custom 180ms edge resistance must NOT cross at 179ms, and MUST cross at 180ms.
+        let slow_tuning = KvmTuningConfig {
+            edge_resistance_ms: 180,
+            arrival_guard_ms: 250,
+            jump_hotkey_enabled: true,
+        };
+        let mut st_slow = KvmEdgeState::new_with_tuning(KvmEdge::Right, slow_tuning);
+        assert_eq!(
+            st_slow.on_mouse_move_monitors(1919, 540, &monitors, r, t0, |_, _| true),
+            EdgeMoveOutcome::StayLocal
+        );
+        assert_eq!(
+            st_slow.on_mouse_move_monitors(
+                1919,
+                540,
+                &monitors,
+                r,
+                t0 + Duration::from_millis(179),
+                |_, _| true
+            ),
+            EdgeMoveOutcome::StayLocal
+        );
+        assert!(!st_slow.is_engaged());
+        assert!(matches!(
+            st_slow.on_mouse_move_monitors(
+                1919,
+                540,
+                &monitors,
+                r,
+                t0 + Duration::from_millis(180),
+                |_, _| true
+            ),
+            EdgeMoveOutcome::Engaged { .. }
+        ));
+        assert!(st_slow.is_engaged());
+    }
+
+    #[test]
+    fn tuning_arrival_guard_blocks_bounce_back_for_exact_duration() {
+        let r = rect_1080p();
+        let monitors = [r];
+        let t0 = Instant::now();
+
+        // 0ms edge resistance + 400ms arrival guard isolates arrival guard precisely.
+        let tuning = KvmTuningConfig {
+            edge_resistance_ms: 0,
+            arrival_guard_ms: 400,
+            jump_hotkey_enabled: true,
+        };
+        let mut st = KvmEdgeState::new_with_tuning(KvmEdge::Right, tuning);
+        let EdgeMoveOutcome::Engaged {
+            anchor_x, anchor_y, ..
+        } = st.on_mouse_move_monitors(1919, 540, &monitors, r, t0, |_, _| true)
+        else {
+            panic!("expected instant engage");
+        };
+
+        // Return from remote peer across entry edge at t_ret.
+        let t_ret = t0 + Duration::from_millis(50);
+        assert!(matches!(
+            st.on_mouse_move_monitors(anchor_x - 300, anchor_y, &monitors, r, t_ret, |_, _| true),
+            EdgeMoveOutcome::Disengaged { .. }
+        ));
+        assert!(!st.is_engaged());
+
+        // Inside arrival guard (399ms) -> MUST ignore edge re-crossing (no bounce-back!).
+        assert_eq!(
+            st.on_mouse_move_monitors(
+                1919,
+                540,
+                &monitors,
+                r,
+                t_ret + Duration::from_millis(100),
+                |_, _| true
+            ),
+            EdgeMoveOutcome::StayLocal
+        );
+        assert_eq!(
+            st.on_mouse_move_monitors(
+                1919,
+                540,
+                &monitors,
+                r,
+                t_ret + Duration::from_millis(399),
+                |_, _| true
+            ),
+            EdgeMoveOutcome::StayLocal
+        );
+        assert!(!st.is_engaged());
+
+        // At exact arrival guard expiry (400ms) -> re-crossing is allowed again!
+        assert!(matches!(
+            st.on_mouse_move_monitors(
+                1919,
+                540,
+                &monitors,
+                r,
+                t_ret + Duration::from_millis(400),
+                |_, _| true
+            ),
+            EdgeMoveOutcome::Engaged { .. }
+        ));
+        assert!(st.is_engaged());
+
+        // Arrival guard 0ms allows immediate re-crossing after force_disengage.
+        let mut st_zero = KvmEdgeState::new_with_tuning(
+            KvmEdge::Right,
+            KvmTuningConfig {
+                edge_resistance_ms: 0,
+                arrival_guard_ms: 0,
+                jump_hotkey_enabled: true,
+            },
+        );
+        st_zero.engage_manual(r, t0);
+        let _ = st_zero.force_disengage(r, t0 + Duration::from_millis(10));
+        assert!(matches!(
+            st_zero.on_mouse_move(1919, 540, r, t0 + Duration::from_millis(10)),
+            EdgeMoveOutcome::Engaged { .. }
+        ));
+    }
+
+    #[test]
+    fn jump_hotkey_ctrl_alt_j_engages_without_edge_and_excludes_altgr() {
+        let r = rect_1080p();
+        let monitors = [r];
+        let t0 = Instant::now();
+        let mut mods = KvmModifierState::default();
+
+        // Italian AltGr (LCtrl + extended RAlt) + J MUST NOT trigger Jump-to-Peer!
+        mods.on_key(KvmModifierState::VK_LCONTROL, false, true);
+        mods.on_key(KvmModifierState::VK_RMENU, true, true);
+        assert!(!mods.is_jump_to_peer_hotkey(KvmModifierState::VK_J, true));
+        let mut st = KvmEdgeState::new_with_tuning(KvmEdge::Right, KvmTuningConfig::default());
+        assert!(st
+            .try_jump_hotkey_engage(&mods, KvmModifierState::VK_J, &monitors, r, t0, |_, _| true)
+            .is_none());
+        assert!(!st.is_engaged());
+        mods.on_key(KvmModifierState::VK_RMENU, true, false);
+
+        // Real LCtrl + LAlt + J engages immediately without touching any screen edge!
+        mods.on_key(KvmModifierState::VK_LMENU, false, true);
+        assert!(mods.is_jump_to_peer_hotkey(KvmModifierState::VK_J, true));
+        assert!(!mods.is_jump_to_peer_hotkey(KvmModifierState::VK_J, false));
+        assert!(!mods.is_jump_to_peer_hotkey(b'K' as u16, true));
+
+        // Disabled via tuning -> must NOT engage.
+        let mut st_disabled = KvmEdgeState::new_with_tuning(
+            KvmEdge::Right,
+            KvmTuningConfig {
+                jump_hotkey_enabled: false,
+                ..KvmTuningConfig::default()
+            },
+        );
+        assert!(st_disabled
+            .try_jump_hotkey_engage(&mods, KvmModifierState::VK_J, &monitors, r, t0, |_, _| true)
+            .is_none());
+        assert!(!st_disabled.is_engaged());
+
+        // If SetCursorPos fails (UIPI/secure desktop), must NOT engage.
+        assert!(st
+            .try_jump_hotkey_engage(&mods, KvmModifierState::VK_J, &monitors, r, t0, |_, _| false)
+            .is_none());
+        assert!(!st.is_engaged());
+
+        // Successful Ctrl+Alt+J engages centered on remote peer and parks cursor at primary center.
+        let jumped =
+            st.try_jump_hotkey_engage(&mods, KvmModifierState::VK_J, &monitors, r, t0, |_, _| true);
+        assert_eq!(jumped, Some((32_768, 32_768, 960, 540)));
+        assert!(st.is_engaged());
+
+        // Calling again while already engaged returns None (no double-engage).
+        assert!(st
+            .try_jump_hotkey_engage(
+                &mods,
+                KvmModifierState::VK_J,
+                &monitors,
+                r,
+                t0 + Duration::from_millis(50),
+                |_, _| true
+            )
+            .is_none());
+
+        // Disengage (arming arrival guard) -> Ctrl+Alt+J can still jump immediately bypassing arrival guard!
+        let t_dis = t0 + Duration::from_millis(100);
+        let _ = st.force_disengage(r, t_dis);
+        assert!(!st.is_engaged());
+        let jumped_again = st.try_jump_hotkey_engage(
+            &mods,
+            KvmModifierState::VK_J,
+            &monitors,
+            r,
+            t_dis + Duration::from_millis(20),
+            |_, _| true,
+        );
+        assert_eq!(jumped_again, Some((32_768, 32_768, 960, 540)));
+        assert!(st.is_engaged());
+    }
+
+    #[test]
+    fn held_ctrl_alt_j_auto_repeat_never_leaks_to_pressed_keys_or_swallows_keyup() {
+        const SC_LCTRL: u16 = 0x1D;
+        const SC_LALT: u16 = 0x38;
+        const SC_C: u16 = 0x2E;
+
+        let r = rect_1080p();
+        let monitors = [r];
+        let t0 = Instant::now();
+        let mut mods = KvmModifierState::default();
+        let mut st = KvmEdgeState::new_with_tuning(KvmEdge::Right, KvmTuningConfig::default());
+
+        // 1. Disengaged: user physically holds LCtrl + LAlt -> tracked in locally_held_keys & passed locally.
+        mods.on_key(KvmModifierState::VK_LCONTROL, false, true);
+        assert_eq!(
+            st.process_key_event(SC_LCTRL, false, true),
+            KvmKeyDecision::PassLocal
+        );
+        mods.on_key(KvmModifierState::VK_LMENU, false, true);
+        assert_eq!(
+            st.process_key_event(SC_LALT, false, true),
+            KvmKeyDecision::PassLocal
+        );
+        assert!(st.is_locally_held_key(SC_LCTRL, false));
+        assert!(st.is_locally_held_key(SC_LALT, false));
+
+        // 2. User presses J -> Ctrl+Alt+J engages KVM immediately!
+        assert!(st
+            .try_jump_hotkey_engage(&mods, KvmModifierState::VK_J, &monitors, r, t0, |_, _| true)
+            .is_some());
+        assert!(st.is_engaged());
+
+        // 3. User keeps fingers on Ctrl+Alt for ~300ms -> Windows fires repeated KEYDOWN events.
+        //    Auto-repeats MUST be swallowed/ignored and MUST NEVER leak into remote `pressed_keys`!
+        for _ in 0..8 {
+            assert_eq!(
+                st.process_key_event(SC_LCTRL, false, true),
+                KvmKeyDecision::SwallowIgnore
+            );
+            assert_eq!(
+                st.process_key_event(SC_LALT, false, true),
+                KvmKeyDecision::SwallowIgnore
+            );
+            assert!(!st.is_remote_key_pressed(SC_LCTRL, false));
+            assert!(!st.is_remote_key_pressed(SC_LALT, false));
+        }
+
+        // 4. User physically lifts LAlt and LCtrl -> MUST NOT be swallowed (`PassLocal` / CallNextHookEx)
+        //    so local Windows receives both key-ups cleanly, and `locally_held_keys` clears them!
+        mods.on_key(KvmModifierState::VK_LMENU, false, false);
+        assert_eq!(
+            st.process_key_event(SC_LALT, false, false),
+            KvmKeyDecision::PassLocal
+        );
+        mods.on_key(KvmModifierState::VK_LCONTROL, false, false);
+        assert_eq!(
+            st.process_key_event(SC_LCTRL, false, false),
+            KvmKeyDecision::PassLocal
+        );
+        assert!(!st.is_locally_held_key(SC_LALT, false));
+        assert!(!st.is_locally_held_key(SC_LCTRL, false));
+        assert!(!st.is_remote_key_pressed(SC_LALT, false));
+        assert!(!st.is_remote_key_pressed(SC_LCTRL, false));
+
+        // 5. Fresh Ctrl+C pressed while engaged MUST forward cleanly to the remote PC.
+        assert_eq!(
+            st.process_key_event(SC_LCTRL, false, true),
+            KvmKeyDecision::ForwardRemote
+        );
+        assert!(st.is_remote_key_pressed(SC_LCTRL, false));
+        assert_eq!(
+            st.process_key_event(SC_C, false, true),
+            KvmKeyDecision::ForwardRemote
+        );
+        assert_eq!(
+            st.process_key_event(SC_C, false, false),
+            KvmKeyDecision::ForwardRemote
+        );
+        assert_eq!(
+            st.process_key_event(SC_LCTRL, false, false),
+            KvmKeyDecision::ForwardRemote
+        );
+        assert!(!st.is_remote_key_pressed(SC_LCTRL, false));
+
+        // 6. Disengaging while another key is locally held preserves tracking so release still works.
+        let _ = st.force_disengage(r, t0 + Duration::from_millis(400));
+        assert_eq!(
+            st.process_key_event(SC_LCTRL, false, true),
+            KvmKeyDecision::PassLocal
+        );
+        assert!(st.is_locally_held_key(SC_LCTRL, false));
+        assert_eq!(
+            st.process_key_event(SC_LCTRL, false, false),
+            KvmKeyDecision::PassLocal
+        );
+        assert!(!st.is_locally_held_key(SC_LCTRL, false));
+    }
+
+    #[test]
+    fn jump_hotkey_multi_monitor_restores_cursor_to_outer_desktop_edge() {
+        let primary = ScreenRect::new(0, 0, 1920, 1080);
+        // Monitor 1 to the right and vertically offset (1920..3840, 400..1480).
+        let right_mon = ScreenRect::new(1920, 400, 3840, 1480);
+        // Monitor 2 to the left (-2560..0, 0..1440).
+        let left_mon = ScreenRect::new(-2560, 0, 0, 1440);
+        // Monitor 3 above primary (0..1920, -1080..0).
+        let top_mon = ScreenRect::new(0, -1080, 1920, 0);
+        let monitors = [primary, right_mon, left_mon, top_mon];
+
+        let t0 = Instant::now();
+        let mut mods = KvmModifierState::default();
+        mods.on_key(KvmModifierState::VK_LCONTROL, false, true);
+        mods.on_key(KvmModifierState::VK_LMENU, false, true);
+
+        // 1. KvmEdge::Right -> Ctrl+Alt+J owns Monitor 1 (outer right 3840), NOT primary bezel 1920!
+        let mut st_r = KvmEdgeState::new_with_tuning(KvmEdge::Right, KvmTuningConfig::default());
+        let jumped = st_r.try_jump_hotkey_engage(
+            &mods,
+            KvmModifierState::VK_J,
+            &monitors,
+            primary,
+            t0,
+            |_, _| true,
+        );
+        assert_eq!(jumped, Some((32_768, 32_768, 960, 540)));
+        assert_eq!(st_r.active_display_index(), 1);
+        assert_eq!(st_r.active_entry_rect(), Some(right_mon));
+
+        // Force disengage (Ctrl+Alt+S / Esc×3) restores strictly inside Monitor 1's outer right edge!
+        let ((rx, ry), _) = st_r.force_disengage(primary, t0 + Duration::from_millis(50));
+        assert_eq!(rx, 3839 - LOCAL_REENTRY_INSET_PX);
+        assert!((ry - 940).abs() <= 2);
+        assert!(right_mon.contains_point(rx, ry));
+
+        // Return-edge disengage via mouse move also restores onto Monitor 1's outer right edge!
+        let t1 = t0 + Duration::from_millis(100);
+        assert!(st_r
+            .try_jump_hotkey_engage(
+                &mods,
+                KvmModifierState::VK_J,
+                &monitors,
+                primary,
+                t1,
+                |_, _| true
+            )
+            .is_some());
+        let EdgeMoveOutcome::Disengaged {
+            restore_x,
+            restore_y,
+        } = st_r.on_mouse_move_monitors(
+            960 - 1500,
+            540,
+            &monitors,
+            primary,
+            t1 + Duration::from_millis(40),
+            |_, _| true,
+        )
+        else {
+            panic!("expected return-edge disengage");
+        };
+        assert_eq!(restore_x, 3839 - LOCAL_REENTRY_INSET_PX);
+        assert!((restore_y - 940).abs() <= 2);
+
+        // 2. KvmEdge::Left -> owns Monitor 2 (-2560..0), NOT primary bezel 0!
+        let mut st_l = KvmEdgeState::new_with_tuning(KvmEdge::Left, KvmTuningConfig::default());
+        assert!(st_l
+            .try_jump_hotkey_engage(
+                &mods,
+                KvmModifierState::VK_J,
+                &monitors,
+                primary,
+                t0,
+                |_, _| true
+            )
+            .is_some());
+        assert_eq!(st_l.active_display_index(), 2);
+        let ((lx, ly), _) = st_l.force_disengage(primary, t0 + Duration::from_millis(50));
+        assert_eq!(lx, -2560 + LOCAL_REENTRY_INSET_PX);
+        assert!((ly - 720).abs() <= 2);
+        assert!(left_mon.contains_point(lx, ly));
+
+        // 3. KvmEdge::Top -> owns Monitor 3 (top = -1080), NOT primary top bezel 0!
+        let mut st_t = KvmEdgeState::new_with_tuning(KvmEdge::Top, KvmTuningConfig::default());
+        assert!(st_t
+            .try_engage_manual(&monitors, primary, t0, |_, _| true)
+            .is_some());
+        assert_eq!(st_t.active_display_index(), 3);
+        let ((tx, ty), _) = st_t.force_disengage(primary, t0 + Duration::from_millis(50));
+        assert!((tx - 960).abs() <= 2);
+        assert_eq!(ty, -1080 + LOCAL_REENTRY_INSET_PX);
+        assert!(top_mon.contains_point(tx, ty));
+
+        // 4. KvmEdge::Bottom -> owns Monitor 1 (bottom = 1480 > 1440 > 1080)!
+        let mut st_b = KvmEdgeState::new_with_tuning(KvmEdge::Bottom, KvmTuningConfig::default());
+        assert!(st_b
+            .try_jump_hotkey_engage(
+                &mods,
+                KvmModifierState::VK_J,
+                &monitors,
+                primary,
+                t0,
+                |_, _| true
+            )
+            .is_some());
+        assert_eq!(st_b.active_display_index(), 1);
+        let ((bx, by), _) = st_b.force_disengage(primary, t0 + Duration::from_millis(50));
+        assert!((bx - 2880).abs() <= 2);
+        assert_eq!(by, 1479 - LOCAL_REENTRY_INSET_PX);
+        assert!(right_mon.contains_point(bx, by));
     }
 }

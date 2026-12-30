@@ -30,13 +30,20 @@ import com.velox.remote.audio.MicCapture
 import com.velox.remote.ffi.ClientSessionCallback
 import com.velox.remote.ffi.ClipboardV2Callback
 import com.velox.remote.ffi.CursorShapeCallback
+import com.velox.remote.ffi.DropV2Callback
 import com.velox.remote.ffi.FfiAetherClipboard
 import com.velox.remote.ffi.FfiAetherDeviceTelemetry
+import com.velox.remote.ffi.FfiAetherDropKind
+import com.velox.remote.ffi.FfiAetherDropMessage
 import com.velox.remote.ffi.FfiAetherFileTransferControl
 import com.velox.remote.ffi.FfiAetherMediaControl
 import com.velox.remote.ffi.FfiAetherNetworkKind
 import com.velox.remote.ffi.FfiAetherNotificationAction
 import com.velox.remote.ffi.FfiAetherNotificationBridge
+import com.velox.remote.ffi.FfiAetherPhoneControl
+import com.velox.remote.ffi.FfiAetherPhoneData
+import com.velox.remote.ffi.FfiAetherPhoneDataKind
+import com.velox.remote.ffi.FfiAetherRemoteCaptureMode
 import com.velox.remote.ffi.FfiAetherRemoteInputControl
 import com.velox.remote.ffi.FfiAetherRemoteInputMode
 import com.velox.remote.ffi.FfiAetherRezumeHandoff
@@ -63,17 +70,24 @@ import com.velox.remote.ffi.FfiVideoFrame
 import com.velox.remote.ffi.FfiWelcomeInfo
 import com.velox.remote.ffi.FileTransferV2Callback
 import com.velox.remote.ffi.GamepadRumbleCallback
+import com.velox.remote.ffi.HostWolInfoCallback
 import com.velox.remote.ffi.LaserPingCallback
 import com.velox.remote.ffi.MediaControlV2Callback
 import com.velox.remote.ffi.NotificationV2Callback
+import com.velox.remote.ffi.PhoneControlV2Callback
+import com.velox.remote.ffi.PhoneDataV2Callback
 import com.velox.remote.ffi.RemoteInputV2Callback
 import com.velox.remote.ffi.RezumeV2Callback
 import com.velox.remote.ffi.TelemetryV2Callback
 import com.velox.remote.ffi.VeloxClientHandle
 import com.velox.remote.ffi.VeloxPunchSocketHandle
 import com.velox.remote.ffi.deriveRelayTokenHexFfi
+import com.velox.remote.ffi.deriveVeloxId
 import com.velox.remote.ffi.isExcludedProjectDirFfi
 import com.velox.remote.ffi.validateHttpUrlFfi
+import com.velox.remote.host.PendingRemoteCaptureBridge
+import com.velox.remote.host.PhoneDataBridge
+import com.velox.remote.host.PhoneQuickActionsBridge
 import com.velox.remote.host.VeloxNotificationBridgeBus
 import com.velox.remote.host.VeloxNotificationListenerService
 import com.velox.remote.i18n.tr
@@ -93,8 +107,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -471,6 +488,162 @@ data class HostMediaState(
 )
 
 /**
+ * Category for unified cross-device timeline entries shown in the Activity feed.
+ */
+enum class AetherActivityCategory {
+    CLIPBOARD,
+    DROP,
+    FILE,
+}
+
+/**
+ * Unified chronological entry merging Clipboard history, Drop messages, and File transfers.
+ */
+data class AetherActivityItem(
+    val id: String,
+    val category: AetherActivityCategory,
+    val title: String,
+    val body: String,
+    val sourceDevice: String,
+    val timestampMs: Long,
+    val fromRemote: Boolean,
+    val urlOrNull: String? = null,
+    val dropKind: FfiAetherDropKind? = null,
+)
+
+/**
+ * In-memory, bounded store backing both the Drop chat and unified Activity timeline across
+ * active sessions and Home (`0%` idle CPU overhead via `SharingStarted.WhileSubscribed(0)`).
+ */
+object AetherActivityStore {
+    const val MAX_DROP_MESSAGES = 100
+    private const val MAX_FILE_EVENTS = 50
+
+    private val lock = Any()
+    private val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val fileEventSeq = AtomicLong(1L)
+
+    private val _dropMessages = MutableStateFlow<List<FfiAetherDropMessage>>(emptyList())
+    val dropMessages: StateFlow<List<FfiAetherDropMessage>> = _dropMessages.asStateFlow()
+
+    private val _localDropMessageIds = MutableStateFlow<Set<String>>(emptySet())
+    val localDropMessageIds: StateFlow<Set<String>> = _localDropMessageIds.asStateFlow()
+
+    private val _fileEvents = MutableStateFlow<List<AetherActivityItem>>(emptyList())
+
+    val activityItems: StateFlow<List<AetherActivityItem>> = combine(
+        ClipboardHistoryStore.items,
+        _dropMessages,
+        _localDropMessageIds,
+        _fileEvents,
+    ) { clipItems, drops, localIds, files ->
+        val merged = ArrayList<AetherActivityItem>(clipItems.size + drops.size + files.size)
+        for (clip in clipItems) {
+            val trimmed = clip.text.trim()
+            val url = if (trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true)
+            ) {
+                try {
+                    validateHttpUrlFfi(trimmed)
+                } catch (_: LinkageError) {
+                    null
+                } catch (_: RuntimeException) {
+                    null
+                }
+            } else {
+                null
+            }
+            merged.add(
+                AetherActivityItem(
+                    id = "clip_${clip.id}",
+                    category = AetherActivityCategory.CLIPBOARD,
+                    title = clip.preview,
+                    body = clip.text,
+                    sourceDevice = clip.sourceDevice.orEmpty(),
+                    timestampMs = clip.timestampMs,
+                    fromRemote = clip.fromRemote,
+                    urlOrNull = url,
+                ),
+            )
+        }
+        for (msg in drops) {
+            val isLocal = msg.messageId in localIds
+            val tsMs = msg.timestampUnix.toLong().coerceAtLeast(0L) * 1_000L
+            val title = when (msg.kind) {
+                FfiAetherDropKind.FILE_NOTICE,
+                FfiAetherDropKind.IMAGE_NOTICE,
+                -> msg.fileName?.takeIf { it.isNotBlank() } ?: msg.text
+                else -> msg.text
+            }
+            val url = if (msg.kind == FfiAetherDropKind.LINK) msg.text else null
+            merged.add(
+                AetherActivityItem(
+                    id = "drop_${msg.messageId}",
+                    category = AetherActivityCategory.DROP,
+                    title = title,
+                    body = msg.text,
+                    sourceDevice = msg.senderDevice,
+                    timestampMs = tsMs,
+                    fromRemote = !isLocal,
+                    urlOrNull = url,
+                    dropKind = msg.kind,
+                ),
+            )
+        }
+        merged.addAll(files)
+        merged.sortByDescending { it.timestampMs }
+        merged
+    }.stateIn(
+        scope = storeScope,
+        started = SharingStarted.WhileSubscribed(stopTimeoutMillis = 0L),
+        initialValue = emptyList(),
+    )
+
+    fun recordDropMessage(message: FfiAetherDropMessage, isLocal: Boolean) {
+        synchronized(lock) {
+            val current = _dropMessages.value
+            if (current.any { it.messageId == message.messageId }) return
+            val updated = (current + message).let { list ->
+                if (list.size > MAX_DROP_MESSAGES) {
+                    list.takeLast(MAX_DROP_MESSAGES)
+                } else {
+                    list
+                }
+            }
+            _dropMessages.value = updated
+            if (isLocal) {
+                val keptIds = updated.mapTo(HashSet(updated.size)) { it.messageId }
+                _localDropMessageIds.value =
+                    (_localDropMessageIds.value + message.messageId).intersect(keptIds)
+            }
+        }
+    }
+
+    fun recordFileEvent(
+        fileName: String,
+        detail: String,
+        sourceDevice: String,
+        fromRemote: Boolean,
+    ) {
+        val cleanName = fileName.trim().ifEmpty { return }
+        val nowMs = System.currentTimeMillis()
+        val item = AetherActivityItem(
+            id = "file_${fileEventSeq.incrementAndGet()}",
+            category = AetherActivityCategory.FILE,
+            title = cleanName,
+            body = detail.trim().ifEmpty { cleanName },
+            sourceDevice = sourceDevice.trim(),
+            timestampMs = nowMs,
+            fromRemote = fromRemote,
+        )
+        synchronized(lock) {
+            val updated = (listOf(item) + _fileEvents.value).take(MAX_FILE_EVENTS)
+            _fileEvents.value = updated
+        }
+    }
+}
+
+/**
  * Live Aether v2 device health & network telemetry received from the remote host (`TelemetryV2`).
  */
 data class HostTelemetryState(
@@ -495,6 +668,7 @@ class ActiveClientSession private constructor(
     val hostLabel: String,
     initialProfile: FfiQualityProfile,
     private val isRelayedSession: Boolean = false,
+    private val expectedPeerCertSha256: String? = null,
 ) {
     internal val sessionId: Long = nextSessionId.incrementAndGet()
     private val closed = AtomicBoolean(false)
@@ -506,11 +680,19 @@ class ActiveClientSession private constructor(
     private val listDirRequestSeq = AtomicLong(0L)
     private val laserPingIdGen = AtomicLong(1L)
     private val rezumeSeq = AtomicLong(0L)
+    private val dropSeq = AtomicLong(0L)
     private val connectedAtElapsedMs: Long = SystemClock.elapsedRealtime()
     @Volatile
     private var hostSupportsAetherV2: Boolean = false
     @Volatile
     private var notificationBridgeSink: VeloxNotificationBridgeBus.BridgeSink? = null
+    @Volatile
+    private var phoneQuickActionsBridge: PhoneQuickActionsBridge? = null
+    @Volatile
+    private var phoneDataBridge: PhoneDataBridge? = null
+    @Volatile
+    private var pendingHostWolMac: String? = null
+    private val initialPhoneStateSent = AtomicBoolean(false)
     private val sinkLock = Any()
     private val micLock = Any()
     private val ptsLock = Any()
@@ -520,6 +702,8 @@ class ActiveClientSession private constructor(
     private val laserPingLock = Any()
     private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val controlMutex = Mutex()
+    private val phoneControlMutex = Mutex()
+    private val phoneDataMutex = Mutex()
     private var ptsEpochUs: Long = 0L
     private var lastRawPtsUs: Long = -1L
     private var pendingHostVolume: Pair<Int, Boolean>? = null
@@ -633,6 +817,10 @@ class ActiveClientSession private constructor(
     private val _incomingRezume = MutableStateFlow<FfiAetherRezumeHandoff?>(null)
     val incomingRezume: StateFlow<FfiAetherRezumeHandoff?> = _incomingRezume.asStateFlow()
 
+    val dropMessages: StateFlow<List<FfiAetherDropMessage>> = AetherActivityStore.dropMessages
+
+    val activityItems: StateFlow<List<AetherActivityItem>> = AetherActivityStore.activityItems
+
     private val _decodeMs = MutableStateFlow(0f)
     val decodeMs: StateFlow<Float> = _decodeMs.asStateFlow()
 
@@ -722,6 +910,12 @@ class ActiveClientSession private constructor(
             val label = rootName.ifBlank { tr("file") }
             val countLabel = if (count == 1) tr("1 file") else trf("%d file", count)
             postTransferNotice(trf("Ricevuto %s (%s)", label, countLabel))
+            AetherActivityStore.recordFileEvent(
+                fileName = label,
+                detail = trf("File ricevuto: %s", "$label ($countLabel)"),
+                sourceDevice = hostLabel,
+                fromRemote = true,
+            )
             refreshTransferStatusSnapshot()
             val ctx = appContext
             if (ctx != null && savedPath.isNotBlank()) {
@@ -791,6 +985,12 @@ class ActiveClientSession private constructor(
         defaultAppContext = appCtx
         if (closed.get()) return
         syncNotificationBridgeRegistration()
+        ensurePhoneQuickActionsBridge(appCtx)
+        ensurePhoneDataBridge(appCtx)
+        sendInitialPhoneStateIfReady()
+        pendingHostWolMac?.let { pendingMac ->
+            persistLearnedHostWolInfo(pendingMac, null)
+        }
         sessionScope.launch {
             FileSyncStorage.cleanupStaleUploadStages(appCtx.cacheDir)
             val alreadyConfigured = receiveDir?.isDirectory == true
@@ -1236,6 +1436,12 @@ class ActiveClientSession private constructor(
                     smartExclude = smartExclude,
                     excludedDirsCount = 0u,
                     entries = entries,
+                )
+                AetherActivityStore.recordFileEvent(
+                    fileName = rootName,
+                    detail = trf("File inviato: %s", rootName),
+                    sourceDevice = localDeviceName(),
+                    fromRemote = false,
                 )
                 pollTransferUntilDone(transferId)
             } catch (e: CancellationException) {
@@ -2017,6 +2223,74 @@ class ActiveClientSession private constructor(
     }
 
     /**
+     * Sends a cross-device Drop message (`DropV2`) to the connected host.
+     *
+     * Auto-detects valid `http://`/`https://` URLs via `validateHttpUrlSafe` as
+     * [FfiAetherDropKind.LINK]; all other non-blank text is sent as [FfiAetherDropKind.TEXT].
+     * Appends the message optimistically to [dropMessages] / [activityItems] and transmits off
+     * the main thread.
+     */
+    fun sendDropText(text: String): Boolean {
+        if (closed.get() || _disconnectReason.value != null || !::handle.isInitialized) return false
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || trimmed.indexOf('\u0000') >= 0) return false
+        val validUrl = validateHttpUrlSafe(trimmed)
+        val kind: FfiAetherDropKind
+        val payloadText: String
+        if (validUrl != null && validUrl.toByteArray(Charsets.UTF_8).size <= MAX_DROP_TEXT_BYTES) {
+            kind = FfiAetherDropKind.LINK
+            payloadText = validUrl
+        } else {
+            val safeBody = VeloxNotificationListenerService.sanitizeMultiLineUtf8(
+                trimmed,
+                MAX_DROP_TEXT_BYTES,
+            )
+            if (safeBody.isBlank()) return false
+            kind = FfiAetherDropKind.TEXT
+            payloadText = safeBody
+        }
+        val safeSource = VeloxNotificationListenerService.sanitizeSingleLineUtf8(
+            localDeviceName(),
+            MAX_AETHER_SOURCE_DEVICE_BYTES,
+        ).ifBlank { "Velox Android" }
+        val safeTarget = VeloxNotificationListenerService.sanitizeSingleLineUtf8(
+            hostLabel,
+            MAX_AETHER_SOURCE_DEVICE_BYTES,
+        ).ifBlank { null }
+        val nowUnix = (System.currentTimeMillis() / 1_000L).coerceAtLeast(0L).toULong()
+        val msg = FfiAetherDropMessage(
+            schemaVersion = AETHER_SCHEMA_VERSION_V1,
+            messageId = "drop_${sessionId}_${dropSeq.incrementAndGet()}",
+            senderDevice = safeSource,
+            targetDevice = safeTarget,
+            kind = kind,
+            text = payloadText,
+            fileName = null,
+            fileSize = null,
+            sha256Hex = null,
+            timestampUnix = nowUnix,
+        )
+        AetherActivityStore.recordDropMessage(msg, isLocal = true)
+        sessionScope.launch {
+            controlMutex.withLock {
+                if (closed.get() || !::handle.isInitialized) return@withLock
+                try {
+                    handle.sendDropV2(msg)
+                } catch (_: FfiException) {
+                    if (!closed.get()) {
+                        postTransferNotice(tr("Impossibile inviare il messaggio Drop"))
+                    }
+                } catch (_: IllegalStateException) {
+                    // Handle already destroyed.
+                } catch (_: LinkageError) {
+                    // Native library mismatch.
+                }
+            }
+        }
+        return true
+    }
+
+    /**
      * Validates `rawUrl` via the core Rust HTTP/HTTPS validator (`validateHttpUrlFfi`) and opens
      * it on the remote PC using `RezumeV2(URL)` with automatic `v0.22.0` `OpenUrl` fallback.
      */
@@ -2447,6 +2721,282 @@ class ActiveClientSession private constructor(
         } catch (_: LinkageError) {
             // Native library mismatch.
         }
+        try {
+            clientHandle.setDropV2Callback(
+                object : DropV2Callback {
+                    override fun onDropV2(message: FfiAetherDropMessage) {
+                        if (closed.get()) return
+                        hostSupportsAetherV2 = true
+                        handleIncomingDropV2(message)
+                    }
+                },
+            )
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        } catch (_: LinkageError) {
+            // Native library mismatch.
+        }
+        try {
+            clientHandle.setPhoneControlV2Callback(
+                object : PhoneControlV2Callback {
+                    override fun onPhoneControlV2(control: FfiAetherPhoneControl) {
+                        if (closed.get()) return
+                        hostSupportsAetherV2 = true
+                        handleIncomingPhoneControlV2(control)
+                    }
+                },
+            )
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        } catch (_: LinkageError) {
+            // Native library mismatch.
+        }
+        try {
+            clientHandle.setPhoneDataV2Callback(
+                object : PhoneDataV2Callback {
+                    override fun onPhoneDataV2(data: FfiAetherPhoneData) {
+                        if (closed.get()) return
+                        hostSupportsAetherV2 = true
+                        handleIncomingPhoneDataV2(data)
+                    }
+                },
+            )
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        } catch (_: LinkageError) {
+            // Native library mismatch.
+        }
+        try {
+            clientHandle.setHostWolInfoCallback(
+                object : HostWolInfoCallback {
+                    override fun onHostWolInfo(macAddress: String, lanIp: String?) {
+                        if (closed.get()) return
+                        persistLearnedHostWolInfo(macAddress, lanIp)
+                    }
+                },
+            )
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        } catch (_: LinkageError) {
+            // Native library mismatch.
+        }
+    }
+
+    private fun persistLearnedHostWolInfo(macAddress: String, @Suppress("UNUSED_PARAMETER") lanIp: String?) {
+        val cleanMac = VeloxPrefs.normalizeMacAddress(macAddress) ?: return
+        val ctx = (appContext ?: defaultAppContext)?.applicationContext
+        if (ctx == null) {
+            pendingHostWolMac = cleanMac
+            return
+        }
+        val peerCert = (if (::welcome.isInitialized) welcome.peerCertSha256 else null)
+            ?.trim()
+            ?.takeIf { it.length == 64 }
+            ?: expectedPeerCertSha256?.trim()?.takeIf { it.length == 64 }
+        val peerVeloxId = peerCert?.let { cert ->
+            try {
+                deriveVeloxId(cert).trim().takeIf { it.isNotEmpty() }
+            } catch (_: LinkageError) {
+                null
+            } catch (_: RuntimeException) {
+                null
+            }
+        }
+        if (peerVeloxId == null) {
+            pendingHostWolMac = cleanMac
+            return
+        }
+        pendingHostWolMac = null
+        sessionScope.launch {
+            VeloxPrefs.updateSavedFriendMacAddress(ctx, peerVeloxId, cleanMac)
+        }
+    }
+
+    private fun ensurePhoneQuickActionsBridge(context: Context?): PhoneQuickActionsBridge? {
+        if (closed.get()) return null
+        if (::welcome.isInitialized && welcome.hostPlatform == FfiPlatform.ANDROID) return null
+        val ctx = (context ?: appContext ?: defaultAppContext)?.applicationContext ?: return null
+        synchronized(sinkLock) {
+            if (closed.get()) return null
+            phoneQuickActionsBridge?.let { return it }
+            val created = PhoneQuickActionsBridge(
+                context = ctx,
+                sendStateReport = { report -> sendPhoneControlV2Safe(report) },
+                dispatchAsync = { block ->
+                    if (!closed.get()) {
+                        sessionScope.launch {
+                            phoneControlMutex.withLock {
+                                if (!closed.get()) {
+                                    block()
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+            phoneQuickActionsBridge = created
+            return created
+        }
+    }
+
+    private fun sendInitialPhoneStateIfReady() {
+        if (closed.get() || !::handle.isInitialized || !::welcome.isInitialized) return
+        if (welcome.hostPlatform == FfiPlatform.ANDROID) return
+        val bridge = ensurePhoneQuickActionsBridge(appContext ?: defaultAppContext) ?: return
+        if (!initialPhoneStateSent.compareAndSet(false, true)) return
+        sessionScope.launch {
+            phoneControlMutex.withLock {
+                if (!closed.get()) {
+                    bridge.sendCurrentState()
+                }
+            }
+        }
+    }
+
+    private fun handleIncomingPhoneControlV2(control: FfiAetherPhoneControl) {
+        if (closed.get()) return
+        val bridge = ensurePhoneQuickActionsBridge(appContext ?: defaultAppContext) ?: return
+        sessionScope.launch {
+            phoneControlMutex.withLock {
+                if (!closed.get()) {
+                    bridge.handleIncomingCommand(control)
+                }
+            }
+        }
+    }
+
+    fun sendPhoneControlV2Safe(control: FfiAetherPhoneControl): Boolean {
+        if (closed.get() || !::handle.isInitialized) return false
+        return try {
+            handle.sendPhoneControlV2(control)
+            true
+        } catch (_: FfiException) {
+            false
+        } catch (_: IllegalStateException) {
+            false
+        } catch (_: LinkageError) {
+            false
+        }
+    }
+
+    private fun ensurePhoneDataBridge(context: Context?): PhoneDataBridge? {
+        if (closed.get()) return null
+        val ctx = (context ?: appContext ?: defaultAppContext)?.applicationContext ?: return null
+        synchronized(sinkLock) {
+            if (closed.get()) return null
+            phoneDataBridge?.let { return it }
+            val created = PhoneDataBridge(
+                context = ctx,
+                sessionId = sessionId,
+                sendPhoneData = { payload -> sendPhoneDataV2Safe(payload) },
+            )
+            phoneDataBridge = created
+            return created
+        }
+    }
+
+    private fun handleIncomingPhoneDataV2(data: FfiAetherPhoneData) {
+        if (closed.get()) return
+        val bridge = ensurePhoneDataBridge(appContext ?: defaultAppContext) ?: return
+        sessionScope.launch {
+            if (data.kind == FfiAetherPhoneDataKind.TAKE_REMOTE_PHOTO) {
+                if (!closed.get()) {
+                    bridge.handleTakeRemotePhoto(data)
+                }
+                return@launch
+            }
+            phoneDataMutex.withLock {
+                if (!closed.get()) {
+                    bridge.handleIncomingCommand(data)
+                }
+            }
+        }
+    }
+
+    fun sendPhoneDataV2Safe(data: FfiAetherPhoneData): Boolean {
+        if (closed.get() || !::handle.isInitialized) return false
+        return try {
+            handle.sendPhoneDataV2(data)
+            true
+        } catch (_: FfiException) {
+            false
+        } catch (_: IllegalStateException) {
+            false
+        } catch (_: LinkageError) {
+            false
+        }
+    }
+
+    fun streamCapturedRemotePhoto(
+        requestId: String,
+        photoFile: File,
+        mode: FfiAetherRemoteCaptureMode,
+    ) {
+        if (closed.get()) {
+            runCatching { photoFile.delete() }
+            return
+        }
+        val bridge = ensurePhoneDataBridge(appContext ?: defaultAppContext)
+        if (bridge == null) {
+            runCatching { photoFile.delete() }
+            return
+        }
+        sessionScope.launch {
+            try {
+                phoneDataMutex.withLock {
+                    if (!closed.get()) {
+                        bridge.streamCapturedPhotoFile(requestId, photoFile, mode)
+                    } else {
+                        runCatching { photoFile.delete() }
+                    }
+                }
+            } finally {
+                runCatching { photoFile.delete() }
+            }
+        }
+    }
+
+    fun notifyRemotePhotoStatus(requestId: String, ok: Boolean, detail: String) {
+        if (closed.get()) return
+        val bridge = ensurePhoneDataBridge(appContext ?: defaultAppContext) ?: return
+        sessionScope.launch {
+            if (!closed.get()) {
+                bridge.sendRemotePhotoStatus(requestId, ok = ok, detail = detail)
+            }
+        }
+    }
+
+    private fun handleIncomingDropV2(message: FfiAetherDropMessage) {
+        if (closed.get()) return
+        val safeSender = VeloxNotificationListenerService.sanitizeSingleLineUtf8(
+            message.senderDevice,
+            MAX_AETHER_SOURCE_DEVICE_BYTES,
+        ).ifBlank { hostLabel }
+        val safeText = when (message.kind) {
+            FfiAetherDropKind.LINK -> validateHttpUrlSafe(message.text) ?: return
+            else -> VeloxNotificationListenerService.sanitizeMultiLineUtf8(
+                message.text,
+                MAX_DROP_TEXT_BYTES,
+            )
+        }
+        if (safeText.isBlank() && message.fileName.isNullOrBlank()) return
+        val safeFileName = message.fileName?.let {
+            VeloxNotificationListenerService.sanitizeSingleLineUtf8(it, MAX_DROP_FILE_NAME_BYTES)
+                .ifBlank { null }
+        }
+        val normalizedTs = if (message.timestampUnix > 0uL) {
+            message.timestampUnix
+        } else {
+            (System.currentTimeMillis() / 1_000L).coerceAtLeast(0L).toULong()
+        }
+        val sanitized = message.copy(
+            senderDevice = safeSender,
+            text = safeText,
+            fileName = safeFileName,
+            timestampUnix = normalizedTs,
+        )
+        AetherActivityStore.recordDropMessage(sanitized, isLocal = false)
+        postTransferNotice(trf("Drop da %s", safeSender))
     }
 
     private fun handleIncomingRezumeV2(handoff: FfiAetherRezumeHandoff) {
@@ -3292,17 +3842,26 @@ class ActiveClientSession private constructor(
         val audioToRelease: AudioPlayer?
         val clipToStop: ClipboardSync?
         val rumbleToSilence: GamepadRumbleCallback?
+        val phoneActionsToDispose: PhoneQuickActionsBridge?
+        val phoneDataToDispose: PhoneDataBridge?
         synchronized(sinkLock) {
             firstClose = closed.compareAndSet(false, true)
             decoderToRelease = decoder
             audioToRelease = audioPlayer
             clipToStop = clipboardSync
             rumbleToSilence = gamepadRumbleCallback
+            phoneActionsToDispose = phoneQuickActionsBridge
+            phoneDataToDispose = phoneDataBridge
             decoder = null
             audioPlayer = null
             clipboardSync = null
             gamepadRumbleCallback = null
+            phoneQuickActionsBridge = null
+            phoneDataBridge = null
         }
+        phoneActionsToDispose?.dispose()
+        phoneDataToDispose?.dispose()
+        PendingRemoteCaptureBridge.clearIfOwner(sessionId)
         stopMicCapture()
         _privacyModeEnabled.value = false
         synchronized(hostVolumeLock) {
@@ -3401,6 +3960,34 @@ class ActiveClientSession private constructor(
                 // Native library mismatch.
             }
             try {
+                handle.setDropV2Callback(null)
+            } catch (_: IllegalStateException) {
+                // Already closed.
+            } catch (_: LinkageError) {
+                // Native library mismatch.
+            }
+            try {
+                handle.setPhoneControlV2Callback(null)
+            } catch (_: IllegalStateException) {
+                // Already closed.
+            } catch (_: LinkageError) {
+                // Native library mismatch.
+            }
+            try {
+                handle.setPhoneDataV2Callback(null)
+            } catch (_: IllegalStateException) {
+                // Already closed.
+            } catch (_: LinkageError) {
+                // Native library mismatch.
+            }
+            try {
+                handle.setHostWolInfoCallback(null)
+            } catch (_: IllegalStateException) {
+                // Already closed.
+            } catch (_: LinkageError) {
+                // Native library mismatch.
+            }
+            try {
                 handle.setGamepadRumbleCallback(null)
             } catch (_: IllegalStateException) {
                 // Already closed.
@@ -3424,6 +4011,17 @@ class ActiveClientSession private constructor(
     }
 
     private fun clearSessionRuntimeState() {
+        val phoneActionsToDispose: PhoneQuickActionsBridge?
+        val phoneDataToDispose: PhoneDataBridge?
+        synchronized(sinkLock) {
+            phoneActionsToDispose = phoneQuickActionsBridge
+            phoneQuickActionsBridge = null
+            phoneDataToDispose = phoneDataBridge
+            phoneDataBridge = null
+        }
+        phoneActionsToDispose?.dispose()
+        phoneDataToDispose?.dispose()
+        PendingRemoteCaptureBridge.clearIfOwner(sessionId)
         val ctx = appContext ?: defaultAppContext
         val clearedTile = VeloxTileBridge.clearActiveSessionIfOwner(
             sessionId = sessionId,
@@ -3475,6 +4073,9 @@ class ActiveClientSession private constructor(
         private const val MAX_CLIPBOARD_V2_UTF8_BYTES = 65_536
         private const val MAX_REZUME_TITLE_BYTES = 160
         private const val MAX_REZUME_PAYLOAD_BYTES = 2_048
+        private const val MAX_DROP_TEXT_BYTES = 16_384
+        private const val MAX_DROP_FILE_NAME_BYTES = 255
+        private val AETHER_SCHEMA_VERSION_V1: UByte = 1u
         private const val MAX_AETHER_SOURCE_DEVICE_BYTES = 64
         private const val REZUME_V2_PROBE_WINDOW_MS = 1_500L
         private const val MAX_MEDIA_META_CHARS = 128
@@ -3643,6 +4244,7 @@ class ActiveClientSession private constructor(
                 hostLabel = label,
                 initialProfile = profile,
                 isRelayedSession = true,
+                expectedPeerCertSha256 = certSha256,
             )
             val clientHandle = VeloxClientHandle.connectViaRelay(
                 relayAddr = cleanRelay,
@@ -3687,6 +4289,7 @@ class ActiveClientSession private constructor(
             val session = ActiveClientSession(
                 hostLabel = hostLabel,
                 initialProfile = profile,
+                expectedPeerCertSha256 = certSha256,
             )
             val clientHandle = VeloxClientHandle.connect(
                 host = host,
@@ -3734,6 +4337,7 @@ class ActiveClientSession private constructor(
             val session = ActiveClientSession(
                 hostLabel = hostLabel,
                 initialProfile = profile,
+                expectedPeerCertSha256 = certSha256,
             )
             val targetIsIpv6 = host.contains(':')
             val punchIsIpv6 = try {
@@ -3803,6 +4407,7 @@ class ActiveClientSession private constructor(
             val session = ActiveClientSession(
                 hostLabel = cleanTargetId.ifEmpty { cleanSignalingAddr },
                 initialProfile = profile,
+                expectedPeerCertSha256 = expectedCertSha256,
             )
             val clientHandle = VeloxClientHandle.connectViaSignaling(
                 signalingAddr = cleanSignalingAddr,
@@ -3870,6 +4475,7 @@ class ActiveClientSession private constructor(
             session.welcome = welcomeInfo
             session.attachVisualCallbacks(clientHandle)
             session.syncNotificationBridgeRegistration()
+            session.sendInitialPhoneStateIfReady()
             session._activeCodec.value = welcomeInfo.selectedCodec
             val w = welcomeInfo.width.toInt().takeIf { it > 0 } ?: target.maxWidth
             val h = welcomeInfo.height.toInt().takeIf { it > 0 } ?: target.maxHeight

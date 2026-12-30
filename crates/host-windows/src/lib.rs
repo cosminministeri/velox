@@ -12,6 +12,7 @@ pub mod input;
 pub mod kvm;
 pub mod laser_overlay;
 pub mod media_control;
+pub mod notchie;
 pub mod privacy;
 mod probe;
 pub mod service;
@@ -38,11 +39,12 @@ use tracing_subscriber::EnvFilter;
 use velox_core::audio::clipboard_hash;
 use velox_core::clipboard_history::{build_aether_clipboard_payload, ClipboardHistory};
 use velox_core::file_sync::{
-    generate_transfer_id, is_forbidden_sensitive_transfer_path,
+    ensure_no_reparse_in_path_chain, generate_transfer_id, is_forbidden_sensitive_transfer_path,
     scan_paths_for_transfer_with_filter, send_push_stream_legacy, send_push_stream_with_scope,
-    validate_safe_drop_paths, FileSyncError, FileTransferProgress, FsSecurityScope,
-    PathAllowFilter,
+    validate_safe_drop_paths, validate_single_name, FileSyncError, FileTransferProgress,
+    FsSecurityScope, PathAllowFilter,
 };
+use velox_core::drop_store::{DropEntry, DropStore, DROP_STORE_FILENAME};
 use velox_core::friends::{
     derive_security_check_code, derive_velox_id, format_user_tag, generate_friend_secret,
     generate_unique_discriminator, sanitize_username, FriendAccess, FriendEntry, FriendsStore,
@@ -52,15 +54,21 @@ use velox_core::nat::{
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
-    validate_safe_http_url, AetherDeviceTelemetry, AetherFileTransferAction,
-    AetherFileTransferControl, AetherKvmAction, AetherKvmControl, AetherKvmEdge,
-    AetherMediaControl, AetherNotificationAction, AetherNotificationBridge, AetherRezumeHandoff,
-    AetherRezumeKind, ChromaMode, ClipboardPayload, CodecId, DeviceCapabilities, DisplayInfo,
-    MediaKind, PairingPayload, PlatformKind, RemoteMediaAction, RemotePowerAction,
-    ResolutionRequestMode, AETHER_CONTROL_SCHEMA_VERSION, MAX_AETHER_APP_NAME_BYTES,
+    validate_safe_http_url, AetherCallState, AetherDeviceTelemetry, AetherDropKind,
+    AetherDropMessage, AetherFileTransferAction, AetherFileTransferControl, AetherKvmAction,
+    AetherKvmControl, AetherKvmEdge, AetherMediaControl, AetherNotificationAction,
+    AetherNotificationBridge, AetherPhoneAction, AetherPhoneControl, AetherPhoneDataPayload,
+    AetherRezumeHandoff, AetherRezumeKind, ChromaMode, ClipboardPayload, CodecId,
+    DeviceCapabilities, DisplayInfo, InputEvent, MediaKind, MouseButton, PairingPayload,
+    PlatformKind, RemoteMediaAction, RemotePowerAction, ResolutionRequestMode,
+    AETHER_CONTROL_SCHEMA_VERSION, MAX_AETHER_APP_NAME_BYTES, MAX_AETHER_DROP_TEXT_BYTES,
     MAX_AETHER_ID_BYTES, MAX_AETHER_KVM_MONITORS, MAX_AETHER_NOTIFICATION_BODY_BYTES,
-    MAX_AETHER_PACKAGE_NAME_BYTES, MAX_AETHER_REPLY_TEXT_BYTES, MAX_AETHER_REZUME_PAYLOAD_BYTES,
-    MAX_AETHER_ROOT_NAME_BYTES, MAX_AETHER_TITLE_BYTES, MAX_DISPLAYS,
+    MAX_AETHER_PACKAGE_NAME_BYTES, MAX_AETHER_PHOTO_FULL_TOTAL_BYTES,
+    MAX_AETHER_REPLY_TEXT_BYTES, MAX_AETHER_REZUME_PAYLOAD_BYTES, MAX_AETHER_ROOT_NAME_BYTES,
+    MAX_AETHER_TITLE_BYTES, MAX_DISPLAYS,
+};
+use velox_core::web_portal::{
+    WebPortalHostBridge, WebPortalHostStatus, MAX_WEB_PORTAL_UPLOAD_BYTES,
 };
 use velox_core::security::{encode_pairing_uri, sha256_hex, HostIdentity};
 use velox_core::settings::{ResolutionMode, VeloxSettings, SETTINGS_FILENAME};
@@ -584,7 +592,7 @@ where
             "--no-audio" => opts.enable_audio = false,
             "--gui" => opts.show_dashboard_on_start = true,
             "--minimized" => opts.show_dashboard_on_start = false,
-            "--autostart" => {}
+            "--autostart" | "--portable" | "--no-elevate" => {}
             "--cleanup-staged" => {
                 if iter.next().is_none() {
                     return Err(HostError::InvalidOptionValue {
@@ -1103,6 +1111,15 @@ fn select_writable_identity_dir(candidates: &[PathBuf]) -> Result<PathBuf, HostE
 }
 
 fn host_identity_dir() -> Result<PathBuf, HostError> {
+    if service::is_portable_mode() {
+        let dir = service::portable_data_dir().ok_or_else(|| {
+            HostError::Runtime(
+                "portable data directory (<exe_dir>\\velox-data) is unavailable or unsafe (reparse/symlink)"
+                    .to_owned(),
+            )
+        })?;
+        return select_writable_identity_dir(&[dir]);
+    }
     let mut candidates = Vec::with_capacity(4);
     if let Some(shared_dir) = service::shared_service_config_dir() {
         candidates.push(shared_dir);
@@ -1117,6 +1134,975 @@ fn host_identity_dir() -> Result<PathBuf, HostError> {
         candidates.push(cwd.join(".velox-identity"));
     }
     select_writable_identity_dir(&candidates)
+}
+
+static UPLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn path_is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn remove_regular_file_safe(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !path_is_symlink_or_reparse(path) && meta.file_type().is_file() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn remove_user_downloads_temp_file_safe(path: &Path) {
+    // Never remove user-controlled paths as `NT AUTHORITY\SYSTEM` if impersonation fails.
+    let Ok(_imp) = service::impersonate_active_console_user() else {
+        return;
+    };
+    // Never delete through a poisoned/swapped reparse parent directory.
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if ensure_no_reparse_in_path_chain(parent).is_err() {
+        return;
+    }
+    remove_regular_file_safe(path);
+}
+
+/// Resolves and validates the active interactive user's profile directory.
+/// MUST be called BEFORE `service::impersonate_active_console_user()` because
+/// `WTSQueryUserToken` requires `SE_TCB_NAME` (held by `NT AUTHORITY\SYSTEM`, not the
+/// impersonated standard user token).
+fn resolve_safe_active_user_profile_dir() -> Result<PathBuf, String> {
+    let running_as_system = service::is_running_as_system();
+    let profile = service::resolve_active_user_profile_dir().or_else(|| {
+        if running_as_system {
+            None
+        } else {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        }
+    });
+    let profile_dir =
+        profile.ok_or_else(|| "active user profile directory unavailable".to_owned())?;
+    if file_sync_host::is_forbidden_browse_path(&profile_dir) {
+        return Err("refusing forbidden profile path".to_owned());
+    }
+    ensure_no_reparse_in_path_chain(&profile_dir)
+        .map_err(|e| format!("unsafe user profile path: {e}"))?;
+    Ok(profile_dir)
+}
+
+fn verify_opened_regular_file_handle(file: &std::fs::File) -> Result<(), String> {
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to query opened file handle metadata: {e}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err("refusing opened reparse point handle".to_owned());
+        }
+    }
+    if !meta.file_type().is_file() {
+        return Err("refusing non-regular file handle".to_owned());
+    }
+    Ok(())
+}
+
+/// Resolves `<UserDownloads>\Velox` (or `<UserDownloads>\Velox\<subdir>`) with strict
+/// anti-reparse verification across every path component. Caller MUST already hold
+/// [`service::impersonate_active_console_user`] on the current thread when running as `SYSTEM`.
+fn resolve_velox_downloads_dir_in_scope(
+    profile_dir: &Path,
+    subdir: Option<&str>,
+) -> Result<PathBuf, String> {
+    ensure_no_reparse_in_path_chain(profile_dir)
+        .map_err(|e| format!("unsafe user profile path: {e}"))?;
+
+    let downloads = profile_dir.join("Downloads");
+    let onedrive_downloads = profile_dir.join("OneDrive").join("Downloads");
+    let base_parent = if downloads.exists() {
+        ensure_no_reparse_in_path_chain(&downloads)
+            .map_err(|e| format!("unsafe Downloads directory: {e}"))?;
+        if downloads.is_dir() {
+            downloads
+        } else {
+            return Err("Downloads path is not a directory".to_owned());
+        }
+    } else if onedrive_downloads.exists() {
+        ensure_no_reparse_in_path_chain(&onedrive_downloads)
+            .map_err(|e| format!("unsafe OneDrive Downloads directory: {e}"))?;
+        if onedrive_downloads.is_dir() {
+            onedrive_downloads
+        } else {
+            return Err("OneDrive Downloads path is not a directory".to_owned());
+        }
+    } else {
+        std::fs::create_dir_all(&downloads)
+            .map_err(|e| format!("failed to create Downloads directory: {e}"))?;
+        ensure_no_reparse_in_path_chain(&downloads)
+            .map_err(|e| format!("unsafe Downloads directory after create: {e}"))?;
+        downloads
+    };
+
+    let mut target = base_parent.join("Velox");
+    if target.exists() {
+        if path_is_symlink_or_reparse(&target) || !target.is_dir() {
+            return Err("refusing symlink/reparse Velox downloads folder".to_owned());
+        }
+    } else {
+        std::fs::create_dir_all(&target)
+            .map_err(|e| format!("failed to create Velox downloads dir: {e}"))?;
+    }
+    ensure_no_reparse_in_path_chain(&target)
+        .map_err(|e| format!("unsafe Velox downloads path: {e}"))?;
+
+    if let Some(sub) = subdir {
+        validate_single_name(sub).map_err(|e| format!("invalid subdir name: {e}"))?;
+        target = target.join(sub);
+        if target.exists() {
+            if path_is_symlink_or_reparse(&target) || !target.is_dir() {
+                return Err("refusing symlink/reparse Velox subdirectory".to_owned());
+            }
+        } else {
+            std::fs::create_dir_all(&target)
+                .map_err(|e| format!("failed to create Velox subdir: {e}"))?;
+        }
+        ensure_no_reparse_in_path_chain(&target)
+            .map_err(|e| format!("unsafe Velox subdir path: {e}"))?;
+    }
+    Ok(target)
+}
+
+/// Resolves `<UserDownloads>\Velox` (or `<UserDownloads>\Velox\<subdir>`) with strict
+/// anti-reparse verification across every path component under console user impersonation.
+#[allow(dead_code)]
+pub(crate) fn resolve_velox_downloads_dir(subdir: Option<&str>) -> Result<PathBuf, String> {
+    let profile_dir = resolve_safe_active_user_profile_dir()?;
+    let _imp = service::impersonate_active_console_user()
+        .map_err(|e| format!("impersonation failed: {e}"))?;
+    resolve_velox_downloads_dir_in_scope(&profile_dir, subdir)
+}
+
+/// Opens a new temporary file inside `<UserDownloads>\Velox[\<subdir>]` while keeping
+/// [`service::impersonate_active_console_user`] alive for the entire directory check + open +
+/// handle verification sequence (anti-LPE + anti-TOCTOU via `FILE_FLAG_OPEN_REPARSE_POINT`).
+pub(crate) fn open_user_downloads_temp_file_safe(
+    subdir: Option<&str>,
+    tmp_name: &str,
+) -> Result<(PathBuf, PathBuf, std::fs::File), String> {
+    validate_single_name(tmp_name).map_err(|e| format!("invalid temp filename: {e}"))?;
+    let profile_dir = resolve_safe_active_user_profile_dir()?;
+    let _imp = service::impersonate_active_console_user()
+        .map_err(|e| format!("impersonation failed: {e}"))?;
+    let dest_dir = resolve_velox_downloads_dir_in_scope(&profile_dir, subdir)?;
+    ensure_no_reparse_in_path_chain(&dest_dir)
+        .map_err(|e| format!("unsafe downloads directory before open: {e}"))?;
+
+    let part_path = dest_dir.join(tmp_name);
+    if path_is_symlink_or_reparse(&part_path) {
+        return Err("refusing symlink/reparse temp path".to_owned());
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts
+        .open(&part_path)
+        .map_err(|e| format!("create temp file failed: {e}"))?;
+    if let Err(err) = verify_opened_regular_file_handle(&file) {
+        drop(file);
+        if ensure_no_reparse_in_path_chain(&dest_dir).is_ok() {
+            remove_regular_file_safe(&part_path);
+        }
+        return Err(err);
+    }
+    Ok((dest_dir, part_path, file))
+}
+
+/// Atomically commits `part_path` inside `<UserDownloads>\Velox[\<subdir>]` to a unique final
+/// filename while holding [`service::impersonate_active_console_user`] across re-verification
+/// (`ensure_no_reparse_in_path_chain` + `!path_is_symlink_or_reparse(&part_path)`), unique path
+/// selection, and `std::fs::rename`.
+pub(crate) fn commit_user_downloads_temp_file_safe(
+    subdir: Option<&str>,
+    part_path: &Path,
+    clean_file_name: &str,
+) -> Result<PathBuf, String> {
+    validate_single_name(clean_file_name).map_err(|e| format!("invalid filename: {e}"))?;
+    let _imp = service::impersonate_active_console_user()
+        .map_err(|e| format!("impersonation failed: {e}"))?;
+
+    let Some(dest_dir) = part_path.parent() else {
+        return Err("invalid temp file parent directory".to_owned());
+    };
+    if let Some(sub) = subdir {
+        validate_single_name(sub).map_err(|e| format!("invalid subdir name: {e}"))?;
+        if dest_dir.file_name().and_then(|n| n.to_str()) != Some(sub) {
+            return Err("temp file directory mismatch".to_owned());
+        }
+    }
+
+    // Re-verify the full directory chain BEFORE touching `part_path` or `final_path`; if a
+    // junction/reparse point was swapped in, fail closed immediately without deleting through it.
+    ensure_no_reparse_in_path_chain(dest_dir)
+        .map_err(|e| format!("unsafe downloads directory before commit: {e}"))?;
+    let part_meta = std::fs::symlink_metadata(part_path);
+    if path_is_symlink_or_reparse(part_path)
+        || !part_meta.is_ok_and(|m| m.file_type().is_file())
+    {
+        return Err("refusing symlink/reparse or non-regular temp file on commit".to_owned());
+    }
+
+    let final_path = match choose_unique_destination_path(dest_dir, clean_file_name) {
+        Ok(p) => p,
+        Err(err) => {
+            remove_regular_file_safe(part_path);
+            return Err(err);
+        }
+    };
+    if path_is_symlink_or_reparse(&final_path) {
+        remove_regular_file_safe(part_path);
+        return Err("refusing symlink/reparse destination path".to_owned());
+    }
+    if let Err(err) = std::fs::rename(part_path, &final_path) {
+        remove_regular_file_safe(part_path);
+        return Err(format!("finalize file rename failed: {err}"));
+    }
+    Ok(final_path)
+}
+
+/// Chooses a non-clobbering path inside `dir` for a validated single filename (`file (1).ext`).
+pub(crate) fn choose_unique_destination_path(
+    dir: &Path,
+    clean_name: &str,
+) -> Result<PathBuf, String> {
+    validate_single_name(clean_name).map_err(|e| format!("invalid filename: {e}"))?;
+    let direct = dir.join(clean_name);
+    if std::fs::symlink_metadata(&direct).is_err() {
+        return Ok(direct);
+    }
+    let path_obj = Path::new(clean_name);
+    let stem = path_obj
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file");
+    let ext = path_obj.extension().and_then(|e| e.to_str());
+    for n in 1u32..=999 {
+        let candidate_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({n}).{e}"),
+            _ => format!("{stem} ({n})"),
+        };
+        if validate_single_name(&candidate_name).is_err() {
+            continue;
+        }
+        let candidate = dir.join(&candidate_name);
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err("too many colliding filenames in destination directory".to_owned())
+}
+
+#[cfg(windows)]
+fn capture_primary_screen_jpeg_wic(max_width: u32, quality: u8) -> Option<Vec<u8>> {
+    use windows::core::{Interface, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{BOOL, HGLOBAL, HWND};
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+        SRCCOPY,
+    };
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
+        GUID_WICPixelFormat32bppBGRA, IWICBitmapFrameEncode, IWICBitmapSource,
+        IWICImagingFactory, IWICPalette, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
+        WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    };
+    use windows::Win32::System::Com::StructuredStorage::{
+        CreateStreamOnHGlobal, GetHGlobalFromStream, IPropertyBag2, PROPBAG2,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED, STREAM_SEEK_END,
+    };
+    use windows::core::VARIANT;
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+    struct ComStaGuard(bool);
+    impl ComStaGuard {
+        fn init() -> Self {
+            // SAFETY: Matches `CoUninitialize` on drop strictly when `CoInitializeEx` succeeds.
+            let ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+            Self(ok)
+        }
+    }
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: Paired with successful `CoInitializeEx` on this thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct ScreenDcGuard(HDC);
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: Releases screen DC acquired via `GetDC(HWND(0))`.
+                unsafe {
+                    let _ = ReleaseDC(HWND::default(), self.0);
+                }
+            }
+        }
+    }
+
+    struct MemDcGuard(HDC);
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: Deletes memory DC created via `CreateCompatibleDC`.
+                unsafe {
+                    let _ = DeleteDC(self.0);
+                }
+            }
+        }
+    }
+
+    struct SelectedDibGuard {
+        mem_dc: HDC,
+        prev: HGDIOBJ,
+        bmp: HBITMAP,
+    }
+    impl Drop for SelectedDibGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.mem_dc.is_invalid() && !self.prev.is_invalid() {
+                    let _ = SelectObject(self.mem_dc, self.prev);
+                }
+                if !self.bmp.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+                }
+            }
+        }
+    }
+
+    struct GlobalLockGuard {
+        hglobal: HGLOBAL,
+        ptr: *const core::ffi::c_void,
+    }
+    impl GlobalLockGuard {
+        fn lock(hglobal: HGLOBAL) -> Option<Self> {
+            let ptr = unsafe { GlobalLock(hglobal) };
+            if ptr.is_null() {
+                None
+            } else {
+                Some(Self { hglobal, ptr })
+            }
+        }
+    }
+    impl Drop for GlobalLockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = GlobalUnlock(self.hglobal);
+            }
+        }
+    }
+
+    let src_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let src_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    if src_w <= 0 || src_h <= 0 || src_w > 7680 || src_h > 4320 {
+        return None;
+    }
+    let src_w_u32 = src_w as u32;
+    let src_h_u32 = src_h as u32;
+    let stride = src_w_u32.checked_mul(4)?;
+    let byte_len = (stride as usize).checked_mul(src_h_u32 as usize)?;
+
+    let screen_dc = ScreenDcGuard(unsafe { GetDC(HWND::default()) });
+    if screen_dc.0.is_invalid() {
+        return None;
+    }
+    let mem_dc = MemDcGuard(unsafe { CreateCompatibleDC(screen_dc.0) });
+    if mem_dc.0.is_invalid() {
+        return None;
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: src_w,
+            biHeight: -src_h, // Top-down 32bpp BGRA
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let bmp = unsafe {
+        CreateDIBSection(
+            mem_dc.0,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            None,
+            0,
+        )
+    }
+    .ok()?;
+    if bmp.is_invalid() || bits_ptr.is_null() {
+        if !bmp.is_invalid() {
+            // SAFETY: Release valid `HBITMAP` if `CreateDIBSection` returned null pixel bits.
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+            }
+        }
+        return None;
+    }
+    let prev = unsafe { SelectObject(mem_dc.0, HGDIOBJ(bmp.0)) };
+    let dib_guard = SelectedDibGuard {
+        mem_dc: mem_dc.0,
+        prev,
+        bmp,
+    };
+
+    unsafe {
+        BitBlt(
+            mem_dc.0,
+            0,
+            0,
+            src_w,
+            src_h,
+            screen_dc.0,
+            0,
+            0,
+            SRCCOPY,
+        )
+    }
+    .ok()?;
+
+    // SAFETY: `bits_ptr` points to a `src_w * src_h * 4` byte DIB owned by `dib_guard`.
+    let bgra_pixels = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) }.to_vec();
+    drop(dib_guard);
+    drop(mem_dc);
+    drop(screen_dc);
+
+    let _com = ComStaGuard::init();
+    let factory: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let wic_bmp = unsafe {
+        factory.CreateBitmapFromMemory(
+            src_w_u32,
+            src_h_u32,
+            &GUID_WICPixelFormat32bppBGRA,
+            stride,
+            &bgra_pixels,
+        )
+    }
+    .ok()?;
+
+    let clamped_max_w = max_width.clamp(160, 1920);
+    let (dst_w, dst_h) = if src_w_u32 > clamped_max_w {
+        let scaled_h = (((src_h_u32 as u64) * (clamped_max_w as u64)) / (src_w_u32 as u64))
+            .max(1) as u32;
+        (clamped_max_w, scaled_h)
+    } else {
+        (src_w_u32, src_h_u32)
+    };
+
+    let mut source: IWICBitmapSource = wic_bmp.cast().ok()?;
+    if dst_w != src_w_u32 || dst_h != src_h_u32 {
+        let scaler = unsafe { factory.CreateBitmapScaler() }.ok()?;
+        unsafe {
+            scaler.Initialize(&source, dst_w, dst_h, WICBitmapInterpolationModeFant)
+        }
+        .ok()?;
+        source = scaler.cast().ok()?;
+    }
+
+    let converter = unsafe { factory.CreateFormatConverter() }.ok()?;
+    unsafe {
+        converter.Initialize(
+            &source,
+            &GUID_WICPixelFormat24bppBGR,
+            WICBitmapDitherTypeNone,
+            None::<&IWICPalette>,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+    }
+    .ok()?;
+    let conv_source: IWICBitmapSource = converter.cast().ok()?;
+
+    let out_stream = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), BOOL(1)) }.ok()?;
+    let encoder =
+        unsafe { factory.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null()) }.ok()?;
+    unsafe { encoder.Initialize(&out_stream, WICBitmapEncoderNoCache) }.ok()?;
+
+    let mut frame_encode: Option<IWICBitmapFrameEncode> = None;
+    let mut prop_bag: Option<IPropertyBag2> = None;
+    unsafe { encoder.CreateNewFrame(&mut frame_encode, &mut prop_bag) }.ok()?;
+    let frame_encode = frame_encode?;
+
+    if let Some(ref bag) = prop_bag {
+        let mut name_utf16: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+        let prop = PROPBAG2 {
+            pstrName: PWSTR::from_raw(name_utf16.as_mut_ptr()),
+            ..Default::default()
+        };
+        let q_f32 = (quality.clamp(20, 95) as f32) / 100.0;
+        let val = VARIANT::from(q_f32);
+        let _ = unsafe { bag.Write(1, &prop, &val) };
+        let _ = PCWSTR::from_raw(name_utf16.as_ptr());
+    }
+
+    unsafe { frame_encode.Initialize(prop_bag.as_ref()) }.ok()?;
+    unsafe { frame_encode.SetSize(dst_w, dst_h) }.ok()?;
+    let mut pixel_fmt = GUID_WICPixelFormat24bppBGR;
+    unsafe { frame_encode.SetPixelFormat(&mut pixel_fmt) }.ok()?;
+    unsafe { frame_encode.WriteSource(&conv_source, std::ptr::null()) }.ok()?;
+    unsafe { frame_encode.Commit() }.ok()?;
+    unsafe { encoder.Commit() }.ok()?;
+
+    let mut end_pos = 0u64;
+    unsafe { out_stream.Seek(0, STREAM_SEEK_END, Some(&mut end_pos)) }.ok()?;
+    let exact_len = usize::try_from(end_pos).ok()?;
+    if exact_len == 0 || exact_len > 8 * 1024 * 1024 {
+        return None;
+    }
+
+    let hglobal = unsafe { GetHGlobalFromStream(&out_stream) }.ok()?;
+    let alloc_size = unsafe { GlobalSize(hglobal) };
+    let copy_len = exact_len.min(alloc_size);
+    let locked = GlobalLockGuard::lock(hglobal)?;
+    // SAFETY: `locked.ptr` is valid for `copy_len <= alloc_size` bytes while locked.
+    let jpeg_bytes =
+        unsafe { std::slice::from_raw_parts(locked.ptr.cast::<u8>(), copy_len) }.to_vec();
+    drop(locked);
+    drop(out_stream);
+    Some(jpeg_bytes)
+}
+
+#[cfg(not(windows))]
+fn capture_primary_screen_jpeg_wic(_max_width: u32, _quality: u8) -> Option<Vec<u8>> {
+    None
+}
+
+/// Native Windows implementation of [`WebPortalHostBridge`] powering Velox Web zero-install access.
+///
+/// Strictly event-driven (0% CPU idle): screen JPEG capture executes only when an authenticated
+/// browser requests a live frame; all power/clipboard/file operations enforce anti-reparse and
+/// rate-limit invariants.
+pub(crate) struct WindowsWebPortalBridge {
+    config_dir: PathBuf,
+    device_name: Arc<RwLock<String>>,
+    last_power_action: Mutex<Option<Instant>>,
+}
+
+impl WindowsWebPortalBridge {
+    pub(crate) fn new(config_dir: PathBuf, device_name: Arc<RwLock<String>>) -> Self {
+        Self {
+            config_dir,
+            device_name,
+            last_power_action: Mutex::new(None),
+        }
+    }
+
+    fn primary_display_rect() -> Option<DisplayRect> {
+        display_rect_for_index(0)
+    }
+}
+
+impl WebPortalHostBridge for WindowsWebPortalBridge {
+    fn host_name(&self) -> String {
+        self.device_name
+            .read()
+            .ok()
+            .map(|s| s.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Velox PC".to_owned())
+    }
+
+    fn capture_screen_jpeg(&self, max_width: u32, quality: u8) -> Option<Vec<u8>> {
+        capture_primary_screen_jpeg_wic(max_width, quality)
+    }
+
+    fn inject_mouse_move_norm(&self, x_norm: f32, y_norm: f32) {
+        if !x_norm.is_finite() || !y_norm.is_finite() {
+            return;
+        }
+        let xn = (x_norm.clamp(0.0, 1.0) * 65_535.0).round() as u16;
+        let yn = (y_norm.clamp(0.0, 1.0) * 65_535.0).round() as u16;
+        inject_input_on_display(
+            &InputEvent::MouseMoveAbs {
+                x_norm: xn,
+                y_norm: yn,
+            },
+            Self::primary_display_rect(),
+        );
+    }
+
+    fn inject_mouse_delta(&self, dx: i32, dy: i32) {
+        let clamped_dx = dx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let clamped_dy = dy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        inject_input_on_display(
+            &InputEvent::MouseMoveRel {
+                dx: clamped_dx,
+                dy: clamped_dy,
+            },
+            Self::primary_display_rect(),
+        );
+    }
+
+    fn inject_mouse_button(&self, button: u8, down: bool) {
+        let mb = match button {
+            0 => MouseButton::Left,
+            1 => MouseButton::Right,
+            2 => MouseButton::Middle,
+            3 => MouseButton::Back,
+            4 => MouseButton::Forward,
+            _ => return,
+        };
+        inject_input_on_display(
+            &InputEvent::MouseButton {
+                button: mb,
+                pressed: down,
+            },
+            Self::primary_display_rect(),
+        );
+    }
+
+    fn inject_mouse_scroll(&self, delta_y: i32) {
+        let dy = delta_y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        inject_input_on_display(
+            &InputEvent::MouseScroll { dx: 0, dy },
+            Self::primary_display_rect(),
+        );
+    }
+
+    fn inject_text(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        inject_input_on_display(
+            &InputEvent::TextInput {
+                text: text.to_owned(),
+            },
+            Self::primary_display_rect(),
+        );
+    }
+
+    fn inject_media_action(&self, action: &str) {
+        match action.trim().to_ascii_lowercase().as_str() {
+            "play_pause" | "play" | "pause" => {
+                let _ = inject_remote_media_action(RemoteMediaAction::PlayPause);
+            }
+            "next" | "next_track" => {
+                let _ = inject_remote_media_action(RemoteMediaAction::NextTrack);
+            }
+            "prev" | "previous" | "prev_track" => {
+                let _ = inject_remote_media_action(RemoteMediaAction::PrevTrack);
+            }
+            "vol_up" | "volume_up" => {
+                let _ = inject_remote_media_action(RemoteMediaAction::VolumeUp);
+            }
+            "vol_down" | "volume_down" => {
+                let _ = inject_remote_media_action(RemoteMediaAction::VolumeDown);
+            }
+            "mute" | "volume_mute" => {
+                let currently_muted = crate::media_control::read_host_volume_state()
+                    .is_some_and(|v| v.muted);
+                let _ = crate::media_control::apply_host_volume_state(None, Some(!currently_muted));
+            }
+            _ => {}
+        }
+    }
+
+    fn set_volume_pct(&self, pct: u8) {
+        let _ = crate::media_control::apply_host_volume_state(Some(pct.min(100)), Some(false));
+    }
+
+    fn trigger_power_action(&self, action: &str) {
+        let mapped = match action.trim().to_ascii_lowercase().as_str() {
+            "lock" => RemotePowerAction::Lock,
+            "sleep" => RemotePowerAction::Sleep,
+            _ => return,
+        };
+        let now = Instant::now();
+        if let Ok(mut guard) = self.last_power_action.lock() {
+            if guard.is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_secs(2))
+            {
+                append_power_action_audit_log(
+                    &self.config_dir,
+                    None,
+                    false,
+                    "Velox Web",
+                    mapped,
+                    "rate_limited",
+                );
+                return;
+            }
+            *guard = Some(now);
+        }
+        match execute_remote_power_action(mapped) {
+            Ok(outcome) => {
+                append_power_action_audit_log(
+                    &self.config_dir,
+                    None,
+                    false,
+                    "Velox Web",
+                    mapped,
+                    outcome,
+                );
+            }
+            Err(err) => {
+                append_power_action_audit_log(
+                    &self.config_dir,
+                    None,
+                    false,
+                    "Velox Web",
+                    mapped,
+                    &err,
+                );
+            }
+        }
+    }
+
+    fn read_clipboard_text(&self) -> Option<String> {
+        crate::clipboard::read_local_clipboard_text_safe()
+    }
+
+    fn write_clipboard_text(&self, text: &str) -> Result<(), String> {
+        if crate::clipboard::write_local_clipboard_text_safe(text) {
+            Ok(())
+        } else {
+            Err("failed to write clipboard text".to_owned())
+        }
+    }
+
+    fn list_drop_messages(&self) -> Vec<DropEntry> {
+        let path = self.config_dir.join(DROP_STORE_FILENAME);
+        DropStore::load_from_path(&path)
+            .entries_newest_first()
+            .to_vec()
+    }
+
+    fn send_drop_text(&self, sender_label: &str, text: &str) -> Result<DropEntry, String> {
+        let clean_text = sanitize_aether_multiline(text, MAX_AETHER_DROP_TEXT_BYTES);
+        if clean_text.trim().is_empty() {
+            return Err("empty drop message".to_owned());
+        }
+        let clean_sender = sanitize_aether_single_line(
+            if sender_label.trim().is_empty() {
+                "Velox Web"
+            } else {
+                sender_label
+            },
+            64,
+        );
+        let ts_ms = current_unix_ms_u64();
+        let ts_secs = ts_ms / 1000;
+        let msg_id = format!("web-drop-{ts_ms}-{}", UPLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed));
+        let kind = if clean_text.trim().starts_with("http://")
+            || clean_text.trim().starts_with("https://")
+        {
+            AetherDropKind::Link
+        } else {
+            AetherDropKind::Text
+        };
+        let entry = DropEntry {
+            message_id: msg_id.clone(),
+            sender_device: clean_sender.clone(),
+            target_device: None,
+            kind,
+            text: clean_text.clone(),
+            file_name: None,
+            file_size: None,
+            sha256_hex: None,
+            timestamp_unix: ts_secs,
+            from_self: false,
+        };
+        let store_path = self.config_dir.join(DROP_STORE_FILENAME);
+        let mut store = DropStore::load_from_path(&store_path);
+        store.add_entry(entry.clone());
+        let _ = service::write_drop_history_protected(&self.config_dir, &store);
+
+        let drop_msg = AetherDropMessage {
+            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+            message_id: msg_id,
+            sender_device: clean_sender,
+            target_device: None,
+            kind,
+            text: clean_text,
+            file_name: None,
+            file_size: None,
+            sha256_hex: None,
+            timestamp_unix: ts_secs,
+        };
+        if drop_msg.validate().is_ok() {
+            let _ = service::write_drop_push_request(&self.config_dir, &drop_msg);
+        }
+        Ok(entry)
+    }
+
+    fn save_uploaded_file(&self, file_name: &str, bytes: &[u8]) -> Result<String, String> {
+        if bytes.is_empty() || bytes.len() > MAX_WEB_PORTAL_UPLOAD_BYTES {
+            return Err("upload size out of bounds".to_owned());
+        }
+        validate_single_name(file_name).map_err(|e| format!("invalid filename: {e}"))?;
+        let seq = UPLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".velox-web-up.{}.{seq}.tmp", std::process::id());
+        let (_dest_dir, tmp_path, mut f) = open_user_downloads_temp_file_safe(None, &tmp_name)?;
+        {
+            use std::io::Write as _;
+            if let Err(err) = f.write_all(bytes) {
+                drop(f);
+                remove_user_downloads_temp_file_safe(&tmp_path);
+                return Err(format!("write temp upload failed: {err}"));
+            }
+            let _ = f.sync_all();
+        }
+        drop(f);
+        let final_path = commit_user_downloads_temp_file_safe(None, &tmp_path, file_name)?;
+        let saved_name = final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(file_name);
+        let clean_file_name = sanitize_aether_single_line(saved_name, 160);
+        if !clean_file_name.is_empty() {
+            let ts_ms = current_unix_ms_u64();
+            let ts_secs = ts_ms / 1000;
+            let msg_id = format!(
+                "web-file-{ts_ms}-{}",
+                UPLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let file_size = Some(bytes.len() as u64);
+            let entry = DropEntry {
+                message_id: msg_id.clone(),
+                sender_device: "Velox Web".to_owned(),
+                target_device: None,
+                kind: AetherDropKind::FileNotice,
+                text: String::new(),
+                file_name: Some(clean_file_name.clone()),
+                file_size,
+                sha256_hex: None,
+                timestamp_unix: ts_secs,
+                from_self: false,
+            };
+            let store_path = self.config_dir.join(DROP_STORE_FILENAME);
+            let mut store = DropStore::load_from_path(&store_path);
+            store.add_entry(entry);
+            let _ = service::write_drop_history_protected(&self.config_dir, &store);
+
+            let drop_msg = AetherDropMessage {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                message_id: msg_id,
+                sender_device: "Velox Web".to_owned(),
+                target_device: None,
+                kind: AetherDropKind::FileNotice,
+                text: String::new(),
+                file_name: Some(clean_file_name),
+                file_size,
+                sha256_hex: None,
+                timestamp_unix: ts_secs,
+            };
+            if drop_msg.validate().is_ok() {
+                let _ = service::write_drop_push_request(&self.config_dir, &drop_msg);
+            }
+        }
+        Ok(final_path.to_string_lossy().into_owned())
+    }
+
+    fn read_status_summary(&self) -> WebPortalHostStatus {
+        let vol = crate::media_control::read_host_volume_state();
+        let np = crate::media_control::read_local_now_playing()
+            .or_else(|| service::read_now_playing_ipc(&self.config_dir));
+        let pwr = crate::telemetry::read_host_power_telemetry();
+        WebPortalHostStatus {
+            host_name: self.host_name(),
+            volume_pct: vol.map(|v| v.level_percent.min(100)).unwrap_or(50),
+            muted: vol.is_some_and(|v| v.muted),
+            now_playing_title: np.as_ref().map(|p| p.title.clone()).filter(|s| !s.is_empty()),
+            now_playing_artist: np.as_ref().map(|p| p.artist.clone()).filter(|s| !s.is_empty()),
+            is_playing: np.is_some_and(|p| p.is_playing),
+            battery_pct: pwr.battery_pct,
+            charging: pwr.battery_pct.map(|_| pwr.charging),
+        }
+    }
+}
+
+struct PartialPhotoDownload {
+    part_path: PathBuf,
+    file_name: String,
+    total_size: u64,
+    received_offset: u64,
+    file: std::fs::File,
+    hasher: Sha256,
+    started_at: Instant,
+}
+
+fn abort_partial_photo_download(dl: PartialPhotoDownload) {
+    let part = dl.part_path;
+    drop(dl.file);
+    remove_user_downloads_temp_file_safe(&part);
+}
+
+/// Verifies EOF size and mandatory SHA-256 integrity for `PhotoFullChunk`.
+/// Accepts `0 < received_offset <= total_size` when SHA-256 matches so Android 10–15 EXIF GPS
+/// redaction (which can make the streamed body slightly smaller than `MediaStore.SIZE`) succeeds.
+fn validate_photo_eof_integrity(
+    total_size: u64,
+    received_offset: u64,
+    computed_sha256_hex: &str,
+    expected_sha256_hex: Option<&str>,
+) -> Result<(), &'static str> {
+    if total_size == 0 || received_offset == 0 || received_offset > total_size {
+        return Err("Dimensione foto ricevuta non valida");
+    }
+    let Some(exp) = expected_sha256_hex else {
+        return Err("Verifica integrità SHA-256 foto mancante");
+    };
+    if exp.len() != 64 || !constant_time_hex_eq_ascii(computed_sha256_hex, exp) {
+        return Err("Verifica integrità SHA-256 foto fallita");
+    }
+    Ok(())
+}
+
+fn constant_time_hex_eq_ascii(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (ba, bb) in a.bytes().zip(b.bytes()) {
+        diff |= ba.to_ascii_lowercase() ^ bb.to_ascii_lowercase();
+    }
+    diff == 0
 }
 
 fn probe_outbound_ipv4(target: &str) -> Option<Ipv4Addr> {
@@ -1177,17 +2163,29 @@ fn is_excluded_virtual_or_vpn_adapter(friendly: &str, desc: &str) -> bool {
         .any(|tok| friendly_lower.contains(tok) || desc_lower.contains(tok))
 }
 
-/// Enumerates active physical Windows LAN IPv4 interfaces along with their real `OnLinkPrefixLength`
-/// (`1..=30`, fallback `24`) via `iphlpapi.dll!GetAdaptersAddresses`, excluding loopback, tunnels,
-/// VPN/virtual NICs, link-local, public WAN, and Tailscale CGNAT (`100.64.0.0/10`) addresses.
+/// Active local physical Windows LAN IPv4 adapter descriptor, including real subnet prefix,
+/// normalized unicast physical MAC address (`AA:BB:CC:DD:EE:FF`) when available, and whether the
+/// adapter is wired Ethernet (`IF_TYPE_ETHERNET_CSMACD == 6`) vs wireless (`IF_TYPE_IEEE80211 == 71`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalLanInterface {
+    pub ip: Ipv4Addr,
+    pub prefix_len: u8,
+    pub mac_address: Option<String>,
+    pub is_ethernet: bool,
+}
+
+/// Enumerates active physical Windows LAN IPv4 adapters along with their real `OnLinkPrefixLength`
+/// (`1..=30`, fallback `24`), normalized physical MAC address, and wired Ethernet vs Wi-Fi flag via
+/// `iphlpapi.dll!GetAdaptersAddresses`, excluding loopback, tunnels, VPN/virtual NICs, link-local,
+/// public WAN, and Tailscale CGNAT (`100.64.0.0/10`) addresses.
 ///
 /// Deduplicated by IPv4 address and capped at 8 entries, with the primary outbound LAN interface
 /// ordered first when present.
-pub fn discover_local_lan_ifaces() -> Vec<(Ipv4Addr, u8)> {
+pub fn discover_local_lan_adapters() -> Vec<LocalLanInterface> {
     const MAX_LAN_IFACES: usize = 8;
 
     #[cfg(windows)]
-    let mut ifaces: Vec<(Ipv4Addr, u8)> = {
+    let mut ifaces: Vec<LocalLanInterface> = {
         const AF_INET: u32 = 2;
         const GAA_FLAG_SKIP_ANYCAST: u32 = 0x0002;
         const GAA_FLAG_SKIP_MULTICAST: u32 = 0x0004;
@@ -1195,6 +2193,7 @@ pub fn discover_local_lan_ifaces() -> Vec<(Ipv4Addr, u8)> {
         const ERROR_SUCCESS: u32 = 0;
         const ERROR_BUFFER_OVERFLOW: u32 = 111;
         const IF_OPER_STATUS_UP: u32 = 1;
+        const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
         const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
         const IF_TYPE_TUNNEL: u32 = 131;
         const MAX_ADAPTERS_WALK: usize = 256;
@@ -1273,8 +2272,8 @@ pub fn discover_local_lan_ifaces() -> Vec<(Ipv4Addr, u8)> {
             String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
         }
 
-        let mut out: Vec<(Ipv4Addr, u8)> = Vec::new();
-        let mut vm_fallback: Vec<(Ipv4Addr, u8)> = Vec::new();
+        let mut out: Vec<LocalLanInterface> = Vec::new();
+        let mut vm_fallback: Vec<LocalLanInterface> = Vec::new();
         let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
         let mut buf_bytes: u32 = 16_384;
         let mut buf: Vec<u64> = vec![0u64; (buf_bytes as usize).div_ceil(8)];
@@ -1333,6 +2332,17 @@ pub fn discover_local_lan_ifaces() -> Vec<(Ipv4Addr, u8)> {
                     let is_non_vpn_vm_nic =
                         !is_physical_lan && !is_excluded_vpn_adapter(&friendly, &desc);
                     if is_physical_lan || is_non_vpn_vm_nic {
+                        let is_ethernet = adapter.if_type == IF_TYPE_ETHERNET_CSMACD;
+                        let mac_address = if adapter.physical_address_length == 6 {
+                            let pa = adapter.physical_address;
+                            let raw_mac = format!(
+                                "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                                pa[0], pa[1], pa[2], pa[3], pa[4], pa[5]
+                            );
+                            velox_core::wol::normalize_mac_address(&raw_mac)
+                        } else {
+                            None
+                        };
                         let (target_list, cap) = if is_physical_lan {
                             (&mut out, MAX_LAN_IFACES)
                         } else {
@@ -1360,9 +2370,9 @@ pub fn discover_local_lan_ifaces() -> Vec<(Ipv4Addr, u8)> {
                                         && !ip.is_loopback()
                                         && !ip.is_link_local()
                                         && !is_tailscale_cgnat(ip)
-                                        && !target_list.iter().any(|(existing, _)| *existing == ip)
+                                        && !target_list.iter().any(|existing| existing.ip == ip)
                                     {
-                                        let prefix = if (uni.length as usize)
+                                        let prefix_len = if (uni.length as usize)
                                             >= min_unicast_prefix_len
                                             && (1..=30).contains(&uni.on_link_prefix_length)
                                         {
@@ -1370,7 +2380,12 @@ pub fn discover_local_lan_ifaces() -> Vec<(Ipv4Addr, u8)> {
                                         } else {
                                             24
                                         };
-                                        target_list.push((ip, prefix));
+                                        target_list.push(LocalLanInterface {
+                                            ip,
+                                            prefix_len,
+                                            mac_address: mac_address.clone(),
+                                            is_ethernet,
+                                        });
                                     }
                                 }
                             }
@@ -1388,7 +2403,7 @@ pub fn discover_local_lan_ifaces() -> Vec<(Ipv4Addr, u8)> {
             if let Some(primary_v4) = probe_outbound_ipv4("192.0.2.1:80")
                 .or_else(|| probe_outbound_ipv4("8.8.8.8:80"))
             {
-                if let Some(&entry) = vm_fallback.iter().find(|(ip, _)| *ip == primary_v4) {
+                if let Some(entry) = vm_fallback.into_iter().find(|e| e.ip == primary_v4) {
                     out.push(entry);
                 }
             }
@@ -1397,13 +2412,13 @@ pub fn discover_local_lan_ifaces() -> Vec<(Ipv4Addr, u8)> {
     };
 
     #[cfg(not(windows))]
-    let mut ifaces: Vec<(Ipv4Addr, u8)> = Vec::new();
+    let mut ifaces: Vec<LocalLanInterface> = Vec::new();
 
     // Keep the primary default-route outbound LAN interface at index 0 when enumerated.
     if ifaces.len() > 1 {
         for probe_target in ["192.0.2.1:80", "8.8.8.8:80"] {
             if let Some(primary_v4) = probe_outbound_ipv4(probe_target) {
-                if let Some(pos) = ifaces.iter().position(|(ip, _)| *ip == primary_v4) {
+                if let Some(pos) = ifaces.iter().position(|e| e.ip == primary_v4) {
                     if pos > 0 {
                         let entry = ifaces.remove(pos);
                         ifaces.insert(0, entry);
@@ -1416,6 +2431,31 @@ pub fn discover_local_lan_ifaces() -> Vec<(Ipv4Addr, u8)> {
 
     ifaces.truncate(MAX_LAN_IFACES);
     ifaces
+}
+
+/// Enumerates active physical Windows LAN IPv4 interfaces along with their real `OnLinkPrefixLength`
+/// (`1..=30`, fallback `24`).
+pub fn discover_local_lan_ifaces() -> Vec<(Ipv4Addr, u8)> {
+    discover_local_lan_adapters()
+        .into_iter()
+        .map(|a| (a.ip, a.prefix_len))
+        .collect()
+}
+
+/// Builds per-NIC [`velox_core::WolLanInterface`] targets (`local_ip`, real `subnet_broadcast`)
+/// from active physical Windows LAN adapters for multi-NIC Wake-on-LAN transmission.
+pub fn discover_local_wol_interfaces() -> Vec<velox_core::WolLanInterface> {
+    discover_local_lan_adapters()
+        .into_iter()
+        .filter_map(|a| {
+            velox_core::compute_ipv4_subnet_broadcast(a.ip, a.prefix_len).map(|subnet_broadcast| {
+                velox_core::WolLanInterface {
+                    local_ip: a.ip,
+                    subnet_broadcast,
+                }
+            })
+        })
+        .collect()
 }
 
 /// Discovers local outbound LAN IPv4 address(es) without transmitting any packets.
@@ -2664,7 +3704,7 @@ fn media_action_virtual_key(action: RemoteMediaAction) -> u16 {
     }
 }
 
-fn inject_remote_media_action(action: RemoteMediaAction) -> bool {
+pub(crate) fn inject_remote_media_action(action: RemoteMediaAction) -> bool {
     let vk = media_action_virtual_key(action);
     #[cfg(windows)]
     {
@@ -3274,6 +4314,12 @@ fn capture_media_control_snapshot_sync(
     let playback =
         service::read_now_playing_ipc(config_dir).or_else(media_control::read_local_now_playing);
     media_control::build_media_control_snapshot(vol, playback)
+}
+
+fn is_local_media_playing_fresh(config_dir: &Path) -> bool {
+    media_control::read_local_now_playing()
+        .or_else(|| service::read_now_playing_ipc(config_dir))
+        .is_some_and(|np| np.is_playing)
 }
 
 async fn capture_media_control_snapshot_async(
@@ -5038,6 +6084,7 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                         pub_v6: cached_pub_v6.clone(),
                         port: host_port,
                         pin: norm_pin.clone(),
+                        mac: discovery::discover_primary_lan_mac(),
                     };
                     let code_sig = cc_payload.to_json_string();
                     let code_due = last_code_pub_at
@@ -5319,7 +6366,10 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                                     public_endpoint: decrypted.pub_addr,
                                     tailscale_ip: decrypted.tailscale_ip,
                                     signaling_server: None,
-                                    mac_address: None,
+                                    mac_address: decrypted
+                                        .mac
+                                        .as_deref()
+                                        .and_then(velox_core::wol::normalize_mac_address),
                                     inbox_pubkey: valid_host_pub,
                                 };
 
@@ -5893,14 +6943,23 @@ fn spawn_cloud_signaling_task(cfg: CloudSignalingTaskConfig) -> tokio::task::Joi
                             let wol_id_log = wol.wol_id;
                             let from_log = from_vid_upper;
                             let send_res = tokio::task::spawn_blocking(move || {
-                                velox_core::wol::send_wake_on_lan(&mac, hint.as_deref())
+                                let ip_hint = hint
+                                    .as_deref()
+                                    .and_then(|raw| raw.trim().parse::<Ipv4Addr>().ok());
+                                let wol_ifaces = discover_local_wol_interfaces();
+                                velox_core::send_wake_on_lan_on_interfaces(
+                                    &mac,
+                                    ip_hint,
+                                    &wol_ifaces,
+                                )
                             })
                             .await;
                             match send_res {
-                                Ok(Ok(())) => {
+                                Ok(Ok(sent_count)) => {
                                     tracing::info!(
                                         wol_id = %wol_id_log,
                                         from = %from_log,
+                                        sent_count,
                                         "relayed authenticated remote Wake-on-LAN Magic Packet onto local LAN"
                                     );
                                 }
@@ -7375,7 +8434,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             Arc::new(Mutex::new(None));
         let active_client_telemetry: Arc<Mutex<ActiveClientTelemetryState>> =
             Arc::new(Mutex::new(ActiveClientTelemetryState::default()));
-        let mut local_mac = discovery::discover_primary_lan_mac(&primary_lan_ip).unwrap_or_default();
+        let mut local_mac = discovery::discover_primary_lan_mac().unwrap_or_default();
 
         let tray_handle = if opts.enable_tray && !opts.system_host_mode {
             start_tray(TrayConfig {
@@ -7815,8 +8874,15 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let mut last_ipc_request_poll = Instant::now();
         let mut peer_telemetry: HashMap<u64, AetherDeviceTelemetry> = HashMap::new();
         let mut rezume_inbox: Vec<service::IpcRezumeItem> = Vec::new();
+        let mut drop_inbox = DropStore::new();
         let mut bridged_notifications: Vec<service::IpcBridgedNotification> = Vec::new();
         let mut bridged_notification_owners: HashMap<String, u64> = HashMap::new();
+        let mut phone_state_client_id: Option<u64> = None;
+        let mut phone_data_state: Option<service::PhoneDataStateIpc> = None;
+        let mut partial_photo_downloads: HashMap<(u64, String), PartialPhotoDownload> =
+            HashMap::new();
+        let mut prev_call_state_by_client: HashMap<u64, AetherCallState> = HashMap::new();
+        let mut call_pause_owner_client_id: Option<u64> = None;
         let mut last_media_snapshot_reply_at: Option<Instant> = None;
         let last_media_snapshot: Arc<Mutex<Option<AetherMediaControl>>> =
             Arc::new(Mutex::new(None));
@@ -7986,6 +9052,115 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                         tracing::debug!(
                                             error = %err,
                                             "failed to forward host ReZume push to clients"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        if service::poll_drop_push_event() || periodic_ipc {
+                            if let Some(mut drop_msg) = service::take_drop_push_request(&id_dir) {
+                                if drop_msg.sender_device.trim().is_empty() {
+                                    let effective_sender = active_device_name
+                                        .read()
+                                        .ok()
+                                        .map(|g| g.clone())
+                                        .unwrap_or_else(|| host_name.clone());
+                                    drop_msg.sender_device = sanitize_aether_single_line(
+                                        &effective_sender,
+                                        MAX_AETHER_ID_BYTES,
+                                    );
+                                }
+                                if drop_msg.timestamp_unix == 0 {
+                                    drop_msg.timestamp_unix = current_unix_ms_u64() / 1000;
+                                }
+                                if drop_msg.validate().is_ok() {
+                                    if drop_inbox.add_entry(DropEntry::from_message(&drop_msg, true)) {
+                                        if let Err(err) =
+                                            service::write_drop_inbox_ipc(&id_dir, &drop_inbox)
+                                        {
+                                            tracing::debug!(
+                                                error = %err,
+                                                "failed to persist drop_inbox.json after host push"
+                                            );
+                                        }
+                                    }
+                                    let send_res = if let Some(ref target_name) =
+                                        drop_msg.target_device
+                                    {
+                                        let needle = target_name.trim();
+                                        let snapshot = server.connected_clients_info().await;
+                                        let target_client_id = snapshot
+                                            .iter()
+                                            .find(|c| c.client_name.eq_ignore_ascii_case(needle))
+                                            .map(|c| c.client_id);
+                                        if let Some(cid) = target_client_id {
+                                            server.send_drop_v2_to(cid, drop_msg).await
+                                        } else {
+                                            tracing::debug!(
+                                                target_device = needle,
+                                                "targeted host DropV2 recipient not connected; skipping broadcast fallback"
+                                            );
+                                            Ok(0)
+                                        }
+                                    } else {
+                                        server.send_drop_v2(drop_msg).await
+                                    };
+                                    if let Err(err) = send_res {
+                                        tracing::debug!(
+                                            error = %err,
+                                            "failed to forward host DropV2 push to clients"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        if service::poll_phone_action_event() || periodic_ipc {
+                            if let Some(req) = service::take_phone_action_request(&id_dir) {
+                                let ts = if req.timestamp_unix == 0 {
+                                    current_unix_ms_u64() / 1000
+                                } else {
+                                    req.timestamp_unix
+                                };
+                                let ctrl = AetherPhoneControl {
+                                    schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                    action: req.action,
+                                    timestamp_unix: ts,
+                                };
+                                if ctrl.validate().is_ok() {
+                                    let target_cid = req.target_client_id.or(phone_state_client_id);
+                                    let send_res = if let Some(cid) = target_cid {
+                                        server.send_phone_control_v2_to(cid, ctrl).await
+                                    } else {
+                                        server.send_phone_control_v2(ctrl).await
+                                    };
+                                    if let Err(err) = send_res {
+                                        tracing::debug!(
+                                            error = %err,
+                                            "failed to forward host PhoneControlV2 action"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        if service::poll_phone_data_req_event() || periodic_ipc {
+                            if let Some(req) = service::take_phone_data_request(&id_dir) {
+                                if req.data.validate().is_ok() {
+                                    let target_cid = req
+                                        .target_client_id
+                                        .or_else(|| phone_data_state.as_ref().map(|s| s.client_id))
+                                        .or(phone_state_client_id);
+                                    let send_res = if let Some(cid) = target_cid {
+                                        server.send_phone_data_v2_to(cid, req.data).await
+                                    } else {
+                                        server.send_phone_data_v2(req.data).await
+                                    };
+                                    if let Err(err) = send_res {
+                                        tracing::debug!(
+                                            error = %err,
+                                            "failed to forward host PhoneDataV2 request"
                                         );
                                     }
                                 }
@@ -8477,9 +9652,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                     .unwrap_or_else(|| Ipv4Addr::LOCALHOST.to_string());
                                 let fresh_ts = discover_tailscale_ipv4();
                                 if local_mac.is_empty() {
-                                    if let Some(mac) =
-                                        discovery::discover_primary_lan_mac(&fresh_lan)
-                                    {
+                                    if let Some(mac) = discovery::discover_primary_lan_mac() {
                                         local_mac = mac;
                                     }
                                 }
@@ -8502,6 +9675,40 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                         HostEvent::ClientConnected(peer) => {
                             let connected_clients = server.connected_clients_info().await;
                             let connected_count = connected_clients.len().max(1);
+                            // Automatically push this PC's physical Ethernet-priority MAC + LAN IP
+                            // to every newly authenticated client over QUIC (`HostWolInfo`) so it
+                            // persists Wake-on-LAN metadata even when paired over Tailscale/Cloud.
+                            if let Some(host_mac) = discovery::discover_primary_lan_mac() {
+                                local_mac = host_mac.clone();
+                                let host_lan_ip = network_snapshot
+                                    .lock()
+                                    .ok()
+                                    .map(|snap| snap.lan_ip.trim().to_owned())
+                                    .filter(|ip| {
+                                        ip.parse::<Ipv4Addr>()
+                                            .is_ok_and(|v4| v4.is_private() && !v4.is_loopback())
+                                    });
+                                let target_cid = connected_clients
+                                    .iter()
+                                    .rev()
+                                    .find(|c| {
+                                        c.peer_addr == peer.remote_addr
+                                            && c.client_name == peer.client_name
+                                    })
+                                    .or_else(|| {
+                                        connected_clients
+                                            .iter()
+                                            .rev()
+                                            .find(|c| c.peer_addr == peer.remote_addr)
+                                    })
+                                    .or_else(|| connected_clients.last())
+                                    .map(|c| c.client_id);
+                                if let Some(client_id) = target_cid {
+                                    let _ = server
+                                        .send_host_wol_info_to(client_id, host_mac, host_lan_ip)
+                                        .await;
+                                }
+                            }
                             let full_control_count = connected_clients
                                 .iter()
                                 .filter(|c| c.access_level == AccessLevel::FullControl)
@@ -8729,6 +9936,18 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                             Some(cid),
                                         )
                                         .await;
+                                    if peer.client_platform == PlatformKind::Android {
+                                        let _ = server
+                                            .send_phone_control_v2_to(
+                                                cid,
+                                                AetherPhoneControl {
+                                                    schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                                    action: AetherPhoneAction::RequestState,
+                                                    timestamp_unix: current_unix_ms_u64() / 1000,
+                                                },
+                                            )
+                                            .await;
+                                    }
                                 }
                                 let srv = Arc::clone(&server);
                                 let cfg_dir = id_dir.clone();
@@ -8979,7 +10198,45 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                     force_keyframe.store(true, Ordering::Release);
                                 }
                             }
+                            prev_call_state_by_client
+                                .retain(|cid, _| remaining_clients.iter().any(|c| c.client_id == *cid));
+                            if call_pause_owner_client_id.is_some_and(|owner_cid| {
+                                !remaining_clients.iter().any(|c| c.client_id == owner_cid)
+                            }) {
+                                call_pause_owner_client_id = None;
+                            }
+                            if phone_state_client_id.is_some_and(|pid| {
+                                !remaining_clients.iter().any(|c| c.client_id == pid)
+                            }) {
+                                phone_state_client_id = None;
+                                service::clear_phone_state_ipc(&id_dir);
+                            }
+                            let stale_photo_keys: Vec<(u64, String)> = partial_photo_downloads
+                                .keys()
+                                .filter(|(cid, _)| {
+                                    !remaining_clients.iter().any(|c| c.client_id == *cid)
+                                })
+                                .cloned()
+                                .collect();
+                            for key in stale_photo_keys {
+                                if let Some(dl) = partial_photo_downloads.remove(&key) {
+                                    abort_partial_photo_download(dl);
+                                }
+                            }
+                            if phone_data_state.as_ref().is_some_and(|st| {
+                                !remaining_clients.iter().any(|c| c.client_id == st.client_id)
+                            }) {
+                                phone_data_state = None;
+                                service::clear_phone_data_state_ipc(&id_dir);
+                            }
                             if remaining_clients.is_empty() {
+                                phone_state_client_id = None;
+                                phone_data_state = None;
+                                for (_, dl) in partial_photo_downloads.drain() {
+                                    abort_partial_photo_download(dl);
+                                }
+                                prev_call_state_by_client.clear();
+                                call_pause_owner_client_id = None;
                                 peer_telemetry.clear();
                                 if let Ok(mut guard) = active_client_telemetry.lock() {
                                     *guard = ActiveClientTelemetryState::default();
@@ -8996,6 +10253,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 bridged_notifications.clear();
                                 bridged_notification_owners.clear();
                                 rezume_inbox.clear();
+                                drop_inbox.clear();
                                 service::clear_pending_session_ipc_files(&id_dir);
                                 server.set_live_video_codec(None);
                                 active_chroma.store(
@@ -10088,6 +11346,677 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                     );
                                 }
                             }
+                            // Auto-OTP 2FA: extract one-time codes from incoming `Posted` notifications
+                            // and copy them using password-manager-safe clipboard formats (NEVER log
+                            // raw OTP digits or persist them to disk).
+                            if notification.action == AetherNotificationAction::Posted
+                                && current_settings.auto_otp_copy
+                            {
+                                if let Some(otp_code) = velox_core::otp::extract_otp_code(
+                                    &notification.title,
+                                    &notification.body,
+                                    &notification.app_name,
+                                ) {
+                                    let otp_app = sanitize_aether_single_line(
+                                        &notification.app_name,
+                                        MAX_AETHER_APP_NAME_BYTES,
+                                    );
+                                    let otp_dir = id_dir.clone();
+                                    let otp_ts = current_unix_ms_u64() / 1000;
+                                    drop(tokio::task::spawn_blocking(move || {
+                                        if crate::clipboard::write_sensitive_clipboard_text_safe(
+                                            &otp_code,
+                                        ) {
+                                            tracing::info!(
+                                                app_name = %otp_app,
+                                                "Auto-OTP 2FA code copied securely to clipboard"
+                                            );
+                                            let _ = service::write_otp_toast_ipc(
+                                                &otp_dir, &otp_app, otp_ts,
+                                            );
+                                        }
+                                    }));
+                                }
+                            }
+                        }
+                        HostEvent::DropV2 {
+                            client_id,
+                            device_name,
+                            message,
+                        } => {
+                            if message.validate().is_err() {
+                                tracing::debug!(client_id, "ignoring invalid DropV2");
+                                continue;
+                            }
+                            let raw_sender = if message.sender_device.trim().is_empty() {
+                                device_name.as_str()
+                            } else {
+                                message.sender_device.as_str()
+                            };
+                            let sanitized_text = match message.kind {
+                                AetherDropKind::Text
+                                | AetherDropKind::FileNotice
+                                | AetherDropKind::ImageNotice => sanitize_aether_multiline(
+                                    &message.text,
+                                    MAX_AETHER_DROP_TEXT_BYTES,
+                                ),
+                                AetherDropKind::Link => message.text.clone(),
+                            };
+                            let clean_msg = AetherDropMessage {
+                                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                message_id: message.message_id.clone(),
+                                sender_device: sanitize_aether_single_line(
+                                    raw_sender,
+                                    MAX_AETHER_ID_BYTES,
+                                ),
+                                target_device: message.target_device.as_deref().map(|t| {
+                                    sanitize_aether_single_line(t, MAX_AETHER_ID_BYTES)
+                                }).filter(|t| !t.is_empty()),
+                                kind: message.kind,
+                                text: sanitized_text,
+                                file_name: message.file_name.clone(),
+                                file_size: message.file_size,
+                                sha256_hex: message.sha256_hex.clone(),
+                                timestamp_unix: if message.timestamp_unix == 0 {
+                                    current_unix_ms_u64() / 1000
+                                } else {
+                                    message.timestamp_unix
+                                },
+                            };
+                            if clean_msg.validate().is_err() {
+                                continue;
+                            }
+                            if drop_inbox.add_entry(DropEntry::from_message(&clean_msg, false)) {
+                                if let Err(err) =
+                                    service::write_drop_inbox_ipc(&id_dir, &drop_inbox)
+                                {
+                                    tracing::debug!(
+                                        error = %err,
+                                        "failed to persist drop_inbox.json"
+                                    );
+                                }
+                            }
+                            if clean_msg.target_device.is_none() {
+                                if let Err(err) =
+                                    server.send_drop_v2_except(client_id, clean_msg).await
+                                {
+                                    tracing::debug!(
+                                        error = %err,
+                                        "failed to fan-out DropV2 to sibling peers"
+                                    );
+                                }
+                            } else if let Some(ref target_name) = clean_msg.target_device {
+                                let needle = target_name.trim();
+                                let snapshot = server.connected_clients_info().await;
+                                if let Some(target_cid) = snapshot
+                                    .iter()
+                                    .find(|c| {
+                                        c.client_id != client_id
+                                            && c.client_name.eq_ignore_ascii_case(needle)
+                                    })
+                                    .map(|c| c.client_id)
+                                {
+                                    let _ = server.send_drop_v2_to(target_cid, clean_msg).await;
+                                }
+                            }
+                        }
+                        HostEvent::PhoneControlV2 {
+                            client_id,
+                            device_name,
+                            control,
+                        } => {
+                            if control.validate().is_err() {
+                                tracing::debug!(client_id, "ignoring invalid PhoneControlV2");
+                                continue;
+                            }
+                            match control.action {
+                                AetherPhoneAction::StateReport {
+                                    dnd_enabled,
+                                    torch_on,
+                                    ringer_mode,
+                                    media_volume_pct,
+                                    call_state,
+                                    caller_label,
+                                    battery_pct,
+                                    charging,
+                                    storage_used_gb,
+                                    storage_total_gb,
+                                    network_label,
+                                } => {
+                                    let prev_state = prev_call_state_by_client
+                                        .insert(client_id, call_state)
+                                        .unwrap_or(AetherCallState::Idle);
+                                    let other_client_in_call = prev_call_state_by_client
+                                        .iter()
+                                        .any(|(&cid, st)| {
+                                            cid != client_id && *st != AetherCallState::Idle
+                                        });
+                                    if !(call_state == AetherCallState::Idle
+                                        && other_client_in_call)
+                                    {
+                                        phone_state_client_id = Some(client_id);
+                                        let clean_dev = sanitize_aether_single_line(
+                                            &device_name,
+                                            MAX_AETHER_ID_BYTES,
+                                        );
+                                        let ipc_state = service::AetherPhoneStateIpc {
+                                            client_id,
+                                            device_name: clean_dev,
+                                            dnd_enabled,
+                                            torch_on,
+                                            ringer_mode,
+                                            media_volume_pct: media_volume_pct.min(100),
+                                            call_state,
+                                            caller_label: caller_label.map(|s| {
+                                                sanitize_aether_single_line(
+                                                    &s,
+                                                    MAX_AETHER_ID_BYTES,
+                                                )
+                                            }),
+                                            battery_pct: battery_pct.map(|b| b.min(100)),
+                                            charging,
+                                            storage_used_gb,
+                                            storage_total_gb,
+                                            network_label: network_label.map(|s| {
+                                                sanitize_aether_single_line(&s, 32)
+                                            }),
+                                            updated_unix: current_unix_ms_u64() / 1000,
+                                        };
+                                        if let Err(err) =
+                                            service::write_phone_state_ipc(&id_dir, &ipc_state)
+                                        {
+                                            tracing::debug!(
+                                                error = %err,
+                                                "failed to persist phone_state.json"
+                                            );
+                                        }
+                                    }
+
+                                    // Call Pause via SMTC: pause local media on incoming/active
+                                    // call, resume ONLY if Velox paused it for this exact client
+                                    // and media is still paused when the call ends.
+                                    let was_idle = prev_state == AetherCallState::Idle;
+                                    let is_in_call = matches!(
+                                        call_state,
+                                        AetherCallState::Ringing | AetherCallState::Offhook
+                                    );
+                                    if current_settings.call_pause_media {
+                                        if was_idle
+                                            && is_in_call
+                                            && call_pause_owner_client_id.is_none()
+                                        {
+                                            let np_dir = id_dir.clone();
+                                            let is_playing = tokio::task::spawn_blocking(move || {
+                                                is_local_media_playing_fresh(&np_dir)
+                                            })
+                                            .await
+                                            .unwrap_or(false);
+                                            if is_playing {
+                                                let _ = inject_remote_media_action(
+                                                    RemoteMediaAction::PlayPause,
+                                                );
+                                                call_pause_owner_client_id = Some(client_id);
+                                                tracing::info!(
+                                                    client_id,
+                                                    "paused local media on incoming/active phone call"
+                                                );
+                                            }
+                                        } else if !was_idle
+                                            && call_state == AetherCallState::Idle
+                                            && call_pause_owner_client_id == Some(client_id)
+                                        {
+                                            call_pause_owner_client_id = None;
+                                            let np_dir = id_dir.clone();
+                                            let is_playing_now =
+                                                tokio::task::spawn_blocking(move || {
+                                                    is_local_media_playing_fresh(&np_dir)
+                                                })
+                                                .await
+                                                .unwrap_or(true);
+                                            if !is_playing_now {
+                                                let _ = inject_remote_media_action(
+                                                    RemoteMediaAction::PlayPause,
+                                                );
+                                                tracing::info!(
+                                                    client_id,
+                                                    "resumed local media after phone call ended"
+                                                );
+                                            } else {
+                                                tracing::info!(
+                                                    client_id,
+                                                    "skipping auto-resume after phone call: local media already playing"
+                                                );
+                                            }
+                                        }
+                                    } else if call_state == AetherCallState::Idle
+                                        && call_pause_owner_client_id == Some(client_id)
+                                    {
+                                        call_pause_owner_client_id = None;
+                                    }
+                                }
+                                AetherPhoneAction::FollowDndSync { enabled } => {
+                                    tracing::debug!(
+                                        client_id,
+                                        enabled,
+                                        follow_phone_dnd = current_settings.follow_phone_dnd,
+                                        "received FollowDndSync from connected phone"
+                                    );
+                                    if phone_state_client_id.is_none()
+                                        || phone_state_client_id == Some(client_id)
+                                    {
+                                        phone_state_client_id = Some(client_id);
+                                        let now_secs = current_unix_ms_u64() / 1000;
+                                        let mut st = service::read_phone_state_ipc(&id_dir)
+                                            .filter(|existing| existing.client_id == client_id)
+                                            .unwrap_or_else(|| service::AetherPhoneStateIpc {
+                                                client_id,
+                                                device_name: sanitize_aether_single_line(
+                                                    &device_name,
+                                                    MAX_AETHER_ID_BYTES,
+                                                ),
+                                                dnd_enabled: enabled,
+                                                torch_on: false,
+                                                ringer_mode: velox_core::protocol::AetherRingerMode::Normal,
+                                                media_volume_pct: 50,
+                                                call_state: AetherCallState::Idle,
+                                                caller_label: None,
+                                                battery_pct: None,
+                                                charging: false,
+                                                storage_used_gb: None,
+                                                storage_total_gb: None,
+                                                network_label: None,
+                                                updated_unix: now_secs,
+                                            });
+                                        st.dnd_enabled = enabled;
+                                        st.updated_unix = now_secs;
+                                        let _ = service::write_phone_state_ipc(&id_dir, &st);
+                                    }
+                                }
+                                other => {
+                                    tracing::debug!(
+                                        client_id,
+                                        action = ?other,
+                                        "ignoring host-directed PhoneControlV2 action from client"
+                                    );
+                                }
+                            }
+                        }
+                        HostEvent::PhoneDataV2 {
+                            client_id,
+                            device_name,
+                            data,
+                        } => {
+                            if data.validate().is_err() {
+                                tracing::debug!(client_id, "ignoring invalid PhoneDataV2");
+                                continue;
+                            }
+                            let clean_dev = sanitize_aether_single_line(
+                                &device_name,
+                                MAX_AETHER_ID_BYTES,
+                            );
+                            let now_secs = current_unix_ms_u64() / 1000;
+                            let state = phone_data_state.get_or_insert_with(|| {
+                                service::PhoneDataStateIpc {
+                                    client_id,
+                                    device_name: clean_dev.clone(),
+                                    sms_threads: Vec::new(),
+                                    sms_permission_missing: false,
+                                    photos: Vec::new(),
+                                    photos_total_count: 0,
+                                    photos_permission_missing: false,
+                                    contacts: Vec::new(),
+                                    contacts_permission_missing: false,
+                                    last_sms_result: None,
+                                    last_photo_status: None,
+                                    last_saved_photo_path: None,
+                                    saved_photo_ids: Vec::new(),
+                                    updated_unix: now_secs,
+                                }
+                            });
+                            if state.client_id != client_id {
+                                *state = service::PhoneDataStateIpc {
+                                    client_id,
+                                    device_name: clean_dev.clone(),
+                                    sms_threads: Vec::new(),
+                                    sms_permission_missing: false,
+                                    photos: Vec::new(),
+                                    photos_total_count: 0,
+                                    photos_permission_missing: false,
+                                    contacts: Vec::new(),
+                                    contacts_permission_missing: false,
+                                    last_sms_result: None,
+                                    last_photo_status: None,
+                                    last_saved_photo_path: None,
+                                    saved_photo_ids: Vec::new(),
+                                    updated_unix: now_secs,
+                                };
+                            } else if !clean_dev.is_empty() {
+                                state.device_name = clean_dev;
+                            }
+
+                            let mut should_persist = false;
+                            match data.payload {
+                                AetherPhoneDataPayload::SmsThreadsResponse {
+                                    threads,
+                                    permission_missing,
+                                } => {
+                                    state.sms_threads = threads;
+                                    state.sms_permission_missing = permission_missing;
+                                    state.updated_unix = now_secs;
+                                    should_persist = true;
+                                }
+                                AetherPhoneDataPayload::PhotoListResponse {
+                                    items,
+                                    total_count,
+                                    permission_missing,
+                                } => {
+                                    let mut keep_thumbs = Vec::with_capacity(items.len());
+                                    let mut ipc_photos = Vec::with_capacity(items.len());
+                                    for item in items.into_iter().take(24) {
+                                        let thumb_file = if !item.thumb_jpeg.is_empty() {
+                                            match service::write_phone_thumb_safe(
+                                                &id_dir,
+                                                &item.photo_id,
+                                                &item.thumb_jpeg,
+                                            ) {
+                                                Ok(fname) => {
+                                                    keep_thumbs.push(fname.clone());
+                                                    Some(fname)
+                                                }
+                                                Err(err) => {
+                                                    tracing::debug!(
+                                                        error = %err,
+                                                        photo_id = %item.photo_id,
+                                                        "skipped invalid phone thumbnail"
+                                                    );
+                                                    None
+                                                }
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        ipc_photos.push(service::PhonePhotoItemIpc {
+                                            photo_id: item.photo_id,
+                                            file_name: item.file_name,
+                                            album: item.album,
+                                            width: item.width,
+                                            height: item.height,
+                                            size_bytes: item.size_bytes,
+                                            timestamp_unix: item.timestamp_unix,
+                                            thumb_file,
+                                        });
+                                    }
+                                    service::prune_phone_thumbs_except(&id_dir, &keep_thumbs);
+                                    state.photos = ipc_photos;
+                                    state.photos_total_count = total_count;
+                                    state.photos_permission_missing = permission_missing;
+                                    state.updated_unix = now_secs;
+                                    should_persist = true;
+                                }
+                                AetherPhoneDataPayload::ContactsResponse {
+                                    contacts,
+                                    permission_missing,
+                                } => {
+                                    state.contacts = contacts;
+                                    state.contacts_permission_missing = permission_missing;
+                                    state.updated_unix = now_secs;
+                                    should_persist = true;
+                                }
+                                AetherPhoneDataPayload::SendSmsResult { ok, detail } => {
+                                    state.last_sms_result = Some((ok, detail));
+                                    state.updated_unix = now_secs;
+                                    should_persist = true;
+                                }
+                                AetherPhoneDataPayload::RemotePhotoStatus { ok, detail } => {
+                                    if !ok {
+                                        let orphan_keys: Vec<(u64, String)> =
+                                            partial_photo_downloads
+                                                .keys()
+                                                .filter(|(cid, _)| *cid == client_id)
+                                                .cloned()
+                                                .collect();
+                                        for k in orphan_keys {
+                                            if let Some(dl) = partial_photo_downloads.remove(&k) {
+                                                abort_partial_photo_download(dl);
+                                            }
+                                        }
+                                    }
+                                    state.last_photo_status = Some((ok, detail));
+                                    state.updated_unix = now_secs;
+                                    should_persist = true;
+                                }
+                                AetherPhoneDataPayload::PhotoFullChunk {
+                                    photo_id,
+                                    file_name,
+                                    total_size,
+                                    offset,
+                                    data: chunk_bytes,
+                                    eof,
+                                    sha256_hex: expected_sha,
+                                } => {
+                                    // Evict stale partial downloads older than 120s.
+                                    let expired_keys: Vec<(u64, String)> = partial_photo_downloads
+                                        .iter()
+                                        .filter(|(_, dl)| {
+                                            dl.started_at.elapsed() > Duration::from_secs(120)
+                                        })
+                                        .map(|(k, _)| k.clone())
+                                        .collect();
+                                    for k in expired_keys {
+                                        if let Some(dl) = partial_photo_downloads.remove(&k) {
+                                            abort_partial_photo_download(dl);
+                                        }
+                                    }
+
+                                    let key = (client_id, photo_id.clone());
+                                    let mut fail_reason: Option<String> = None;
+                                    let mut finished = false;
+
+                                    if total_size == 0
+                                        || total_size > MAX_AETHER_PHOTO_FULL_TOTAL_BYTES
+                                        || validate_single_name(&file_name).is_err()
+                                    {
+                                        if let Some(dl) = partial_photo_downloads.remove(&key) {
+                                            abort_partial_photo_download(dl);
+                                        }
+                                        fail_reason = Some(format!(
+                                            "Metadati foto non validi ({photo_id})"
+                                        ));
+                                    } else {
+                                        if offset == 0 {
+                                            if let Some(prev) = partial_photo_downloads.remove(&key) {
+                                                abort_partial_photo_download(prev);
+                                            }
+                                            if partial_photo_downloads.len() >= 4 {
+                                                tracing::warn!(
+                                                    "ignoring PhotoFullChunk: too many concurrent photo downloads"
+                                                );
+                                                fail_reason = Some(format!(
+                                                    "Troppi download foto contemporanei ({file_name})"
+                                                ));
+                                            } else {
+                                                let seq = UPLOAD_TMP_SEQ
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                let tmp_name = format!(
+                                                    ".velox-photo.{}.{seq}.part",
+                                                    std::process::id()
+                                                );
+                                                match open_user_downloads_temp_file_safe(
+                                                    Some("Photos"),
+                                                    &tmp_name,
+                                                ) {
+                                                    Ok((_dest_dir, part_path, file)) => {
+                                                        partial_photo_downloads.insert(
+                                                            key.clone(),
+                                                            PartialPhotoDownload {
+                                                                part_path,
+                                                                file_name: file_name.clone(),
+                                                                total_size,
+                                                                received_offset: 0,
+                                                                file,
+                                                                hasher: Sha256::new(),
+                                                                started_at: Instant::now(),
+                                                            },
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        fail_reason = Some(format!(
+                                                            "Cartella foto non disponibile ({file_name}): {err}"
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if fail_reason.is_none() {
+                                            if let Some(dl) = partial_photo_downloads.get_mut(&key) {
+                                                if dl.total_size != total_size
+                                                    || dl.file_name != file_name
+                                                    || dl.received_offset != offset
+                                                    || offset
+                                                        .saturating_add(chunk_bytes.len() as u64)
+                                                        > dl.total_size
+                                                {
+                                                    fail_reason = Some(format!(
+                                                        "Download foto interrotto ({file_name})"
+                                                    ));
+                                                } else {
+                                                    use std::io::Write as _;
+                                                    if !chunk_bytes.is_empty() {
+                                                        if dl.file.write_all(&chunk_bytes).is_err() {
+                                                            fail_reason = Some(format!(
+                                                                "Errore scrittura foto ({file_name})"
+                                                            ));
+                                                        } else {
+                                                            dl.hasher.update(&chunk_bytes);
+                                                            dl.received_offset = dl
+                                                                .received_offset
+                                                                .saturating_add(
+                                                                    chunk_bytes.len() as u64,
+                                                                );
+                                                        }
+                                                    }
+                                                    if fail_reason.is_none() && eof {
+                                                        if dl.received_offset > 0
+                                                            && dl.received_offset <= dl.total_size
+                                                        {
+                                                            finished = true;
+                                                        } else {
+                                                            fail_reason = Some(format!(
+                                                                "Download foto incompleto ({file_name})"
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                fail_reason = Some(format!(
+                                                    "Sequenza download foto interrotta ({file_name})"
+                                                ));
+                                            }
+                                        }
+                                    }
+
+                                    if let Some(reason) = fail_reason {
+                                        if let Some(dl) = partial_photo_downloads.remove(&key) {
+                                            abort_partial_photo_download(dl);
+                                        }
+                                        state.last_photo_status = Some((false, reason));
+                                        state.updated_unix = now_secs;
+                                        should_persist = true;
+                                    } else if finished {
+                                        if let Some(dl) = partial_photo_downloads.remove(&key) {
+                                            let digest = dl.hasher.finalize();
+                                            let mut computed_hex = String::with_capacity(64);
+                                            for b in digest {
+                                                let _ = std::fmt::Write::write_fmt(
+                                                    &mut computed_hex,
+                                                    format_args!("{b:02x}"),
+                                                );
+                                            }
+                                            let _ = dl.file.sync_all();
+                                            let part_path = dl.part_path;
+                                            let clean_fname = dl.file_name;
+                                            let total_sz = dl.total_size;
+                                            let recv_sz = dl.received_offset;
+                                            drop(dl.file);
+
+                                            if let Err(err_msg) = validate_photo_eof_integrity(
+                                                total_sz,
+                                                recv_sz,
+                                                &computed_hex,
+                                                expected_sha.as_deref(),
+                                            ) {
+                                                remove_user_downloads_temp_file_safe(&part_path);
+                                                state.last_photo_status = Some((
+                                                    false,
+                                                    format!("{err_msg} ({clean_fname})"),
+                                                ));
+                                                state.updated_unix = now_secs;
+                                                should_persist = true;
+                                            } else {
+                                                match commit_user_downloads_temp_file_safe(
+                                                    Some("Photos"),
+                                                    &part_path,
+                                                    &clean_fname,
+                                                ) {
+                                                    Ok(final_path) => {
+                                                        if !state
+                                                            .saved_photo_ids
+                                                            .iter()
+                                                            .any(|id| id == &photo_id)
+                                                        {
+                                                            if state.saved_photo_ids.len() >= 128 {
+                                                                state.saved_photo_ids.remove(0);
+                                                            }
+                                                            state
+                                                                .saved_photo_ids
+                                                                .push(photo_id.clone());
+                                                        }
+                                                        let saved_str = final_path
+                                                            .to_string_lossy()
+                                                            .into_owned();
+                                                        state.last_saved_photo_path =
+                                                            Some(saved_str);
+                                                        state.last_photo_status = Some((
+                                                            true,
+                                                            format!("Salvata: {clean_fname}"),
+                                                        ));
+                                                        state.updated_unix = now_secs;
+                                                        should_persist = true;
+                                                    }
+                                                    Err(err) => {
+                                                        state.last_photo_status = Some((
+                                                            false,
+                                                            format!(
+                                                                "Salvataggio foto non riuscito ({clean_fname}): {err}"
+                                                            ),
+                                                        ));
+                                                        state.updated_unix = now_secs;
+                                                        should_persist = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                other => {
+                                    tracing::debug!(
+                                        client_id,
+                                        payload = ?other,
+                                        "ignoring host-directed PhoneDataV2 payload from client"
+                                    );
+                                }
+                            }
+                            if should_persist {
+                                if let Err(err) =
+                                    service::write_phone_data_state_ipc(&id_dir, state)
+                                {
+                                    tracing::debug!(
+                                        error = %err,
+                                        "failed to persist phone_data_state.json"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -10104,6 +12033,10 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         bridged_notifications.clear();
         bridged_notification_owners.clear();
         rezume_inbox.clear();
+        drop_inbox.clear();
+        for (_, dl) in partial_photo_downloads.drain() {
+            abort_partial_photo_download(dl);
+        }
         clear_host_clipboard_history(&host_clipboard_history, &id_dir);
         service::clear_pending_session_ipc_files(&id_dir);
         drop(privacy_curtain);
@@ -10558,16 +12491,93 @@ fn handle_logon_autostart(in_service_mode: bool) -> Option<ExitCode> {
     None
 }
 
+/// Extracts an Explorer context-menu CLI action (`--send-file <path>` or `--qr-share <path>`)
+/// from command-line arguments.
+fn parse_explorer_cli_action(args: &[OsString]) -> Option<(service::ExplorerActionKind, String)> {
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--send-file") => {
+                let raw = args.get(i + 1)?.to_string_lossy().trim().to_owned();
+                if raw.is_empty() {
+                    return None;
+                }
+                return Some((service::ExplorerActionKind::SendFile, raw));
+            }
+            Some("--qr-share") => {
+                let raw = args.get(i + 1)?.to_string_lossy().trim().to_owned();
+                if raw.is_empty() {
+                    return None;
+                }
+                return Some((service::ExplorerActionKind::QrShare, raw));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Removes `--send-file <path>` and `--qr-share <path>` pairs from CLI args before passing
+/// remaining flags to `parse_serve_args`.
+fn strip_explorer_cli_args(args: &[OsString]) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0usize;
+    while i < args.len() {
+        if matches!(args[i].to_str(), Some("--send-file" | "--qr-share")) {
+            i += 2;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Handles Windows Explorer context-menu invocations (`--send-file <path>` / `--qr-share <path>`).
+///
+/// Validates and writes `explorer_action.json` in `%LOCALAPPDATA%\Velox` and signals
+/// `Global\VeloxExplorerAction`. If a Velox Dashboard is already running, focuses it and
+/// returns `Some(ExitCode::SUCCESS)`. If the Dashboard is not running yet, returns `None` so
+/// `run_gui_app()` launches the Dashboard and processes `explorer_action.json` on startup.
+pub fn try_handle_explorer_cli_action(args: &[OsString]) -> Option<ExitCode> {
+    let (kind, raw_path) = parse_explorer_cli_action(args)?;
+    if let Err(err) = service::write_explorer_action(kind, &raw_path) {
+        tracing::warn!(error = %err, kind = ?kind, "Explorer context-menu action rejected");
+        return Some(ExitCode::FAILURE);
+    }
+
+    if crate::tray::dashboard_window_exists() {
+        let _ = service::signal_show_existing_ui_event();
+        if !activate_existing_dashboard() {
+            let _ = service::request_elevated_ui_launch();
+        }
+        return Some(ExitCode::SUCCESS);
+    }
+
+    // Dashboard is not open yet: let `run_gui_app()` launch it cleanly so it picks up
+    // `explorer_action.json` immediately on startup.
+    None
+}
+
 pub fn run_gui_app() -> ExitCode {
-    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let raw_args: Vec<OsString> = strip_explorer_cli_args(
+        &std::env::args_os().skip(1).collect::<Vec<_>>(),
+    );
+    let portable_flag = raw_args.iter().any(|a| a.to_str() == Some("--portable"));
+    service::init_portable_mode(portable_flag);
+    let portable_mode = service::is_portable_mode();
+
     if let Some(code) = updater::run_apply_update_cli(&raw_args) {
         return code;
     }
     if let Some(code) = try_dispatch_embedded_viewer() {
         return code;
     }
-    if let Some(code) = try_dispatch_service_modes(&raw_args) {
-        return code;
+    if !portable_mode {
+        if let Some(code) = try_dispatch_service_modes(&raw_args) {
+            return code;
+        }
     }
     init_tracing();
     init_dpi_awareness();
@@ -10579,15 +12589,17 @@ pub fn run_gui_app() -> ExitCode {
         .any(|a| a.to_str() == Some("--minimized"));
     let no_elevate = raw_args
         .iter()
-        .any(|a| a.to_str() == Some("--no-elevate"));
+        .any(|a| a.to_str() == Some("--no-elevate"))
+        || portable_mode;
 
     let autostart_launch = raw_args
         .iter()
         .any(|a| a.to_str() == Some(service::AUTOSTART_ARG));
 
-    let in_service_mode = service::is_system_host_running()
-        || (service::shared_service_config_dir().is_some()
-            && service::is_velox_service_installed());
+    let in_service_mode = !portable_mode
+        && (service::is_system_host_running()
+            || (service::shared_service_config_dir().is_some()
+                && service::is_velox_service_installed()));
 
     if let Some(early_dir) = service::shared_service_config_dir()
         .filter(|_| in_service_mode)
@@ -10598,7 +12610,7 @@ pub fn run_gui_app() -> ExitCode {
     }
 
     // Windows logon autostart (`VeloxAutostart` task and/or visible `HKCU\...\Run\Velox` entry).
-    if autostart_launch && !service::is_running_as_system() {
+    if autostart_launch && !service::is_running_as_system() && !portable_mode {
         if let Some(code) = handle_logon_autostart(in_service_mode) {
             return code;
         }
@@ -10608,8 +12620,14 @@ pub fn run_gui_app() -> ExitCode {
     // 1. When VeloxService is installed, ask VeloxService via `Global\VeloxRequestUiLaunch` to
     //    spawn (or focus) the installed `Velox.exe` using the console Administrator's linked
     //    elevated token -> ZERO UAC prompt every time!
-    // 2. When running portable (no service), request elevation once via `runas` (unless `--no-elevate`).
-    if !is_current_process_elevated() && !service::is_running_as_system() && !no_elevate {
+    // 2. When running non-service & non-portable, request elevation once via `runas` (unless `--no-elevate`).
+    // 3. In Portable Edition (`--portable` or sibling `velox.portable`), skip elevation completely
+    //    and run GUI + embedded companion host directly with zero UAC / zero installation!
+    if !portable_mode
+        && !is_current_process_elevated()
+        && !service::is_running_as_system()
+        && !no_elevate
+    {
         if in_service_mode {
             if service::request_elevated_ui_launch() {
                 tracing::info!(
@@ -11745,5 +13763,38 @@ mod tests {
         assert_eq!(rez_inbox.len(), MAX_REZUME_INBOX_ITEMS);
         assert_eq!(rez_inbox[0].handoff_id, "h-10");
         assert_eq!(rez_inbox[0].title, "Updated 10");
+    }
+
+    #[test]
+    fn photo_eof_integrity_accepts_exif_redacted_size_and_requires_sha256() {
+        let valid_sha = "a".repeat(64);
+        let valid_sha_upper = "A".repeat(64);
+        let wrong_sha = "b".repeat(64);
+
+        // Exact size + matching SHA-256 passes.
+        assert!(validate_photo_eof_integrity(1000, 1000, &valid_sha, Some(&valid_sha)).is_ok());
+        // Android 10-15 EXIF GPS redaction: streamed length < MediaStore.SIZE with matching SHA-256 passes.
+        assert!(validate_photo_eof_integrity(1000, 940, &valid_sha, Some(&valid_sha_upper)).is_ok());
+        // Missing SHA-256 MUST fail when total_size > 0.
+        assert!(validate_photo_eof_integrity(1000, 1000, &valid_sha, None).is_err());
+        // Wrong or truncated SHA-256 MUST fail.
+        assert!(validate_photo_eof_integrity(1000, 1000, &valid_sha, Some(&wrong_sha)).is_err());
+        assert!(validate_photo_eof_integrity(1000, 1000, &valid_sha, Some("abcd")).is_err());
+        // Zero received bytes or oversized stream MUST fail.
+        assert!(validate_photo_eof_integrity(1000, 0, &valid_sha, Some(&valid_sha)).is_err());
+        assert!(validate_photo_eof_integrity(1000, 1001, &valid_sha, Some(&valid_sha)).is_err());
+        assert!(validate_photo_eof_integrity(0, 0, &valid_sha, Some(&valid_sha)).is_err());
+
+        // Invalid names are rejected before any filesystem I/O.
+        assert!(open_user_downloads_temp_file_safe(Some("Photos"), "..").is_err());
+        assert!(open_user_downloads_temp_file_safe(Some("Photos"), "a\\b.tmp").is_err());
+        assert!(
+            commit_user_downloads_temp_file_safe(
+                Some("Photos"),
+                Path::new("nonexistent.part"),
+                "../evil.jpg",
+            )
+            .is_err()
+        );
     }
 }

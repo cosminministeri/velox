@@ -20,10 +20,16 @@ pub const MAX_KVM_TARGET_ID_BYTES: usize = 32;
 pub const MAX_CLOUD_SIGNALING_URL_BYTES: usize = 256;
 pub const MAX_RELAY_SERVER_BYTES: usize = 256;
 pub const MAX_RETIRED_TAGS: usize = 32;
+pub const MAX_MUTED_NOTIFICATION_APPS: usize = 64;
+pub const MAX_MUTED_NOTIFICATION_APP_BYTES: usize = 64;
 pub const MIN_HOST_MAX_CLIENTS: u8 = 1;
 pub const MAX_HOST_MAX_CLIENTS: u8 = 4;
 pub const DEFAULT_HOST_MAX_CLIENTS: u8 = 4;
 pub const DEFAULT_CLIENT_TARGET_FPS: u16 = 60;
+pub const DEFAULT_KVM_EDGE_RESISTANCE_MS: u16 = 80;
+pub const MAX_KVM_EDGE_RESISTANCE_MS: u16 = 500;
+pub const DEFAULT_KVM_ARRIVAL_GUARD_MS: u16 = 250;
+pub const MAX_KVM_ARRIVAL_GUARD_MS: u16 = 2_000;
 
 fn default_true() -> bool {
     true
@@ -35,6 +41,14 @@ fn default_host_max_clients() -> u8 {
 
 fn default_client_target_fps() -> u16 {
     DEFAULT_CLIENT_TARGET_FPS
+}
+
+fn default_kvm_edge_resistance_ms() -> u16 {
+    DEFAULT_KVM_EDGE_RESISTANCE_MS
+}
+
+fn default_kvm_arrival_guard_ms() -> u16 {
+    DEFAULT_KVM_ARRIVAL_GUARD_MS
 }
 
 const MAX_JSON_DEPTH: usize = 16;
@@ -143,6 +157,104 @@ impl KvmEdge {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UiThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+impl UiThemeMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::System => "system",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dark" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            "system" | "auto" => Some(Self::System),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UiStyleMode {
+    #[default]
+    Glass,
+    Simple,
+}
+
+impl UiStyleMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Glass => "glass",
+            Self::Simple => "simple",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "glass" => Some(Self::Glass),
+            "simple" | "flat" => Some(Self::Simple),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UiAccentColor {
+    #[default]
+    Sky,
+    Indigo,
+    Emerald,
+    Amber,
+    Rose,
+    Violet,
+}
+
+impl UiAccentColor {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sky => "sky",
+            Self::Indigo => "indigo",
+            Self::Emerald => "emerald",
+            Self::Amber => "amber",
+            Self::Rose => "rose",
+            Self::Violet => "violet",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sky" | "blue" => Some(Self::Sky),
+            "indigo" => Some(Self::Indigo),
+            "emerald" | "green" => Some(Self::Emerald),
+            "amber" | "orange" => Some(Self::Amber),
+            "rose" | "red" | "pink" => Some(Self::Rose),
+            "violet" | "purple" => Some(Self::Violet),
+            _ => None,
+        }
+    }
+
+    pub const fn hex_rgb(&self) -> u32 {
+        match self {
+            Self::Sky => 0x6E_B5_FF,
+            Self::Indigo => 0x81_8C_F8,
+            Self::Emerald => 0x34_D3_99,
+            Self::Amber => 0xFB_BF_24,
+            Self::Rose => 0xFB_71_85,
+            Self::Violet => 0xA7_8B_FA,
+        }
+    }
+}
+
 /// Persistent shared Host + Client settings stored atomically as JSON (`settings.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VeloxSettings {
@@ -188,6 +300,12 @@ pub struct VeloxSettings {
     pub kvm_edge: KvmEdge,
     #[serde(default)]
     pub kvm_target_velox_id: Option<String>,
+    #[serde(default = "default_kvm_edge_resistance_ms")]
+    pub kvm_edge_resistance_ms: u16,
+    #[serde(default = "default_kvm_arrival_guard_ms")]
+    pub kvm_arrival_guard_ms: u16,
+    #[serde(default = "default_true")]
+    pub kvm_jump_hotkey_enabled: bool,
 
     // Global Cloud Signaling (zero-knowledge HTTPS directory & rendezvous)
     #[serde(default = "default_true")]
@@ -210,6 +328,28 @@ pub struct VeloxSettings {
     // UI language chosen during installation (or in Impostazioni → Lingua).
     #[serde(default)]
     pub ui_language: crate::i18n::UiLanguage,
+
+    // Visual theme, surface style, and accent color preferences.
+    #[serde(default)]
+    pub ui_theme_mode: UiThemeMode,
+    #[serde(default)]
+    pub ui_style_mode: UiStyleMode,
+    #[serde(default)]
+    pub ui_accent_color: UiAccentColor,
+
+    // Fase B intelligence & phone-link preferences.
+    #[serde(default = "default_true")]
+    pub auto_otp_copy: bool,
+    #[serde(default = "default_true")]
+    pub call_pause_media: bool,
+    #[serde(default = "default_true")]
+    pub battery_alerts_enabled: bool,
+    #[serde(default)]
+    pub follow_phone_dnd: bool,
+    #[serde(default)]
+    pub notchie_enabled: bool,
+    #[serde(default)]
+    pub muted_notification_apps: Vec<String>,
 }
 
 impl Default for VeloxSettings {
@@ -241,6 +381,9 @@ impl Default for VeloxSettings {
             host_accepting_connections: true,
             kvm_edge: KvmEdge::Off,
             kvm_target_velox_id: None,
+            kvm_edge_resistance_ms: DEFAULT_KVM_EDGE_RESISTANCE_MS,
+            kvm_arrival_guard_ms: DEFAULT_KVM_ARRIVAL_GUARD_MS,
+            kvm_jump_hotkey_enabled: true,
             cloud_signaling_enabled: true,
             cloud_signaling_url: None,
             host_max_clients: DEFAULT_HOST_MAX_CLIENTS,
@@ -249,6 +392,15 @@ impl Default for VeloxSettings {
             client_target_fps: DEFAULT_CLIENT_TARGET_FPS,
             relay_server: None,
             ui_language: crate::i18n::UiLanguage::Italian,
+            ui_theme_mode: UiThemeMode::Dark,
+            ui_style_mode: UiStyleMode::Glass,
+            ui_accent_color: UiAccentColor::Sky,
+            auto_otp_copy: true,
+            call_pause_media: true,
+            battery_alerts_enabled: true,
+            follow_phone_dnd: false,
+            notchie_enabled: false,
+            muted_notification_apps: Vec::new(),
         }
     }
 }
@@ -328,6 +480,60 @@ fn sanitize_retired_tags(raw: &[String]) -> Vec<String> {
         }
     }
     cleaned.reverse();
+    cleaned
+}
+
+/// Sanitizes a muted notification app name: strips control/Bidi/invisible characters,
+/// collapses internal whitespace, trims edges, and caps at 64 UTF-8 bytes.
+pub fn sanitize_muted_notification_app(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len().min(MAX_MUTED_NOTIFICATION_APP_BYTES));
+    let mut last_was_space = false;
+
+    for ch in raw.chars() {
+        if ch == '\t' || (!is_forbidden_display_char(ch) && ch.is_whitespace()) {
+            if !out.is_empty() && !last_was_space {
+                if out.len() + 1 > MAX_MUTED_NOTIFICATION_APP_BYTES {
+                    break;
+                }
+                out.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+        if is_forbidden_display_char(ch) {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_MUTED_NOTIFICATION_APP_BYTES {
+            break;
+        }
+        out.push(ch);
+        last_was_space = false;
+    }
+
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn sanitize_muted_notification_apps(raw: &[String]) -> Vec<String> {
+    let mut cleaned = Vec::with_capacity(raw.len().min(MAX_MUTED_NOTIFICATION_APPS));
+    let mut seen: HashSet<String> = HashSet::new();
+    for entry in raw {
+        if let Some(clean) = sanitize_muted_notification_app(entry) {
+            let key = clean.to_lowercase();
+            if seen.insert(key) {
+                cleaned.push(clean);
+                if cleaned.len() >= MAX_MUTED_NOTIFICATION_APPS {
+                    break;
+                }
+            }
+        }
+    }
     cleaned
 }
 
@@ -479,6 +685,8 @@ impl VeloxSettings {
         self.device_name = sanitize_device_name(&self.device_name);
         self.kvm_target_velox_id =
             sanitize_kvm_target_velox_id(self.kvm_target_velox_id.as_deref());
+        self.kvm_edge_resistance_ms = self.kvm_edge_resistance_ms.min(MAX_KVM_EDGE_RESISTANCE_MS);
+        self.kvm_arrival_guard_ms = self.kvm_arrival_guard_ms.min(MAX_KVM_ARRIVAL_GUARD_MS);
         self.cloud_signaling_url =
             sanitize_cloud_signaling_url(self.cloud_signaling_url.as_deref());
         self.host_max_clients = self
@@ -486,6 +694,45 @@ impl VeloxSettings {
             .clamp(MIN_HOST_MAX_CLIENTS, MAX_HOST_MAX_CLIENTS);
         self.client_target_fps = sanitize_client_target_fps(self.client_target_fps);
         self.relay_server = sanitize_relay_server(self.relay_server.as_deref());
+        self.muted_notification_apps =
+            sanitize_muted_notification_apps(&self.muted_notification_apps);
+    }
+
+    /// Returns `true` if notifications from `app_name` are currently muted (case-insensitive).
+    pub fn is_notification_app_muted(&self, app_name: &str) -> bool {
+        let Some(target) = sanitize_muted_notification_app(app_name) else {
+            return false;
+        };
+        let target_lower = target.to_lowercase();
+        self.muted_notification_apps.iter().any(|entry| {
+            sanitize_muted_notification_app(entry)
+                .is_some_and(|clean| clean.to_lowercase() == target_lower)
+        })
+    }
+
+    /// Toggles mute state for `app_name` in `muted_notification_apps`, enforcing sanitization,
+    /// case-insensitive deduplication, and the 64-entry cap.
+    ///
+    /// Returns `true` if the app is now muted, or `false` if unmuted (or if `app_name` is empty).
+    pub fn toggle_muted_notification_app(&mut self, app_name: &str) -> bool {
+        let Some(clean) = sanitize_muted_notification_app(app_name) else {
+            return false;
+        };
+        self.muted_notification_apps =
+            sanitize_muted_notification_apps(&self.muted_notification_apps);
+        let target_lower = clean.to_lowercase();
+        let prev_len = self.muted_notification_apps.len();
+        self.muted_notification_apps
+            .retain(|entry| entry.to_lowercase() != target_lower);
+        if self.muted_notification_apps.len() < prev_len {
+            return false;
+        }
+        if self.muted_notification_apps.len() >= MAX_MUTED_NOTIFICATION_APPS {
+            let excess = self.muted_notification_apps.len() + 1 - MAX_MUTED_NOTIFICATION_APPS;
+            self.muted_notification_apps.drain(..excess);
+        }
+        self.muted_notification_apps.push(clean);
+        true
     }
 
     /// Returns the effective Cloud Signaling HTTPS base URL, or `None` when disabled.
@@ -785,7 +1032,7 @@ fn write_and_sync_tmp(tmp_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let pid = std::process::id();
     let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
@@ -807,7 +1054,7 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 // --- Zero-dependency safe JSON serializer & RFC 8259 parser ---
 
-fn push_json_escaped(out: &mut String, input: &str) {
+pub(crate) fn push_json_escaped(out: &mut String, input: &str) {
     out.push('"');
     for ch in input.chars() {
         match ch {
@@ -945,6 +1192,21 @@ fn serialize_settings_json(s: &VeloxSettings) -> String {
     out.push_str(",\n");
     let _ = writeln!(
         &mut out,
+        "  \"kvm_edge_resistance_ms\": {},",
+        s.kvm_edge_resistance_ms
+    );
+    let _ = writeln!(
+        &mut out,
+        "  \"kvm_arrival_guard_ms\": {},",
+        s.kvm_arrival_guard_ms
+    );
+    let _ = writeln!(
+        &mut out,
+        "  \"kvm_jump_hotkey_enabled\": {},",
+        s.kvm_jump_hotkey_enabled
+    );
+    let _ = writeln!(
+        &mut out,
         "  \"cloud_signaling_enabled\": {},",
         s.cloud_signaling_enabled
     );
@@ -973,7 +1235,33 @@ fn serialize_settings_json(s: &VeloxSettings) -> String {
         Some(relay) => push_json_escaped(&mut out, relay),
         None => out.push_str("null"),
     }
-    out.push('\n');
+    out.push_str(",\n");
+    out.push_str("  \"ui_theme_mode\": ");
+    push_json_escaped(&mut out, s.ui_theme_mode.as_str());
+    out.push_str(",\n");
+    out.push_str("  \"ui_style_mode\": ");
+    push_json_escaped(&mut out, s.ui_style_mode.as_str());
+    out.push_str(",\n");
+    out.push_str("  \"ui_accent_color\": ");
+    push_json_escaped(&mut out, s.ui_accent_color.as_str());
+    out.push_str(",\n");
+    let _ = writeln!(&mut out, "  \"auto_otp_copy\": {},", s.auto_otp_copy);
+    let _ = writeln!(&mut out, "  \"call_pause_media\": {},", s.call_pause_media);
+    let _ = writeln!(
+        &mut out,
+        "  \"battery_alerts_enabled\": {},",
+        s.battery_alerts_enabled
+    );
+    let _ = writeln!(&mut out, "  \"follow_phone_dnd\": {},", s.follow_phone_dnd);
+    let _ = writeln!(&mut out, "  \"notchie_enabled\": {},", s.notchie_enabled);
+    out.push_str("  \"muted_notification_apps\": [");
+    for (idx, app) in s.muted_notification_apps.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        push_json_escaped(&mut out, app);
+    }
+    out.push_str("]\n");
     out.push_str("}\n");
     out
 }
@@ -1322,6 +1610,17 @@ fn parse_settings_json(input: &str) -> Result<VeloxSettings, String> {
             ("kvm_target_velox_id", JsonValue::Null) => {
                 out.kvm_target_velox_id = None;
             }
+            ("kvm_edge_resistance_ms", JsonValue::Int(n)) => {
+                out.kvm_edge_resistance_ms =
+                    n.clamp(0, i64::from(MAX_KVM_EDGE_RESISTANCE_MS)) as u16;
+            }
+            ("kvm_arrival_guard_ms", JsonValue::Int(n)) => {
+                out.kvm_arrival_guard_ms =
+                    n.clamp(0, i64::from(MAX_KVM_ARRIVAL_GUARD_MS)) as u16;
+            }
+            ("kvm_jump_hotkey_enabled", JsonValue::Bool(b)) => {
+                out.kvm_jump_hotkey_enabled = b;
+            }
             ("cloud_signaling_enabled", JsonValue::Bool(b)) => {
                 out.cloud_signaling_enabled = b;
             }
@@ -1354,6 +1653,35 @@ fn parse_settings_json(input: &str) -> Result<VeloxSettings, String> {
             }
             ("relay_server", JsonValue::Null) => {
                 out.relay_server = None;
+            }
+            ("ui_theme_mode", JsonValue::Str(s)) => {
+                if let Some(mode) = UiThemeMode::parse_str(&s) {
+                    out.ui_theme_mode = mode;
+                }
+            }
+            ("ui_style_mode", JsonValue::Str(s)) => {
+                if let Some(style) = UiStyleMode::parse_str(&s) {
+                    out.ui_style_mode = style;
+                }
+            }
+            ("ui_accent_color", JsonValue::Str(s)) => {
+                if let Some(accent) = UiAccentColor::parse_str(&s) {
+                    out.ui_accent_color = accent;
+                }
+            }
+            ("auto_otp_copy", JsonValue::Bool(b)) => out.auto_otp_copy = b,
+            ("call_pause_media", JsonValue::Bool(b)) => out.call_pause_media = b,
+            ("battery_alerts_enabled", JsonValue::Bool(b)) => out.battery_alerts_enabled = b,
+            ("follow_phone_dnd", JsonValue::Bool(b)) => out.follow_phone_dnd = b,
+            ("notchie_enabled", JsonValue::Bool(b)) => out.notchie_enabled = b,
+            ("muted_notification_apps", JsonValue::Array(items)) => {
+                out.muted_notification_apps = items
+                    .into_iter()
+                    .filter_map(|v| match v {
+                        JsonValue::Str(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect();
             }
             // Ignore unknown fields (including `"version"`) and mismatched types gracefully.
             _ => {}
@@ -1390,6 +1718,10 @@ mod tests {
         assert!(def.host_accepting_connections);
         assert_eq!(def.kvm_edge, KvmEdge::Off);
         assert_eq!(def.kvm_target_velox_id, None);
+        assert_eq!(def.kvm_edge_resistance_ms, DEFAULT_KVM_EDGE_RESISTANCE_MS);
+        assert_eq!(def.kvm_arrival_guard_ms, DEFAULT_KVM_ARRIVAL_GUARD_MS);
+        assert!(def.kvm_jump_hotkey_enabled);
+        assert!(!def.notchie_enabled);
         assert!(def.cloud_signaling_enabled);
         assert_eq!(def.cloud_signaling_url, None);
         assert_eq!(
@@ -1437,6 +1769,9 @@ mod tests {
             host_accepting_connections: false,
             kvm_edge: KvmEdge::Right,
             kvm_target_velox_id: Some("VLX-A1B2-C3D4".to_owned()),
+            kvm_edge_resistance_ms: 120,
+            kvm_arrival_guard_ms: 400,
+            kvm_jump_hotkey_enabled: false,
             cloud_signaling_enabled: false,
             cloud_signaling_url: Some("https://sig.custom.example".to_owned()),
             host_max_clients: 3,
@@ -1445,6 +1780,15 @@ mod tests {
             client_target_fps: 120,
             relay_server: Some("relay.velox.example:47988".to_owned()),
             ui_language: crate::i18n::UiLanguage::English,
+            ui_theme_mode: UiThemeMode::Light,
+            ui_style_mode: UiStyleMode::Simple,
+            ui_accent_color: UiAccentColor::Emerald,
+            auto_otp_copy: false,
+            call_pause_media: false,
+            battery_alerts_enabled: false,
+            follow_phone_dnd: true,
+            notchie_enabled: true,
+            muted_notification_apps: vec!["Instagram".to_owned(), "TikTok".to_owned()],
         };
         custom.save_atomic(&path).expect("save_atomic");
         let loaded = VeloxSettings::load(&path);
@@ -1787,5 +2131,216 @@ mod tests {
                 "expected rejection for relay_server {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn ui_theme_style_and_accent_settings_roundtrip_and_backward_compat() {
+        for (mode, wire) in [
+            (UiThemeMode::Dark, "dark"),
+            (UiThemeMode::Light, "light"),
+            (UiThemeMode::System, "system"),
+        ] {
+            assert_eq!(mode.as_str(), wire);
+            assert_eq!(UiThemeMode::parse_str(wire), Some(mode));
+            assert_eq!(
+                UiThemeMode::parse_str(&format!("  {} ", wire.to_ascii_uppercase())),
+                Some(mode)
+            );
+        }
+        assert_eq!(UiThemeMode::parse_str("unknown"), None);
+
+        for (style, wire) in [
+            (UiStyleMode::Glass, "glass"),
+            (UiStyleMode::Simple, "simple"),
+        ] {
+            assert_eq!(style.as_str(), wire);
+            assert_eq!(UiStyleMode::parse_str(wire), Some(style));
+        }
+        assert_eq!(UiStyleMode::parse_str("neon"), None);
+
+        for (accent, wire, expected_rgb) in [
+            (UiAccentColor::Sky, "sky", 0x6E_B5_FF),
+            (UiAccentColor::Indigo, "indigo", 0x81_8C_F8),
+            (UiAccentColor::Emerald, "emerald", 0x34_D3_99),
+            (UiAccentColor::Amber, "amber", 0xFB_BF_24),
+            (UiAccentColor::Rose, "rose", 0xFB_71_85),
+            (UiAccentColor::Violet, "violet", 0xA7_8B_FA),
+        ] {
+            assert_eq!(accent.as_str(), wire);
+            assert_eq!(UiAccentColor::parse_str(wire), Some(accent));
+            assert_eq!(accent.hex_rgb(), expected_rgb);
+        }
+        assert_eq!(UiAccentColor::parse_str("magenta"), None);
+
+        // Older settings.json without theme/style/accent fields keeps defaults.
+        let legacy = VeloxSettings::from_json_str(
+            r#"{"version":1,"host_fps":60,"ui_language":"en"}"#,
+        )
+        .expect("parse legacy settings without visual theme fields");
+        assert_eq!(legacy.ui_theme_mode, UiThemeMode::Dark);
+        assert_eq!(legacy.ui_style_mode, UiStyleMode::Glass);
+        assert_eq!(legacy.ui_accent_color, UiAccentColor::Sky);
+
+        // Invalid enum values in JSON fall back cleanly to defaults.
+        let invalid = VeloxSettings::from_json_str(
+            r#"{"ui_theme_mode":"sepia","ui_style_mode":"3d","ui_accent_color":"chartreuse"}"#,
+        )
+        .expect("parse invalid visual fields gracefully");
+        assert_eq!(invalid.ui_theme_mode, UiThemeMode::Dark);
+        assert_eq!(invalid.ui_style_mode, UiStyleMode::Glass);
+        assert_eq!(invalid.ui_accent_color, UiAccentColor::Sky);
+
+        // Roundtrip with custom visual preferences.
+        let custom = VeloxSettings {
+            ui_theme_mode: UiThemeMode::System,
+            ui_style_mode: UiStyleMode::Simple,
+            ui_accent_color: UiAccentColor::Violet,
+            ..VeloxSettings::default()
+        };
+        let encoded = custom.to_json_string();
+        assert!(encoded.contains("\"ui_theme_mode\": \"system\""));
+        assert!(encoded.contains("\"ui_style_mode\": \"simple\""));
+        assert!(encoded.contains("\"ui_accent_color\": \"violet\""));
+        let decoded = VeloxSettings::from_json_str(&encoded).expect("roundtrip visual settings");
+        assert_eq!(decoded, custom);
+    }
+
+    #[test]
+    fn fase_b_settings_roundtrip_legacy_compat_and_muted_apps() {
+        let def = VeloxSettings::default();
+        assert!(def.auto_otp_copy);
+        assert!(def.call_pause_media);
+        assert!(def.battery_alerts_enabled);
+        assert!(!def.follow_phone_dnd);
+        assert!(def.muted_notification_apps.is_empty());
+
+        // Legacy settings JSON without Fase B fields preserves expected defaults.
+        let legacy = VeloxSettings::from_json_str(
+            r#"{"version":1,"host_fps":60,"ui_theme_mode":"dark"}"#,
+        )
+        .expect("parse legacy JSON without Fase B fields");
+        assert!(legacy.auto_otp_copy);
+        assert!(legacy.call_pause_media);
+        assert!(legacy.battery_alerts_enabled);
+        assert!(!legacy.follow_phone_dnd);
+        assert!(legacy.muted_notification_apps.is_empty());
+
+        // Sanitization: trims, strips Bidi/control chars, caps 64 bytes per entry, dedups case-insensitively, caps 64 entries.
+        let mut s = VeloxSettings {
+            auto_otp_copy: false,
+            call_pause_media: false,
+            battery_alerts_enabled: false,
+            follow_phone_dnd: true,
+            muted_notification_apps: vec![
+                "  WhatsApp\u{202E}\n ".to_owned(),
+                "whatsapp".to_owned(),
+                "   ".to_owned(),
+                "A".repeat(80),
+            ],
+            ..VeloxSettings::default()
+        };
+        let encoded = s.to_json_string();
+        let decoded = VeloxSettings::from_json_str(&encoded).expect("roundtrip Fase B settings");
+        assert!(!decoded.auto_otp_copy);
+        assert!(!decoded.call_pause_media);
+        assert!(!decoded.battery_alerts_enabled);
+        assert!(decoded.follow_phone_dnd);
+        assert_eq!(
+            decoded.muted_notification_apps,
+            vec!["WhatsApp".to_owned(), "A".repeat(MAX_MUTED_NOTIFICATION_APP_BYTES)]
+        );
+        assert!(decoded.is_notification_app_muted("whatsapp"));
+        assert!(decoded.is_notification_app_muted("  WHATSAPP  "));
+        assert!(!decoded.is_notification_app_muted("Telegram"));
+        assert!(!decoded.is_notification_app_muted("   "));
+
+        // Toggle mute/unmute & 64-entry cap.
+        s.sanitize();
+        assert!(s.toggle_muted_notification_app("Telegram"));
+        assert!(s.is_notification_app_muted("telegram"));
+        assert!(!s.toggle_muted_notification_app("TELEGRAM"));
+        assert!(!s.is_notification_app_muted("Telegram"));
+        assert!(!s.toggle_muted_notification_app("   "));
+
+        s.muted_notification_apps.clear();
+        for idx in 0..70usize {
+            assert!(s.toggle_muted_notification_app(&format!("App{idx}")));
+        }
+        assert_eq!(s.muted_notification_apps.len(), MAX_MUTED_NOTIFICATION_APPS);
+        assert!(s.is_notification_app_muted("App69"));
+        assert!(!s.is_notification_app_muted("App0"));
+    }
+
+    #[test]
+    fn kvm_tuning_and_notchie_settings_roundtrip_clamping_and_legacy_defaults() {
+        let def = VeloxSettings::default();
+        assert_eq!(def.kvm_edge_resistance_ms, DEFAULT_KVM_EDGE_RESISTANCE_MS);
+        assert_eq!(def.kvm_edge_resistance_ms, 80);
+        assert_eq!(def.kvm_arrival_guard_ms, DEFAULT_KVM_ARRIVAL_GUARD_MS);
+        assert_eq!(def.kvm_arrival_guard_ms, 250);
+        assert!(def.kvm_jump_hotkey_enabled);
+        assert!(!def.notchie_enabled);
+
+        // Legacy settings.json without the 4 new fields keeps exact defaults.
+        let legacy = VeloxSettings::from_json_str(
+            r#"{"version":1,"host_fps":60,"kvm_edge":"right","follow_phone_dnd":true}"#,
+        )
+        .expect("parse legacy JSON without KVM tuning / notchie fields");
+        assert_eq!(legacy.kvm_edge, KvmEdge::Right);
+        assert!(legacy.follow_phone_dnd);
+        assert_eq!(legacy.kvm_edge_resistance_ms, 80);
+        assert_eq!(legacy.kvm_arrival_guard_ms, 250);
+        assert!(legacy.kvm_jump_hotkey_enabled);
+        assert!(!legacy.notchie_enabled);
+
+        // Roundtrip with valid custom boundary values (0 and max).
+        let custom = VeloxSettings {
+            kvm_edge_resistance_ms: 0,
+            kvm_arrival_guard_ms: 2_000,
+            kvm_jump_hotkey_enabled: false,
+            notchie_enabled: true,
+            ..VeloxSettings::default()
+        };
+        let encoded = custom.to_json_string();
+        assert!(encoded.contains("\"kvm_edge_resistance_ms\": 0"));
+        assert!(encoded.contains("\"kvm_arrival_guard_ms\": 2000"));
+        assert!(encoded.contains("\"kvm_jump_hotkey_enabled\": false"));
+        assert!(encoded.contains("\"notchie_enabled\": true"));
+        let decoded = VeloxSettings::from_json_str(&encoded).expect("roundtrip custom KVM/notchie");
+        assert_eq!(decoded, custom);
+
+        // Direct sanitize() clamps out-of-range u16 values.
+        let mut over = VeloxSettings {
+            kvm_edge_resistance_ms: u16::MAX,
+            kvm_arrival_guard_ms: 9_999,
+            ..VeloxSettings::default()
+        };
+        over.sanitize();
+        assert_eq!(over.kvm_edge_resistance_ms, MAX_KVM_EDGE_RESISTANCE_MS);
+        assert_eq!(over.kvm_arrival_guard_ms, MAX_KVM_ARRIVAL_GUARD_MS);
+
+        // JSON parser clamps negative & huge integers safely without wraparound, and ignores bad types.
+        let clamped_low = VeloxSettings::from_json_str(
+            r#"{"kvm_edge_resistance_ms":-50,"kvm_arrival_guard_ms":-1}"#,
+        )
+        .expect("parse negative KVM durations");
+        assert_eq!(clamped_low.kvm_edge_resistance_ms, 0);
+        assert_eq!(clamped_low.kvm_arrival_guard_ms, 0);
+
+        let clamped_high = VeloxSettings::from_json_str(
+            r#"{"kvm_edge_resistance_ms":999999,"kvm_arrival_guard_ms":999999}"#,
+        )
+        .expect("parse oversized KVM durations");
+        assert_eq!(clamped_high.kvm_edge_resistance_ms, 500);
+        assert_eq!(clamped_high.kvm_arrival_guard_ms, 2_000);
+
+        let wrong_types = VeloxSettings::from_json_str(
+            r#"{"kvm_edge_resistance_ms":"fast","kvm_arrival_guard_ms":true,"kvm_jump_hotkey_enabled":1,"notchie_enabled":"yes"}"#,
+        )
+        .expect("ignore wrong JSON field types");
+        assert_eq!(wrong_types.kvm_edge_resistance_ms, 80);
+        assert_eq!(wrong_types.kvm_arrival_guard_ms, 250);
+        assert!(wrong_types.kvm_jump_hotkey_enabled);
+        assert!(!wrong_types.notchie_enabled);
     }
 }

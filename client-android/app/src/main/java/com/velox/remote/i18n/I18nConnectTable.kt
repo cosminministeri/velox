@@ -311,5 +311,34 @@ internal object I18nConnectTable {
             "Allow Android notification access to enable the bridge.",
         "Impossibile aprire l'accesso alle notifiche di Android." to
             "Unable to open Android notification access settings.",
+
+        // Appearance / Dynamic Theme Settings (Fase A)
+        "Aspetto" to "Appearance",
+        "Tema" to "Theme",
+        "Scuro" to "Dark",
+        "Chiaro" to "Light",
+        "Sistema" to "System",
+        "Stile" to "Style",
+        "Aether Glass" to "Aether Glass",
+        "Semplice" to "Simple",
+        "Colore accento" to "Accent color",
+        "Accento %s" to "%s accent",
+        "Salva prima un PC per usare il widget Velox." to "Save a PC first to use the Velox widget.",
+
+        // Phone Data Integration Permissions (Fase B2 + v0.24.0 DND Policy)
+        "Integrazione Telefono (Foto, SMS, Contatti)" to "Phone Integration (Photos, SMS, Contacts)",
+        "Integrazione Telefono (Foto, SMS, Contatti, DND)" to "Phone Integration (Photos, SMS, Contacts, DND)",
+        "Concedi solo ciò che vuoi condividere con il PC connesso. Nessuna attività in background a riposo." to
+            "Grant only what you want to share with your connected PC. Zero background activity while idle.",
+        "Impossibile aprire le impostazioni dei permessi." to "Unable to open permission settings.",
+        "Impossibile aprire le impostazioni Non Disturbare." to "Unable to open Do Not Disturb settings.",
+        "Permesso Foto non concesso. Puoi abilitarlo nelle impostazioni di Android." to
+            "Photos permission not granted. You can enable it in Android settings.",
+        "Permessi SMS non completi. Puoi abilitarli nelle impostazioni di Android." to
+            "SMS permissions incomplete. You can enable them in Android settings.",
+        "Permesso Contatti non concesso. Puoi abilitarlo nelle impostazioni di Android." to
+            "Contacts permission not granted. You can enable it in Android settings.",
+        "%s: permesso attivo" to "%s: permission granted",
+        "%s: richiedi permesso" to "%s: request permission",
     )
 }

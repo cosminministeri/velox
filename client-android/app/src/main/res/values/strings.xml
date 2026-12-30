@@ -11,4 +11,10 @@
     <string name="share_to_pc_label">Invia al PC con Velox</string>
     <string name="clipboard_tile_label">Appunti Velox</string>
     <string name="notification_bridge_label">Bridge Notifiche Velox</string>
+    <string name="widget_velox_quick_label">Velox Controllo Rapido</string>
+    <string name="widget_velox_quick_description">Connetti al PC, apri il Controller o invia Wake-on-LAN in 1 tap.</string>
+    <string name="widget_default_pc_label">Nessun PC salvato</string>
+    <string name="widget_action_connect">Connetti</string>
+    <string name="widget_action_controller">Controller</string>
+    <string name="widget_action_wake">Accendi</string>
 </resources>

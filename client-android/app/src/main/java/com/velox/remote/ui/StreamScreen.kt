@@ -182,6 +182,8 @@ fun StreamScreen(
     onExitStream: () -> Unit,
     modifier: Modifier = Modifier,
     gamepadController: GamepadController? = null,
+    isInPipMode: Boolean = false,
+    onEnterPip: (() -> Unit)? = null,
     onOpenRemoteController: () -> Unit = {},
     onReconnectAttempt: (suspend () -> Result<ActiveClientSession>)? = null,
     onReconnectSucceeded: (ActiveClientSession) -> Unit = {},
@@ -243,9 +245,11 @@ fun StreamScreen(
     var showControlsPanel by remember(session) { mutableStateOf(false) }
     var showImeBar by remember { mutableStateOf(false) }
     var showFileTransferSheet by remember(session) { mutableStateOf(false) }
+    var dropActivityTab by remember(session) { mutableStateOf<DropActivityTab?>(null) }
     var smartExcludeEnabled by remember { mutableStateOf(true) }
     var showDisconnectConfirm by remember { mutableStateOf(false) }
     var laserModeEnabled by remember(session) { mutableStateOf(false) }
+    var showGamepadOverlay by remember(session) { mutableStateOf(false) }
     var ctrlSticky by remember(session) { mutableStateOf(false) }
     var altSticky by remember(session) { mutableStateOf(false) }
     var toolbarExpanded by remember(session) { mutableStateOf(true) }
@@ -355,6 +359,7 @@ fun StreamScreen(
         showControlsPanel = false
         showImeBar = false
         showFileTransferSheet = false
+        dropActivityTab = null
         showDisconnectConfirm = false
         laserModeEnabled = false
 
@@ -665,16 +670,32 @@ fun StreamScreen(
         when {
             reconnectActive || shouldAutoReconnect -> cancelReconnectAndExit()
             disconnectReason != null -> exitStreamSafely()
+            dropActivityTab != null -> dropActivityTab = null
             showFileTransferSheet -> showFileTransferSheet = false
             showControlsPanel -> showControlsPanel = false
             showImeBar -> showImeBar = false
+            showGamepadOverlay -> showGamepadOverlay = false
             laserModeEnabled -> laserModeEnabled = false
             else -> showDisconnectConfirm = true
         }
     }
 
-    val effectiveShowImeBar = showImeBar && disconnectReason == null
-    val effectiveShowControlsPanel = showControlsPanel && disconnectReason == null
+    LaunchedEffect(isInPipMode) {
+        if (isInPipMode) {
+            latestReleaseStickyModifiers()
+            showControlsPanel = false
+            showImeBar = false
+            showFileTransferSheet = false
+            dropActivityTab = null
+            showDisconnectConfirm = false
+            if (touchState.isZoomed) {
+                touchState.resetZoom()
+            }
+        }
+    }
+
+    val effectiveShowImeBar = showImeBar && !isInPipMode && disconnectReason == null
+    val effectiveShowControlsPanel = showControlsPanel && !isInPipMode && disconnectReason == null
     val isReconnectingOverlay = reconnectActive || shouldAutoReconnect
 
     Box(
@@ -686,7 +707,13 @@ fun StreamScreen(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.displayCutout)
+                .then(
+                    if (isInPipMode) {
+                        Modifier
+                    } else {
+                        Modifier.windowInsetsPadding(WindowInsets.displayCutout)
+                    },
+                )
                 .clipToBounds(),
         ) {
             val viewportWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
@@ -898,7 +925,7 @@ fun StreamScreen(
             )
 
             // 0ms remote host cursor shape (or crisp fallback arrow) in Trackpad mode
-            if (touchState.inputMode == InputMode.TRACKPAD) {
+            if (!isInPipMode && touchState.inputMode == InputMode.TRACKPAD) {
                 val videoPixelScale = (geometry.fittedWidth / videoSize.first.coerceAtLeast(1).toFloat()) *
                     touchState.scale
                 VirtualCursorOverlay(
@@ -916,7 +943,7 @@ fun StreamScreen(
             }
 
             // Co-op Laser Pointer tap interceptor (works even in View-Only mode)
-            if (laserModeEnabled && disconnectReason == null) {
+            if (!isInPipMode && laserModeEnabled && disconnectReason == null) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -940,7 +967,7 @@ fun StreamScreen(
             }
 
             // Co-op Laser Ping expanding ring animations (0% overhead when list is empty)
-            if (laserPings.isNotEmpty()) {
+            if (!isInPipMode && laserPings.isNotEmpty()) {
                 LaserPingOverlay(
                     pings = laserPings,
                     touchState = touchState,
@@ -950,8 +977,22 @@ fun StreamScreen(
             }
         }
 
+        // Semi-transparent On-Screen Xbox 360 Gamepad Overlay directly over live PC video
+        if (showGamepadOverlay &&
+            !isInPipMode &&
+            welcome.hostPlatform != FfiPlatform.ANDROID &&
+            disconnectReason == null &&
+            !isReconnectingOverlay
+        ) {
+            StreamGamepadOverlay(
+                session = session,
+                lifecycleOwner = lifecycleOwner,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
         // Optional Stats HUD (hidden by default unless explicitly enabled in Quick Controls / Settings)
-        if (showStatsHud && disconnectReason == null) {
+        if (showStatsHud && !isInPipMode && disconnectReason == null) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -986,9 +1027,10 @@ fun StreamScreen(
             effectiveShowControlsPanel,
             effectiveShowImeBar,
             showFileTransferSheet,
+            dropActivityTab,
             isReconnectingOverlay,
         ) {
-            if (effectiveShowControlsPanel || showFileTransferSheet || isReconnectingOverlay) {
+            if (effectiveShowControlsPanel || showFileTransferSheet || dropActivityTab != null || isReconnectingOverlay) {
                 toolbarExpanded = false
                 return@LaunchedEffect
             }
@@ -998,12 +1040,15 @@ fun StreamScreen(
         }
 
         // Aether / Fluent Glass auto-hiding Floating Toolbar anchored at TopCenter (safe-area & cutout aware)
-        if (disconnectReason == null && !isReconnectingOverlay) {
+        if (!isInPipMode && disconnectReason == null && !isReconnectingOverlay) {
             FloatingAetherToolbarLayer(
                 expanded = toolbarExpanded && !effectiveShowControlsPanel,
                 imeOpen = effectiveShowImeBar,
                 showControllerPill = welcome.hostPlatform != FfiPlatform.ANDROID,
-                hasActiveBadge = fileTransferStatus.active || ctrlSticky || altSticky || audioMuted || micEnabled || laserModeEnabled,
+                gamepadOverlayEnabled = showGamepadOverlay,
+                showGamepadPill = welcome.hostPlatform != FfiPlatform.ANDROID,
+                showPipPill = onEnterPip != null,
+                hasActiveBadge = fileTransferStatus.active || ctrlSticky || altSticky || audioMuted || micEnabled || laserModeEnabled || showGamepadOverlay,
                 micActive = micEnabled,
                 isZoomed = touchState.isZoomed && !effectiveShowControlsPanel,
                 zoomScale = touchState.scale,
@@ -1015,10 +1060,26 @@ fun StreamScreen(
                     toolbarInteractionTick += 1
                     showImeBar = !showImeBar
                 },
+                onToggleGamepad = {
+                    toolbarInteractionTick += 1
+                    val turningOn = !showGamepadOverlay
+                    showGamepadOverlay = turningOn
+                    if (turningOn) {
+                        showImeBar = false
+                        laserModeEnabled = false
+                    }
+                },
+                onEnterPip = {
+                    toolbarExpanded = false
+                    showControlsPanel = false
+                    showImeBar = false
+                    onEnterPip?.invoke()
+                },
                 onOpenRemoteController = {
                     toolbarExpanded = false
                     showImeBar = false
                     showControlsPanel = false
+                    showGamepadOverlay = false
                     latestReleaseStickyModifiers()
                     onOpenRemoteController()
                 },
@@ -1030,6 +1091,7 @@ fun StreamScreen(
                     toolbarExpanded = false
                     showImeBar = false
                     showFileTransferSheet = false
+                    dropActivityTab = null
                     showDisconnectConfirm = true
                 },
                 onResetZoom = { touchState.resetZoom() },
@@ -1039,7 +1101,7 @@ fun StreamScreen(
 
         // Discreet 1-tap exit pill while Co-op Laser Pointer mode is active
         AnimatedVisibility(
-            visible = laserModeEnabled && disconnectReason == null && !effectiveShowControlsPanel && !isReconnectingOverlay,
+            visible = !isInPipMode && laserModeEnabled && disconnectReason == null && !effectiveShowControlsPanel && !isReconnectingOverlay,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -1164,6 +1226,14 @@ fun StreamScreen(
                                 showImeBar = false
                                 showFileTransferSheet = true
                             },
+                            onOpenDrop = {
+                                showImeBar = false
+                                dropActivityTab = DropActivityTab.DROP
+                            },
+                            onOpenActivity = {
+                                showImeBar = false
+                                dropActivityTab = DropActivityTab.ACTIVITY
+                            },
                             onSendClipboardNow = {
                                 session.sendClipboardNow()
                             },
@@ -1186,9 +1256,20 @@ fun StreamScreen(
                             },
                             laserModeEnabled = laserModeEnabled,
                             onToggleLaserMode = { laserModeEnabled = !laserModeEnabled },
+                            gamepadOverlayEnabled = showGamepadOverlay,
+                            onToggleGamepadOverlay = {
+                                val turningOn = !showGamepadOverlay
+                                showGamepadOverlay = turningOn
+                                if (turningOn) {
+                                    showImeBar = false
+                                    laserModeEnabled = false
+                                }
+                            },
+                            onEnterPip = onEnterPip,
                             onDisconnectClick = {
                                 showImeBar = false
                                 showFileTransferSheet = false
+                                dropActivityTab = null
                                 showDisconnectConfirm = true
                             },
                             onDismiss = { showControlsPanel = false },
@@ -1220,7 +1301,7 @@ fun StreamScreen(
 
         // Non-invasive bottom notice banner for clipboard/file sync events
         AnimatedVisibility(
-            visible = transferNotice != null && !effectiveShowImeBar && disconnectReason == null,
+            visible = !isInPipMode && transferNotice != null && !effectiveShowImeBar && disconnectReason == null,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -1260,7 +1341,7 @@ fun StreamScreen(
         }
 
         // Bidirectional Ag-Sync File & Project Transfer Bottom Sheet
-        if (showFileTransferSheet && disconnectReason == null) {
+        if (!isInPipMode && showFileTransferSheet && disconnectReason == null) {
             FileTransferSheet(
                 transferStatus = fileTransferStatus,
                 remoteDirListing = remoteDirListing,
@@ -1297,9 +1378,19 @@ fun StreamScreen(
             )
         }
 
+        // Unified Drop Chat & Activity Feed Bottom Sheet
+        val openDropActivityTab = dropActivityTab
+        if (!isInPipMode && openDropActivityTab != null && disconnectReason == null) {
+            DropAndActivitySheet(
+                initialTab = openDropActivityTab,
+                activeSession = session,
+                onDismiss = { dropActivityTab = null },
+            )
+        }
+
         // Transparent Wi-Fi <-> 5G Roaming floating Obsidian Glass reconnect pill
         AnimatedVisibility(
-            visible = isReconnectingOverlay,
+            visible = !isInPipMode && isReconnectingOverlay,
             enter = fadeIn() + scaleIn(initialScale = 0.95f),
             exit = fadeOut() + scaleOut(targetScale = 0.95f),
             modifier = Modifier
@@ -1360,7 +1451,7 @@ fun StreamScreen(
         }
 
         // Confirm disconnect modal overlay
-        if (showDisconnectConfirm && disconnectReason == null) {
+        if (!isInPipMode && showDisconnectConfirm && disconnectReason == null) {
             StreamModalOverlay(
                 title = tr("Disconnettere la sessione?"),
                 body = trf("Terminare lo streaming attivo con %s?", session.hostLabel),
@@ -1393,12 +1484,17 @@ private fun FloatingAetherToolbarLayer(
     expanded: Boolean,
     imeOpen: Boolean,
     showControllerPill: Boolean,
+    gamepadOverlayEnabled: Boolean,
+    showGamepadPill: Boolean,
+    showPipPill: Boolean,
     hasActiveBadge: Boolean,
     micActive: Boolean,
     isZoomed: Boolean,
     zoomScale: Float,
     onReveal: () -> Unit,
     onToggleIme: () -> Unit,
+    onToggleGamepad: () -> Unit,
+    onEnterPip: () -> Unit,
     onOpenRemoteController: () -> Unit,
     onOpenControlsPanel: () -> Unit,
     onDisconnectClick: () -> Unit,
@@ -1505,6 +1601,20 @@ private fun FloatingAetherToolbarLayer(
                             highlighted = false,
                             accentCyan = true,
                             onClick = onOpenRemoteController,
+                        )
+                    }
+                    if (showGamepadPill) {
+                        ToolbarQuickPill(
+                            label = tr("Gamepad"),
+                            highlighted = gamepadOverlayEnabled,
+                            onClick = onToggleGamepad,
+                        )
+                    }
+                    if (showPipPill) {
+                        ToolbarQuickPill(
+                            label = tr("PiP"),
+                            highlighted = false,
+                            onClick = onEnterPip,
                         )
                     }
                     ToolbarQuickPill(

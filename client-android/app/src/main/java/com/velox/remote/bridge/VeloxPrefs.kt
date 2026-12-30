@@ -23,6 +23,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.MalformedURLException
 import java.net.URL
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
 
@@ -147,6 +148,14 @@ object VeloxPrefs {
     private const val KEY_GITHUB_TOKEN = "github_token"
     private const val KEY_STATS_HUD_ENABLED = "stats_hud_enabled"
     private const val KEY_NOTIFICATION_BRIDGE_ENABLED = "notification_bridge_enabled"
+    private const val KEY_UI_THEME_MODE = "ui_theme_mode"
+    private const val KEY_UI_STYLE_MODE = "ui_style_mode"
+    private const val KEY_UI_ACCENT_COLOR = "ui_accent_color"
+    private const val KEY_DECK_TILES = "remote_deck_tiles_v1"
+    private const val KEY_WIDGET_AUTH_TOKEN = "widget_auth_token_v1"
+    private val deckTilesLock = Any()
+    private val widgetAuthTokenLock = Any()
+    private const val HEX_CHARS = "0123456789abcdef"
     private const val MAX_SAVED_PEERS = 32
     private const val MAX_SAVED_FRIENDS = 64
     private const val MAX_INBOUND_SECRETS = 64
@@ -171,6 +180,85 @@ object VeloxPrefs {
     const val CODEC_H264 = "h264"
     const val CODEC_HEVC = "hevc"
     const val CODEC_AV1 = "av1"
+
+    const val THEME_DARK = "dark"
+    const val THEME_LIGHT = "light"
+    const val THEME_SYSTEM = "system"
+
+    const val STYLE_GLASS = "glass"
+    const val STYLE_SIMPLE = "simple"
+
+    const val ACCENT_SKY = "sky"
+    const val ACCENT_INDIGO = "indigo"
+    const val ACCENT_EMERALD = "emerald"
+    const val ACCENT_AMBER = "amber"
+    const val ACCENT_ROSE = "rose"
+    const val ACCENT_VIOLET = "violet"
+
+    fun normalizeUiThemeMode(raw: String?): String =
+        when (raw?.trim()?.lowercase(Locale.US)) {
+            THEME_LIGHT -> THEME_LIGHT
+            THEME_SYSTEM -> THEME_SYSTEM
+            else -> THEME_DARK
+        }
+
+    fun normalizeUiStyleMode(raw: String?): String =
+        when (raw?.trim()?.lowercase(Locale.US)) {
+            STYLE_SIMPLE -> STYLE_SIMPLE
+            else -> STYLE_GLASS
+        }
+
+    fun normalizeUiAccentColor(raw: String?): String =
+        when (raw?.trim()?.lowercase(Locale.US)) {
+            ACCENT_INDIGO -> ACCENT_INDIGO
+            ACCENT_EMERALD -> ACCENT_EMERALD
+            ACCENT_AMBER -> ACCENT_AMBER
+            ACCENT_ROSE -> ACCENT_ROSE
+            ACCENT_VIOLET -> ACCENT_VIOLET
+            else -> ACCENT_SKY
+        }
+
+    fun getUiThemeMode(context: Context): String {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return normalizeUiThemeMode(prefs.getString(KEY_UI_THEME_MODE, null))
+    }
+
+    fun setUiThemeMode(context: Context, mode: String): String {
+        val normalized = normalizeUiThemeMode(mode)
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit { putString(KEY_UI_THEME_MODE, normalized) }
+        return normalized
+    }
+
+    fun getUiStyleMode(context: Context): String {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return normalizeUiStyleMode(prefs.getString(KEY_UI_STYLE_MODE, null))
+    }
+
+    fun setUiStyleMode(context: Context, style: String): String {
+        val normalized = normalizeUiStyleMode(style)
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit { putString(KEY_UI_STYLE_MODE, normalized) }
+        return normalized
+    }
+
+    fun getUiAccentColor(context: Context): String {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return normalizeUiAccentColor(prefs.getString(KEY_UI_ACCENT_COLOR, null))
+    }
+
+    fun setUiAccentColor(context: Context, accent: String): String {
+        val normalized = normalizeUiAccentColor(accent)
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit { putString(KEY_UI_ACCENT_COLOR, normalized) }
+        return normalized
+    }
 
     fun normalizePreferredCodec(raw: String?): String =
         when (raw?.trim()?.lowercase(Locale.US)) {
@@ -1915,5 +2003,119 @@ object VeloxPrefs {
     private fun JSONObject.optNonNullString(key: String): String? {
         if (!has(key) || isNull(key)) return null
         return optString(key, "").trim().takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * Persists custom Deck tile overrides (`slotIndex -> (actionId, customLabel)`), max 12 slots.
+     */
+    fun getDeckTileOverrides(context: Context): Map<Int, Pair<String, String>> =
+        synchronized(deckTilesLock) {
+            val prefs = (context.applicationContext ?: context)
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = prefs.getString(KEY_DECK_TILES, null)?.trim().orEmpty()
+            if (raw.isEmpty()) return emptyMap()
+            val obj = try {
+                JSONObject(raw)
+            } catch (_: JSONException) {
+                return emptyMap()
+            }
+            val result = LinkedHashMap<Int, Pair<String, String>>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val slot = k.toIntOrNull() ?: continue
+                if (slot !in 0..11) continue
+                val entry = obj.optJSONObject(k) ?: continue
+                val actionId = entry.optNonNullString("actionId")?.take(32) ?: continue
+                if (!actionId.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' }) {
+                    continue
+                }
+                val label = sanitizeDisplayText(entry.optString("label", ""), 24).orEmpty()
+                result[slot] = actionId to label
+            }
+            result
+        }
+
+    fun saveDeckTileOverride(
+        context: Context,
+        slotIndex: Int,
+        actionId: String,
+        customLabel: String,
+    ): Map<Int, Pair<String, String>> = synchronized(deckTilesLock) {
+        if (slotIndex !in 0..11) return getDeckTileOverrides(context)
+        val cleanAction = actionId.trim().take(32)
+        if (cleanAction.isEmpty() ||
+            !cleanAction.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_' }
+        ) {
+            return getDeckTileOverrides(context)
+        }
+        val cleanLabel = sanitizeDisplayText(customLabel, 24).orEmpty()
+        val current = LinkedHashMap(getDeckTileOverrides(context))
+        current[slotIndex] = cleanAction to cleanLabel
+        persistDeckTileOverridesLocked(context, current)
+        current
+    }
+
+    fun resetDeckTileOverrides(context: Context) = synchronized(deckTilesLock) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit { remove(KEY_DECK_TILES) }
+    }
+
+    private fun persistDeckTileOverridesLocked(
+        context: Context,
+        overrides: Map<Int, Pair<String, String>>,
+    ) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (overrides.isEmpty()) {
+            prefs.edit { remove(KEY_DECK_TILES) }
+            return
+        }
+        val root = JSONObject()
+        for ((slot, pair) in overrides) {
+            if (slot !in 0..11) continue
+            root.put(
+                slot.toString(),
+                JSONObject()
+                    .put("actionId", pair.first)
+                    .put("label", pair.second),
+            )
+        }
+        prefs.edit { putString(KEY_DECK_TILES, root.toString()) }
+    }
+
+    fun getOrCreateWidgetAuthToken(context: Context): String = synchronized(widgetAuthTokenLock) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_WIDGET_AUTH_TOKEN, null)?.trim().orEmpty()
+        if (existing.length == 64 && existing.all { it in '0'..'9' || it in 'a'..'f' }) {
+            return existing
+        }
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        val sb = StringBuilder(64)
+        for (b in bytes) {
+            val v = b.toInt() and 0xFF
+            sb.append(HEX_CHARS[v ushr 4])
+            sb.append(HEX_CHARS[v and 0x0F])
+        }
+        val created = sb.toString()
+        prefs.edit { putString(KEY_WIDGET_AUTH_TOKEN, created) }
+        created
+    }
+
+    fun isValidWidgetAuthToken(context: Context, candidate: String?): Boolean {
+        if (candidate.isNullOrEmpty() || candidate.length != 64) return false
+        val stored = synchronized(widgetAuthTokenLock) {
+            val prefs = (context.applicationContext ?: context)
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.getString(KEY_WIDGET_AUTH_TOKEN, null)?.trim().orEmpty()
+        }
+        if (stored.length != 64) return false
+        return MessageDigest.isEqual(
+            stored.toByteArray(Charsets.UTF_8),
+            candidate.toByteArray(Charsets.UTF_8),
+        )
     }
 }
