@@ -452,7 +452,7 @@ fun StreamScreen(
         }
     }
 
-    val startAudioAndClipboard: () -> Unit = remember(session, context, welcome.supportsClipboard) {
+    val startAudioAndClipboard: () -> ClipboardSync? = remember(session, context, welcome.supportsClipboard) {
         {
             if (!session.isClosed) {
                 session.attachAudioPlayer(AudioPlayer())
@@ -468,7 +468,12 @@ fun StreamScreen(
                         localDeviceName = session.localDeviceName(),
                     )
                     session.attachClipboardSync(clip)
+                    clip
+                } else {
+                    null
                 }
+            } else {
+                null
             }
         }
     }
@@ -589,6 +594,7 @@ fun StreamScreen(
     // Lifecycle cleanup: release mic/rumble on ON_PAUSE and decoder/audio/clipboard on ON_STOP.
     DisposableEffect(lifecycleOwner, session, gamepadController) {
         var mediaActive = false
+        var attachedClipboardSync: ClipboardSync? = null
         val attachRumble: () -> Unit = {
             val gc = gamepadController
             if (gc != null && !session.isClosed && session.disconnectReason.value == null) {
@@ -617,14 +623,18 @@ fun StreamScreen(
                     gamepadController?.stopAllRumble()
                     session.detachDecoder()
                     session.detachAudioPlayer()
-                    session.detachClipboardSync()
+                    val clip = attachedClipboardSync
+                    attachedClipboardSync = null
+                    if (clip != null) {
+                        session.detachClipboardSync(clip)
+                    }
                 }
 
                 Lifecycle.Event.ON_START -> {
                     if (!mediaActive && !session.isClosed && session.disconnectReason.value == null) {
                         mediaActive = true
                         recoveryState.reset(mainHandler)
-                        startAudioAndClipboard()
+                        attachedClipboardSync = startAudioAndClipboard()
                         attachRumble()
                         if (!session.hasDecoder) {
                             surfaceHolder[0]?.let { surface ->
@@ -650,7 +660,11 @@ fun StreamScreen(
             gamepadController?.stopAllRumble()
             session.detachDecoder()
             session.detachAudioPlayer()
-            session.detachClipboardSync()
+            val clip = attachedClipboardSync
+            attachedClipboardSync = null
+            if (clip != null) {
+                session.detachClipboardSync(clip)
+            }
         }
     }
 

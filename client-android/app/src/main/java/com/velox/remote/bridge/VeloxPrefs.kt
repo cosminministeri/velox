@@ -148,6 +148,8 @@ object VeloxPrefs {
     private const val KEY_GITHUB_TOKEN = "github_token"
     private const val KEY_STATS_HUD_ENABLED = "stats_hud_enabled"
     private const val KEY_NOTIFICATION_BRIDGE_ENABLED = "notification_bridge_enabled"
+    private const val KEY_COMPANION_AUTO_LINK_ENABLED = "companion_auto_link_enabled"
+    private const val KEY_COMPANION_AUTO_HOST_ID = "companion_auto_host_id"
     private const val KEY_UI_THEME_MODE = "ui_theme_mode"
     private const val KEY_UI_STYLE_MODE = "ui_style_mode"
     private const val KEY_UI_ACCENT_COLOR = "ui_accent_color"
@@ -293,6 +295,41 @@ object VeloxPrefs {
         val prefs = (context.applicationContext ?: context)
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit { putBoolean(KEY_NOTIFICATION_BRIDGE_ENABLED, enabled) }
+    }
+
+    /**
+     * Automatically re-establishes the background Companion link (0% video) to the last linked PC
+     * when opening Velox and that PC is online. Enabled (`true`) by default.
+     */
+    fun isCompanionAutoLinkEnabled(context: Context): Boolean {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_COMPANION_AUTO_LINK_ENABLED, true)
+    }
+
+    fun setCompanionAutoLinkEnabled(context: Context, enabled: Boolean) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit { putBoolean(KEY_COMPANION_AUTO_LINK_ENABLED, enabled) }
+    }
+
+    fun getCompanionAutoHostId(context: Context): String? {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sanitizeVeloxId(prefs.getString(KEY_COMPANION_AUTO_HOST_ID, null))
+    }
+
+    fun setCompanionAutoHostId(context: Context, veloxId: String?) {
+        val clean = sanitizeVeloxId(veloxId)
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit {
+            if (clean != null) {
+                putString(KEY_COMPANION_AUTO_HOST_ID, clean)
+            } else {
+                remove(KEY_COMPANION_AUTO_HOST_ID)
+            }
+        }
     }
 
     fun defaultRelayPortSafe(): Int = try {

@@ -1094,11 +1094,15 @@ class ActiveClientSession private constructor(
         }
     }
 
-    fun detachClipboardSync() {
+    fun detachClipboardSync(expected: ClipboardSync? = null) {
         val toStop: ClipboardSync? = synchronized(sinkLock) {
-            val current = clipboardSync ?: return@synchronized null
-            clipboardSync = null
-            current
+            val current = clipboardSync
+            if (current == null || (expected != null && current !== expected)) {
+                null
+            } else {
+                clipboardSync = null
+                current
+            }
         }
         toStop?.stop()
     }

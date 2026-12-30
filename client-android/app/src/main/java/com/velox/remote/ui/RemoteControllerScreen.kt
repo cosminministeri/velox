@@ -300,6 +300,7 @@ fun RemoteControllerScreen(
     // Wire real PC rumble feedback & bidirectional clipboard sync with strict lifecycle cleanup.
     DisposableEffect(lifecycleOwner, session, gamepadController) {
         var resourcesActive = false
+        var attachedClipboardSync: ClipboardSync? = null
         val attachResources: () -> Unit = {
             if (!resourcesActive && !session.isClosed && session.disconnectReason.value == null) {
                 resourcesActive = true
@@ -324,6 +325,7 @@ fun RemoteControllerScreen(
                         },
                         localDeviceName = session.localDeviceName(),
                     )
+                    attachedClipboardSync = clip
                     session.attachClipboardSync(clip)
                 }
             }
@@ -332,7 +334,11 @@ fun RemoteControllerScreen(
             resourcesActive = false
             gamepadController?.stopAllRumble()
             session.setGamepadRumbleCallback(null)
-            session.detachClipboardSync()
+            val clip = attachedClipboardSync
+            attachedClipboardSync = null
+            if (clip != null) {
+                session.detachClipboardSync(clip)
+            }
         }
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -414,10 +420,25 @@ fun RemoteControllerScreen(
                 reconnectActive = false
                 latestOnReconnectSucceeded(newSession)
                 return@LaunchedEffect
+            } else {
+                val err = result.exceptionOrNull()
+                if (err is TerminalReconnectException) {
+                    reconnectActive = false
+                    reconnectExhausted = true
+                    latestOnReconnectExitWithMessage(
+                        err.message?.takeIf { it.isNotBlank() } ?: tr("Riconnessione non riuscita."),
+                    )
+                    return@LaunchedEffect
+                }
             }
         }
-        reconnectActive = false
-        reconnectExhausted = true
+        if (isActive && !reconnectCancelled && !userInitiatedDisconnect) {
+            reconnectActive = false
+            reconnectExhausted = true
+            latestOnReconnectExitWithMessage(
+                tr("Connessione persa: impossibile riconnettersi dopo 4 tentativi."),
+            )
+        }
     }
 
     val isReconnectingOverlay = reconnectActive && !reconnectCancelled && !userInitiatedDisconnect

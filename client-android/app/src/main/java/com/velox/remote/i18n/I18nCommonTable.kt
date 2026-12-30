@@ -315,5 +315,22 @@ internal object I18nCommonTable {
         "Nessun Wi-Fi o ponte casa online" to "No Wi-Fi or home bridge online",
         "Nessuna rete Wi-Fi o LAN attiva." to "No active Wi-Fi or LAN network.",
         "Invio Magic Packet LAN non riuscito." to "Failed to send LAN Magic Packet.",
+
+        // v0.25.0: Background Phone Link / Companion Mode
+        "Resti collegato in background (Companion · 0% video)" to
+            "Still linked in background (Companion · 0% video)",
+        "Velox Companion" to "Velox Companion",
+        "Mantiene il telefono collegato al PC in background (0% video) per Foto, SMS, Notifiche, Drop, Appunti e Quick Actions." to
+            "Keeps your phone linked to your PC in the background (0% video) for Photos, SMS, Notifications, Drop, Clipboard, and Quick Actions.",
+        "Collegato a %s" to "Linked to %s",
+        "Sessione attiva · Foto, SMS, Notifiche, Drop" to
+            "Active session · Photos, SMS, Notifications, Drop",
+        "Companion attivo (0% video) · Foto, SMS, Notifiche, Drop" to
+            "Companion active (0% video) · Photos, SMS, Notifications, Drop",
+        "Riconnessione a %s…" to "Reconnecting to %s…",
+        "Tentativo %d/%d · In attesa della rete" to "Attempt %d/%d · Waiting for network",
+        "Collegamento a %s…" to "Linking to %s…",
+        "Companion in avvio (0% video)" to "Starting Companion (0% video)",
+        "Disconnessione in corso…" to "Disconnecting…",
     )
 }

@@ -524,6 +524,18 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         "Salta istantaneamente al dispositivo KVM con Ctrl+Alt+J" => {
             "Jump instantly to the KVM device with Ctrl+Alt+J"
         }
+        "Inquadra con Velox Android" => "Scan with Velox Android",
+        "Collega il tuo smartphone Android" => "Link your Android smartphone",
+        "Apri Velox su Android e tocca «Collega» sotto questo PC (background, 0% video) oppure inquadra il QR." => {
+            "Open Velox on Android and tap \"Link\" under this PC (background, 0% video) or scan the QR."
+        }
+        "Apri Velox su Android, inquadra questo QR oppure tocca «Collega» sotto questo PC per restare collegato in background (0% video)." => {
+            "Open Velox on Android, scan this QR, or tap \"Link\" under this PC to stay linked in the background (0% video)."
+        }
+        "Copia codice" => "Copy code",
+        "Condividi & Web" => "Share & Web",
+        "Collega telefono" => "Link phone",
+        "Apri Telefono" => "Open Phone",
 
         _ => return None,
     })
@@ -635,6 +647,15 @@ mod tests {
                 "Driver monitor virtuale 1-click (headless, 20:9, 120Hz)",
                 "1-click virtual monitor driver (headless, 20:9, 120Hz)",
             ),
+            ("Inquadra con Velox Android", "Scan with Velox Android"),
+            (
+                "Collega il tuo smartphone Android",
+                "Link your Android smartphone",
+            ),
+            ("Copia codice", "Copy code"),
+            ("Condividi & Web", "Share & Web"),
+            ("Collega telefono", "Link phone"),
+            ("Apri Telefono", "Open Phone"),
         ];
         for (it, en) in samples {
             assert_eq!(lookup(it), Some(en));

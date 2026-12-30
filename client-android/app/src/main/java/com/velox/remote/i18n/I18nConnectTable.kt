@@ -340,5 +340,22 @@ internal object I18nConnectTable {
             "Contacts permission not granted. You can enable it in Android settings.",
         "%s: permesso attivo" to "%s: permission granted",
         "%s: richiedi permesso" to "%s: request permission",
+
+        // v0.25.0: Background Phone Link / Companion Mode
+        "✓ Telefono collegato a %s in background (0%% video)" to
+            "✓ Phone linked to %s in background (0%% video)",
+        "✓ %s già collegato in background (0%% video)" to
+            "✓ %s already linked in background (0%% video)",
+        "Riconnessione Companion in background…" to "Reconnecting Companion in background…",
+        "Collega" to "Link",
+        "Collegato ✓" to "Linked ✓",
+        "Collega telefono in background (0% video)" to "Link phone in background (0% video)",
+        "Collega automaticamente al PC (Companion)" to "Auto-link to PC (Companion)",
+        "Telefono scollegato dal PC" to "Phone unlinked from PC",
+        "Schermo PC" to "PC Screen",
+        "Collegato in background (0% video) — tocca per scollegare" to
+            "Linked in background (0% video) — tap to unlink",
+        "Collega il telefono in background (0% video, 0% GPU) all'ultimo PC associato quando è online, per Foto, SMS, Notifiche, Drop e Quick Actions." to
+            "Automatically link your phone in the background (0% video, 0% GPU) to your last paired PC when online, for Photos, SMS, Notifications, Drop, and Quick Actions.",
     )
 }

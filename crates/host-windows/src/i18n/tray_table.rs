@@ -450,6 +450,7 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         "Numero destinatario non valido" => "Invalid recipient number",
         "Operazione completata" => "Operation completed",
         "Operazione non riuscita" => "Operation failed",
+        "QR di collegamento aggiornato." => "Link QR code refreshed.",
 
         _ => return None,
     })
@@ -522,6 +523,7 @@ mod tests {
             "Questo PC",
             "Dispositivo remoto",
             "ora",
+            "QR di collegamento aggiornato.",
         ];
         for key in probes {
             let en = lookup(key).unwrap_or_else(|| panic!("missing tray_table key: {key}"));

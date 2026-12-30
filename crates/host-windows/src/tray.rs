@@ -140,6 +140,8 @@ pub(crate) type AccessKeySaveCallback =
 pub(crate) type SignalingSaveCallback =
     Arc<dyn Fn(Option<String>) -> Result<Option<String>, String> + Send + Sync>;
 pub(crate) type DisconnectClientCallback = crate::session_badge::BadgeDisconnectCallback;
+pub(crate) type DisconnectTargetCallback =
+    Arc<dyn Fn(crate::service::IpcKickClientRequest) -> Result<(), String> + Send + Sync>;
 pub(crate) type AcceptingConnectionsCallback = Arc<dyn Fn(bool) + Send + Sync>;
 
 /// Lightweight thread-safe notifier that asks the live Dashboard window to repaint on status changes.
@@ -199,6 +201,7 @@ pub(crate) struct TrayConfig {
     pub on_access_key_saved: Option<AccessKeySaveCallback>,
     pub on_signaling_saved: Option<SignalingSaveCallback>,
     pub on_disconnect_client: Option<DisconnectClientCallback>,
+    pub on_disconnect_target: Option<DisconnectTargetCallback>,
     pub on_accepting_connections_changed: Option<AcceptingConnectionsCallback>,
     pub shutdown: Arc<AtomicBool>,
 }
@@ -559,8 +562,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.24.0";
-    const WINDOW_TITLE: &str = "Velox v0.24.0";
+    const APP_VERSION_TAG: &str = "v0.25.0";
+    const WINDOW_TITLE: &str = "Velox v0.25.0";
     const VIRTUAL_DISPLAY_DRIVER_RELEASE_URL: &str =
         "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
@@ -2361,11 +2364,121 @@ mod platform {
             tailscale_ip: effective_ts,
             port: live.port,
             user_tag: resolved_tag.map(str::to_owned),
-            mac_address: discover_primary_lan_mac(),
+            mac_address: live.mac_address.clone().or_else(discover_primary_lan_mac),
         };
         build_velox_qr_uri(&target).map_err(|_| {
             tr("Identità di rete non ancora pronta: riprova tra 2 secondi.").to_owned()
         })
+    }
+
+    /// Appends `&mode=companion` to a live Velox QR URI when doing so stays within
+    /// `MAX_QR_BYTE_CAPACITY` (450 bytes, QR Version 16-M), falling back cleanly to the
+    /// base URI otherwise. Backward compatible with both `parse_extended_pairing_uri` and
+    /// `parse_velox_qr_uri`; Android v0.25.0 detects `mode=companion` to attach directly
+    /// in background Companion mode (0% video).
+    fn append_companion_mode_param(uri: String) -> String {
+        const COMPANION_SUFFIX: &str = "&mode=companion";
+        if uri.contains("&mode=") || uri.contains("?mode=") {
+            return uri;
+        }
+        if uri.len() + COMPANION_SUFFIX.len() <= MAX_QR_BYTE_CAPACITY {
+            let mut out = String::with_capacity(uri.len() + COMPANION_SUFFIX.len());
+            out.push_str(&uri);
+            out.push_str(COMPANION_SUFFIX);
+            out
+        } else {
+            uri
+        }
+    }
+
+    /// Builds the live Phone Link Companion QR URI (`&mode=companion` when within QR capacity).
+    ///
+    /// Prefers permanent zero-friction mutual pairing (`velox://qr?...&mode=companion`) whenever
+    /// a valid LAN or Tailscale IP is available so Android receives the real PC `name` and MAC
+    /// (WoL), persists the mutual pair in `friends.json` + `VeloxPrefs` for 24/7 Auto-Link and
+    /// `"<Telefono> già abbinato"`, and survives PC reboots / PIN rotations. Falls back to
+    /// `build_qr_connect_uri` (`velox://pair?...&mode=companion`) for WAN-only hosts or if
+    /// `build_velox_qr_uri` fails.
+    fn build_phone_companion_qr_uri(
+        live: &LiveDisplayInfo,
+        own_tag: Option<&str>,
+    ) -> Result<String, String> {
+        let resolved_tag = own_tag
+            .map(str::trim)
+            .filter(|s| parse_user_tag(s).is_some())
+            .or_else(|| {
+                live.user_tag
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| parse_user_tag(s).is_some())
+            });
+
+        let lan_clean = live.lan_ip.trim();
+        let is_loopback_lan = lan_clean.is_empty()
+            || lan_clean == "127.0.0.1"
+            || lan_clean == "::1"
+            || lan_clean
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        let effective_lan = (!is_loopback_lan).then(|| lan_clean.to_owned());
+        let effective_ts = live
+            .tailscale_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        if effective_lan.is_some() || effective_ts.is_some() {
+            let target = QrPairTarget {
+                velox_id: live.velox_id.clone(),
+                name: live.device_name.clone(),
+                cert_sha256: live.cert_sha256.clone(),
+                lan_ip: effective_lan,
+                tailscale_ip: effective_ts,
+                port: live.port,
+                user_tag: resolved_tag.map(str::to_owned),
+                mac_address: live.mac_address.clone(),
+            };
+            if let Ok(uri) = build_velox_qr_uri(&target) {
+                return Ok(append_companion_mode_param(uri));
+            }
+        }
+
+        build_qr_connect_uri(live, own_tag).map(append_companion_mode_param)
+    }
+
+    /// Returns the display name of the first saved Android phone in `combo_items`, if any.
+    fn find_paired_phone_name(combo_items: &[ComboEntry]) -> Option<String> {
+        combo_items.iter().find_map(|item| match item {
+            ComboEntry::RemoteFriend { entry, .. }
+                if entry.os.eq_ignore_ascii_case("android") =>
+            {
+                let name = entry.name.trim();
+                (!name.is_empty()).then(|| name.to_owned())
+            }
+            _ => None,
+        })
+    }
+
+    /// Resolves the connected phone's real device name, preferring live `PhoneDataV2` /
+    /// `PhoneControlV2` state so multi-client sessions (e.g. Laptop KVM + Pixel Companion)
+    /// always display the actual phone model in `Telefono` and Hero.
+    fn resolve_connected_phone_device_name(
+        phone_data_state: Option<&PhoneDataStateIpc>,
+        phone_state: Option<&AetherPhoneStateIpc>,
+        active_client_name: Option<&str>,
+    ) -> String {
+        phone_data_state
+            .map(|d| d.device_name.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                phone_state
+                    .map(|s| s.device_name.trim())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| active_client_name.map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_owned)
+            .unwrap_or_else(|| tr("Telefono").to_owned())
     }
 
     struct InviteBuildParams<'a> {
@@ -2860,6 +2973,7 @@ mod platform {
         lan_ip: String,
         tailscale_ip: Option<String>,
         public_endpoint: Option<String>,
+        mac_address: Option<String>,
         signaling_server: Option<String>,
         port: u16,
         pairing_code: String,
@@ -2906,6 +3020,7 @@ mod platform {
                 },
                 tailscale_ip: snap.tailscale_ip.or_else(|| config.tailscale_ip.clone()),
                 public_endpoint: snap.public_endpoint,
+                mac_address: discover_primary_lan_mac(),
                 signaling_server: snap
                     .signaling_server
                     .or_else(|| config.initial_signaling_server.clone()),
@@ -3042,6 +3157,10 @@ mod platform {
         unread_drop_count: usize,
         qr_code: Option<QrCode>,
         qr_error: Option<String>,
+        last_qr_uri: Option<String>,
+        phone_link_qr_code: Option<QrCode>,
+        phone_link_qr_error: Option<String>,
+        last_phone_link_qr_uri: Option<String>,
         qr_feedback: String,
         qr_feedback_is_err: bool,
         active_qr_share: Option<ActiveQrShareHandle>,
@@ -3586,6 +3705,123 @@ mod platform {
             .find(|n| !n.trim().is_empty() && n.trim().eq_ignore_ascii_case(ct))
     }
 
+    fn resolve_targeted_disconnect_for_card_names(
+        active_names: &[String],
+        phone_state: Option<&AetherPhoneStateIpc>,
+        phone_data_state: Option<&PhoneDataStateIpc>,
+        card_title: &str,
+        is_mobile: bool,
+    ) -> Option<crate::service::IpcKickClientRequest> {
+        let ct = card_title.trim();
+        if ct.is_empty() {
+            return None;
+        }
+        let phone_match = phone_state
+            .and_then(|ps| {
+                let name = ps.device_name.trim();
+                (!name.is_empty() && peer_name_matches_active(name, ct))
+                    .then(|| (Some(ps.client_id).filter(|&id| id > 0), name.to_owned()))
+            })
+            .or_else(|| {
+                phone_data_state.and_then(|pd| {
+                    let name = pd.device_name.trim();
+                    (!name.is_empty() && peer_name_matches_active(name, ct))
+                        .then(|| (Some(pd.client_id).filter(|&id| id > 0), name.to_owned()))
+                })
+            });
+
+        if let Some(matched_name) = active_names
+            .iter()
+            .find(|n| peer_name_matches_active(n, ct))
+            .map(|n| n.trim().to_owned())
+        {
+            return Some(crate::service::IpcKickClientRequest {
+                target_client_id: phone_match.as_ref().and_then(|(cid, _)| *cid),
+                target_client_name: Some(matched_name),
+            });
+        }
+
+        if is_mobile {
+            if let Some((cid, matched_name)) = phone_match {
+                return Some(crate::service::IpcKickClientRequest {
+                    target_client_id: cid,
+                    target_client_name: Some(matched_name),
+                });
+            }
+        }
+
+        None
+    }
+
+    fn resolve_card_disconnect_target(
+        ctx: &DashboardContext,
+        card_title: &str,
+        is_mobile: bool,
+    ) -> Option<crate::service::IpcKickClientRequest> {
+        let (_, active_names) = current_active_clients(ctx);
+        let st = ctx.state.borrow();
+        resolve_targeted_disconnect_for_card_names(
+            &active_names,
+            st.phone_state.as_ref(),
+            st.phone_data_state.as_ref(),
+            card_title,
+            is_mobile,
+        )
+    }
+
+    unsafe fn dispatch_targeted_disconnect(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        display_title: &str,
+        req: crate::service::IpcKickClientRequest,
+    ) {
+        let res = if let Some(ref cb) = ctx.config.on_disconnect_target {
+            cb(req)
+        } else {
+            crate::service::write_kick_client_request(&ctx.config.config_dir, &req)
+        };
+        match res {
+            Ok(()) => {
+                set_home_feedback(
+                    ctx,
+                    pick(
+                        format!("{display_title} disconnesso."),
+                        format!("{display_title} disconnected."),
+                    ),
+                    false,
+                );
+            }
+            Err(_) => {
+                let (active_count, _) = current_active_clients(ctx);
+                if active_count <= 1 {
+                    if let Some(ref cb) = ctx.config.on_disconnect_client {
+                        cb(crate::session_badge::BadgeKickMode::KickNow);
+                    }
+                    set_home_feedback(
+                        ctx,
+                        pick(
+                            format!("{display_title} disconnesso."),
+                            format!("{display_title} disconnected."),
+                        ),
+                        false,
+                    );
+                } else {
+                    set_home_feedback(
+                        ctx,
+                        pick(
+                            "Servono i permessi Amministratore per disconnettere un singolo dispositivo."
+                                .to_owned(),
+                            "Administrator permissions are required to disconnect a single device."
+                                .to_owned(),
+                        ),
+                        true,
+                    );
+                }
+            }
+        }
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+
     fn card_transfer_key_for_name(name: &str) -> String {
         format!("name:{}", name.trim().to_ascii_lowercase())
     }
@@ -4057,6 +4293,9 @@ mod platform {
                 .borrow()
                 .settings
                 .effective_device_name(&ctx.config.host_name);
+        }
+        if live.mac_address.is_none() && live.lan_ip != prev_live.lan_ip {
+            live.mac_address = discover_primary_lan_mac();
         }
 
         if live != prev_live {
@@ -10385,6 +10624,10 @@ mod platform {
                 unread_drop_count: 0,
                 qr_code: None,
                 qr_error: None,
+                last_qr_uri: None,
+                phone_link_qr_code: None,
+                phone_link_qr_error: None,
+                last_phone_link_qr_uri: None,
                 qr_feedback: String::new(),
                 qr_feedback_is_err: false,
                 active_qr_share: None,
@@ -11018,6 +11261,7 @@ mod platform {
     fn card_hit_index(hit: Option<DashboardHit>) -> Option<usize> {
         match hit {
             Some(DashboardHit::CardConnect(i))
+            | Some(DashboardHit::CardDisconnect(i))
             | Some(DashboardHit::CardWake(i))
             | Some(DashboardHit::CardMenu(i))
             | Some(DashboardHit::CardRemove(i))
@@ -11526,34 +11770,84 @@ mod platform {
         );
     }
 
-    unsafe fn refresh_share_qr_state(ctx: &DashboardContext) {
-        sync_live_status_from_sources(ctx);
-        let qr_result: Result<QrCode, String> = {
+    /// Recomputes cached `st.qr_code` (Share) and `st.phone_link_qr_code` (Phone Link
+    /// `&mode=companion`) **only** when their underlying live URI changes (0% CPU idle).
+    unsafe fn refresh_qr_codes_cached(ctx: &DashboardContext, clear_share_feedback: bool) {
+        let (base_res, companion_res) = {
             let st = ctx.state.borrow();
             let live = &st.live;
             let own_tag = live
                 .user_tag
                 .clone()
                 .or_else(|| st.settings.current_user_tag());
-            build_qr_connect_uri(live, own_tag.as_deref()).and_then(|uri| {
-                QrCode::encode(uri.as_bytes()).map_err(|_| {
-                    tr("Identità di rete non ancora pronta: riprova tra 2 secondi.").to_owned()
-                })
-            })
+            let base = build_qr_connect_uri(live, own_tag.as_deref());
+            let companion = build_phone_companion_qr_uri(live, own_tag.as_deref());
+            (base, companion)
         };
         let mut st = ctx.state.borrow_mut();
-        match qr_result {
-            Ok(qr) => {
-                st.qr_code = Some(qr);
-                st.qr_error = None;
+        match base_res {
+            Ok(uri) => {
+                if st.last_qr_uri.as_deref() != Some(uri.as_str()) || st.qr_code.is_none() {
+                    match QrCode::encode(uri.as_bytes()) {
+                        Ok(qr) => {
+                            st.qr_code = Some(qr);
+                            st.qr_error = None;
+                            st.last_qr_uri = Some(uri);
+                        }
+                        Err(_) => {
+                            st.qr_code = None;
+                            st.last_qr_uri = None;
+                            st.qr_error = Some(
+                                tr("Identità di rete non ancora pronta: riprova tra 2 secondi.")
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
             }
             Err(err_msg) => {
                 st.qr_code = None;
+                st.last_qr_uri = None;
                 st.qr_error = Some(err_msg);
             }
         }
-        st.qr_feedback.clear();
-        st.qr_feedback_is_err = false;
+        match companion_res {
+            Ok(uri) => {
+                if st.last_phone_link_qr_uri.as_deref() != Some(uri.as_str())
+                    || st.phone_link_qr_code.is_none()
+                {
+                    match QrCode::encode(uri.as_bytes()) {
+                        Ok(qr) => {
+                            st.phone_link_qr_code = Some(qr);
+                            st.phone_link_qr_error = None;
+                            st.last_phone_link_qr_uri = Some(uri);
+                        }
+                        Err(_) => {
+                            st.phone_link_qr_code = None;
+                            st.last_phone_link_qr_uri = None;
+                            st.phone_link_qr_error = Some(
+                                tr("Identità di rete non ancora pronta: riprova tra 2 secondi.")
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+            }
+            Err(err_msg) => {
+                st.phone_link_qr_code = None;
+                st.last_phone_link_qr_uri = None;
+                st.phone_link_qr_error = Some(err_msg);
+            }
+        }
+        if clear_share_feedback {
+            st.qr_feedback.clear();
+            st.qr_feedback_is_err = false;
+        }
+    }
+
+    unsafe fn refresh_share_qr_state(ctx: &DashboardContext) {
+        sync_live_status_from_sources(ctx);
+        refresh_qr_codes_cached(ctx, true);
     }
 
     unsafe fn set_active_view(hwnd: HWND, ctx: &DashboardContext, view: NavView) {
@@ -11579,6 +11873,8 @@ mod platform {
             refresh_share_qr_state(ctx);
             clamp_dashboard_scrolls(ctx);
         } else if view == NavView::Phone {
+            sync_live_status_from_sources(ctx);
+            refresh_qr_codes_cached(ctx, false);
             let (active_count, _) = current_active_clients(ctx);
             let _ = sync_phone_data_ipc(ctx, active_count, true);
             let active_name = current_active_client_name(ctx);
@@ -11702,6 +11998,7 @@ mod platform {
             .map(|g| (g.message.clone(), g.is_err))
             .unwrap_or_else(|_| (String::new(), false));
         let active_client_name = current_active_client_name(ctx);
+        let (_, active_client_names) = current_active_clients(ctx);
 
         let (
             header_update_label,
@@ -11767,6 +12064,23 @@ mod platform {
                 live.active_client_charging,
                 live.active_client_network_kind.as_deref(),
             );
+            if let Some(ref ps) = st.phone_state {
+                let ps_name = ps.device_name.trim();
+                if !ps_name.is_empty()
+                    && active_client_name
+                        .as_deref()
+                        .is_none_or(|a| !peer_name_matches_active(a, ps_name))
+                {
+                    apply_active_client_telemetry_to_cards(
+                        &mut cards,
+                        Some(ps_name),
+                        live.active_client_rtt_ms,
+                        ps.battery_pct,
+                        ps.charging,
+                        ps.network_label.as_deref(),
+                    );
+                }
+            }
             if !st.card_transfers.is_empty() {
                 for card in &mut cards {
                     let by_combo = st
@@ -12147,14 +12461,19 @@ mod platform {
             let now_secs_vm = now_unix_secs_u64();
             let phone_connected = has_active_phone_controls(&st, active_client_name.as_deref());
             let phone_device_name = if phone_connected {
-                st.phone_data_state
-                    .as_ref()
-                    .map(|d| d.device_name.clone())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| active_client_name.clone())
-                    .unwrap_or_else(|| tr("Telefono").to_owned())
+                resolve_connected_phone_device_name(
+                    st.phone_data_state.as_ref(),
+                    st.phone_state.as_ref(),
+                    active_client_name.as_deref(),
+                )
             } else {
                 tr("Telefono").to_owned()
+            };
+            let paired_phone_name = find_paired_phone_name(&st.combo_items);
+            let link_access_code = if is_valid_live_pairing_code(&live.pairing_code) {
+                qr_access_code.clone()
+            } else {
+                String::new()
             };
             let phone = if let Some(ref pd) = st.phone_data_state {
                 let photos = pd
@@ -12233,6 +12552,10 @@ mod platform {
                     connected: phone_connected,
                     device_name: phone_device_name,
                     sub_tab: st.phone_sub_tab,
+                    link_qr_code: st.phone_link_qr_code.clone(),
+                    link_qr_error: st.phone_link_qr_error.clone(),
+                    link_access_code,
+                    paired_phone_name,
                     photos,
                     photos_total_count: pd.photos_total_count,
                     photos_permission_missing: pd.photos_permission_missing,
@@ -12257,6 +12580,10 @@ mod platform {
                     connected: phone_connected,
                     device_name: phone_device_name,
                     sub_tab: st.phone_sub_tab,
+                    link_qr_code: st.phone_link_qr_code.clone(),
+                    link_qr_error: st.phone_link_qr_error.clone(),
+                    link_access_code,
+                    paired_phone_name,
                     sms_composer_text: st.phone_sms_input_text.clone(),
                     sms_composer_focused: st.phone_sms_input_focused,
                     feedback: st.phone_feedback.clone(),
@@ -12276,6 +12603,7 @@ mod platform {
                 device_name: live.device_name.clone(),
                 accepting_connections: live.host_accepting_connections,
                 active_client_name,
+                active_client_names,
                 active_session_rtt_ms: live.active_client_rtt_ms.map(u32::from),
                 active_device_battery_pct: st
                     .phone_state
@@ -14273,21 +14601,31 @@ mod platform {
                 sync_live_status_from_sources(ctx);
                 let code = {
                     let st = ctx.state.borrow();
-                    normalize_access_code(&st.live.pairing_code)
-                        .unwrap_or_else(|| st.live.pairing_code.clone())
+                    if is_valid_live_pairing_code(&st.live.pairing_code) {
+                        normalize_access_code(&st.live.pairing_code)
+                            .unwrap_or_else(|| st.live.pairing_code.clone())
+                    } else {
+                        String::new()
+                    }
                 };
                 let ok = !code.trim().is_empty() && write_sensitive_clipboard_text_safe(&code);
+                let msg = if ok {
+                    pick(
+                        format!("Codice di accesso {code} copiato!"),
+                        format!("Access code {code} copied!"),
+                    )
+                } else {
+                    tr("Codice di accesso non ancora pronto.").to_owned()
+                };
                 {
                     let mut st = ctx.state.borrow_mut();
-                    st.qr_feedback = if ok {
-                        pick(
-                            format!("Codice di accesso {code} copiato!"),
-                            format!("Access code {code} copied!"),
-                        )
+                    if st.active_view == NavView::Phone {
+                        st.phone_feedback = msg;
+                        st.phone_feedback_is_err = !ok;
                     } else {
-                        tr("Codice di accesso non ancora pronto.").to_owned()
-                    };
-                    st.qr_feedback_is_err = !ok;
+                        st.qr_feedback = msg;
+                        st.qr_feedback_is_err = !ok;
+                    }
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -14912,10 +15250,17 @@ mod platform {
                     has_active_phone_controls(&st, active_name.as_deref())
                 };
                 if !phone_connected {
+                    sync_live_status_from_sources(ctx);
+                    refresh_qr_codes_cached(ctx, false);
+                    let has_qr = ctx.state.borrow().phone_link_qr_code.is_some();
                     set_active_view_feedback(
                         ctx,
-                        tr("Nessun telefono collegato al momento.").to_owned(),
-                        true,
+                        if has_qr {
+                            tr("QR di collegamento aggiornato.").to_owned()
+                        } else {
+                            tr("Nessun telefono collegato al momento.").to_owned()
+                        },
+                        !has_qr,
                     );
                     let _ = InvalidateRect(hwnd, None, false);
                     return;
@@ -15774,6 +16119,22 @@ mod platform {
                 let target_item = ctx.state.borrow().combo_items.get(idx).cloned();
                 if let Some(item) = target_item {
                     connect_combo_entry(hwnd, ctx, item);
+                }
+            }
+            DashboardHit::CardDisconnect(idx) => {
+                let target_info = {
+                    let st = ctx.state.borrow();
+                    let (cards, _) =
+                        build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+                    cards
+                        .into_iter()
+                        .find(|c| c.index == idx)
+                        .map(|c| (c.title, c.icon == DeviceIconKind::AndroidPhone))
+                };
+                if let Some((title, is_mobile)) = target_info {
+                    if let Some(req) = resolve_card_disconnect_target(ctx, &title, is_mobile) {
+                        dispatch_targeted_disconnect(hwnd, ctx, &title, req);
+                    }
                 }
             }
             DashboardHit::CardWake(idx) => {
@@ -17181,7 +17542,7 @@ mod platform {
     unsafe fn show_card_context_menu(hwnd: HWND, ctx: &DashboardContext, idx: usize) {
         // Capture stable snapshot BEFORE TrackPopupMenu's nested message loop to eliminate TOCTOU
         // if background peer updates re-sort `st.combo_items` while the popup is open.
-        let active_name = current_active_client_name(ctx);
+        let (_, active_names) = current_active_clients(ctx);
         let entry_info = {
             let st = ctx.state.borrow();
             let (cards, _) = build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
@@ -17193,11 +17554,15 @@ mod platform {
                 _ => None,
             };
             card.zip(combo_snapshot).map(|(c, snap)| {
-                let is_connected = active_name.as_deref().is_some_and(|a| {
-                    let at = a.trim();
-                    let ct = c.title.trim();
-                    !at.is_empty() && !ct.is_empty() && at.eq_ignore_ascii_case(ct)
-                });
+                let is_mobile = c.icon == DeviceIconKind::AndroidPhone;
+                let is_connected = resolve_targeted_disconnect_for_card_names(
+                    &active_names,
+                    st.phone_state.as_ref(),
+                    st.phone_data_state.as_ref(),
+                    &c.title,
+                    is_mobile,
+                )
+                .is_some();
                 (c, snap, saved_friend, is_connected)
             })
         };
@@ -17299,15 +17664,11 @@ mod platform {
         match chosen_cmd {
             CMD_CARD_PRIMARY => {
                 if is_connected {
-                    // Re-verify live active peer before kicking so a different client cannot be kicked.
-                    let still_same_client =
-                        current_active_client_name(ctx).as_deref().is_some_and(|a| {
-                            let at = a.trim();
-                            let ct = card.title.trim();
-                            !at.is_empty() && !ct.is_empty() && at.eq_ignore_ascii_case(ct)
-                        });
-                    if still_same_client {
-                        handle_dashboard_hit(hwnd, ctx, DashboardHit::KickActiveClient);
+                    // Re-verify live active peer (supports multi-client sessions) before kicking
+                    // so only this specific card's client is disconnected and unrelated peers stay online.
+                    let is_mobile = card.icon == DeviceIconKind::AndroidPhone;
+                    if let Some(req) = resolve_card_disconnect_target(ctx, &card.title, is_mobile) {
+                        dispatch_targeted_disconnect(hwnd, ctx, &card.title, req);
                     }
                 } else {
                     connect_combo_entry(hwnd, ctx, combo_snapshot);
@@ -18334,11 +18695,20 @@ mod platform {
                             q_dirty || wp_dirty
                         };
                         if live_dirty {
-                            let dev_now = ctx.state.borrow().live.device_name.clone();
+                            let (dev_now, needs_qr_refresh) = {
+                                let st = ctx.state.borrow();
+                                (
+                                    st.live.device_name.clone(),
+                                    matches!(st.active_view, NavView::Share | NavView::Phone),
+                                )
+                            };
                             if let Ok(mut guard) = ctx.web_portal_device_name.write() {
                                 if *guard != dev_now {
                                     *guard = dev_now;
                                 }
+                            }
+                            if needs_qr_refresh {
+                                refresh_qr_codes_cached(ctx, false);
                             }
                         }
                         let tx_dirty = tick_card_transfers_and_ipc_status(ctx);
@@ -19945,10 +20315,10 @@ mod platform {
             assert!(summarize_client_failure("handshake timed out").contains("raggiungibile"));
             assert!(summarize_client_failure("connection rejected by host").contains("rifiutata"));
 
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 24, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 25, 0));
             assert!(
                 parse_velox_window_version(WINDOW_TITLE)
-                    > parse_velox_window_version("Velox v0.23.0")
+                    > parse_velox_window_version("Velox v0.24.0")
             );
 
             // Verify canonical relay token parity across --fp (mixed case), --pair velox://..., and env passphrase/hex.
@@ -20055,6 +20425,7 @@ mod platform {
                 lan_ip: "192.168.1.50".to_owned(),
                 tailscale_ip: Some("100.64.0.10".to_owned()),
                 public_endpoint: Some("203.0.113.8:47984".to_owned()),
+                mac_address: Some("AA:BB:CC:DD:EE:FF".to_owned()),
                 pairing_uri: String::new(),
                 tailscale_uri: None,
                 signaling_server: None,
@@ -20153,6 +20524,7 @@ mod platform {
                 lan_ip: "192.168.1.50".to_owned(),
                 tailscale_ip: Some("100.64.0.10".to_owned()),
                 public_endpoint: Some("203.0.113.8:47984".to_owned()),
+                mac_address: Some("AA:BB:CC:DD:EE:FF".to_owned()),
                 pairing_uri: String::new(),
                 tailscale_uri: None,
                 signaling_server: None,
@@ -20241,6 +20613,272 @@ mod platform {
             let err = super::build_qr_connect_uri(&offline_live, Some("Alice#12345"))
                 .expect_err("offline host must fail QR generation");
             assert!(err.contains("Wi-Fi"));
+        }
+
+        #[test]
+        fn phone_companion_qr_uri_appends_mode_cleanly_and_respects_capacity() {
+            let full_live = super::LiveDisplayInfo {
+                port: 47984,
+                pairing_code: "AB23-CD45".to_owned(),
+                cert_sha256: TEST_SHA.to_owned(),
+                velox_id: velox_core::friends::derive_velox_id(TEST_SHA),
+                user_tag: Some("Alice#12345".to_owned()),
+                device_name: "Alice-Desktop-PC".to_owned(),
+                host_accepting_connections: true,
+                lan_ip: "192.168.1.50".to_owned(),
+                tailscale_ip: Some("100.64.0.10".to_owned()),
+                public_endpoint: Some("203.0.113.8:47984".to_owned()),
+                mac_address: Some("AA:BB:CC:DD:EE:FF".to_owned()),
+                pairing_uri: String::new(),
+                tailscale_uri: None,
+                signaling_server: None,
+                running_as_system: false,
+                service_online: true,
+                active_client: None,
+                active_client_rtt_ms: None,
+                active_client_battery_pct: None,
+                active_client_charging: false,
+                active_client_network_kind: None,
+            };
+
+            // 1. Standard LAN/Tailscale PC prefers permanent mutual-pairing `velox://qr?...&mode=companion`
+            //    carrying the real PC `device_name` and `mac`, fits `MAX_QR_BYTE_CAPACITY`, and encodes cleanly.
+            let qr_companion =
+                super::build_phone_companion_qr_uri(&full_live, Some("Alice#12345"))
+                    .expect("companion velox://qr URI");
+            assert!(qr_companion.starts_with("velox://qr?"));
+            assert!(qr_companion.ends_with("&mode=companion"));
+            assert!(qr_companion.len() <= velox_core::qr::MAX_QR_BYTE_CAPACITY);
+            let qr = velox_core::qr::QrCode::encode(qr_companion.as_bytes())
+                .expect("encode companion velox://qr");
+            assert!(qr.version <= 16);
+            let parsed_qr = velox_core::qr::parse_velox_qr_uri(&qr_companion)
+                .expect("parse_velox_qr_uri must accept &mode=companion");
+            assert_eq!(parsed_qr.name, "Alice-Desktop-PC");
+            assert_eq!(parsed_qr.lan_ip.as_deref(), Some("192.168.1.50"));
+            assert_eq!(parsed_qr.tailscale_ip.as_deref(), Some("100.64.0.10"));
+            assert_eq!(parsed_qr.mac_address.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+            assert_eq!(parsed_qr.user_tag.as_deref(), Some("Alice#12345"));
+
+            // 2. WAN-only PC (no LAN/Tailscale, only public_endpoint + valid PIN) falls back cleanly
+            //    to `velox://pair?...&mode=companion` and parses losslessly with `parse_extended_pairing_uri`.
+            let wan_only_live = super::LiveDisplayInfo {
+                lan_ip: "127.0.0.1".to_owned(),
+                tailscale_ip: None,
+                public_endpoint: Some("203.0.113.8:47984".to_owned()),
+                mac_address: None,
+                ..full_live
+            };
+            let pair_companion =
+                super::build_phone_companion_qr_uri(&wan_only_live, Some("Alice#12345"))
+                    .expect("WAN-only companion pair QR URI");
+            assert!(pair_companion.starts_with("velox://pair?"));
+            assert!(pair_companion.ends_with("&mode=companion"));
+            assert!(pair_companion.len() <= velox_core::qr::MAX_QR_BYTE_CAPACITY);
+            let pair_qr = velox_core::qr::QrCode::encode(pair_companion.as_bytes())
+                .expect("encode WAN-only companion pair QR");
+            assert!(pair_qr.version <= 16);
+            let parsed_pair = velox_core::security::parse_extended_pairing_uri(&pair_companion)
+                .expect("parse_extended_pairing_uri must accept &mode=companion");
+            assert_eq!(parsed_pair.base.pairing_code, "AB23-CD45");
+            assert_eq!(parsed_pair.base.cert_sha256, TEST_SHA);
+            assert_eq!(
+                parsed_pair.public_endpoint.as_deref(),
+                Some("203.0.113.8:47984")
+            );
+
+            // 3. Capacity guard: when appending `&mode=companion` would exceed `MAX_QR_BYTE_CAPACITY`,
+            //    fall back to the base URI instead of failing QR encoding.
+            let near_limit = format!(
+                "velox://pair?x={}",
+                "a".repeat(velox_core::qr::MAX_QR_BYTE_CAPACITY - 18)
+            );
+            assert!(near_limit.len() + "&mode=companion".len() > velox_core::qr::MAX_QR_BYTE_CAPACITY);
+            let guarded = super::append_companion_mode_param(near_limit.clone());
+            assert_eq!(guarded, near_limit);
+            assert!(guarded.len() <= velox_core::qr::MAX_QR_BYTE_CAPACITY);
+
+            // 4. Idempotent: never duplicates `&mode=companion`.
+            assert_eq!(
+                super::append_companion_mode_param(qr_companion.clone()),
+                qr_companion
+            );
+            assert_eq!(
+                super::append_companion_mode_param(pair_companion.clone()),
+                pair_companion
+            );
+        }
+
+        #[test]
+        fn multiclient_card_disconnect_targets_only_selected_card() {
+            let active_names = vec!["Work-Laptop".to_owned(), "Pixel 9 Pro".to_owned()];
+            let phone_state = crate::service::AetherPhoneStateIpc {
+                client_id: 7,
+                device_name: "Pixel 9 Pro".to_owned(),
+                dnd_enabled: false,
+                torch_on: false,
+                ringer_mode: velox_core::protocol::AetherRingerMode::Normal,
+                media_volume_pct: 50,
+                call_state: velox_core::protocol::AetherCallState::Idle,
+                caller_label: None,
+                battery_pct: Some(80),
+                charging: false,
+                storage_used_gb: None,
+                storage_total_gb: None,
+                network_label: None,
+                updated_unix: 1_700_000_000,
+            };
+
+            // Disconnecting Phone card targets client_id=7 + "Pixel 9 Pro" (NOT Work-Laptop).
+            let phone_target = super::resolve_targeted_disconnect_for_card_names(
+                &active_names,
+                Some(&phone_state),
+                None,
+                "pixel 9 pro",
+                true,
+            )
+            .expect("phone card must resolve targeted disconnect");
+            assert_eq!(phone_target.target_client_id, Some(7));
+            assert_eq!(phone_target.target_client_name.as_deref(), Some("Pixel 9 Pro"));
+
+            // Disconnecting Laptop card targets only "Work-Laptop" (no phone client_id!).
+            let laptop_target = super::resolve_targeted_disconnect_for_card_names(
+                &active_names,
+                Some(&phone_state),
+                None,
+                "Work-Laptop",
+                false,
+            )
+            .expect("laptop card must resolve targeted disconnect");
+            assert_eq!(laptop_target.target_client_id, None);
+            assert_eq!(
+                laptop_target.target_client_name.as_deref(),
+                Some("Work-Laptop")
+            );
+
+            // Disconnected card resolves to None so nothing is kicked.
+            assert!(super::resolve_targeted_disconnect_for_card_names(
+                &active_names,
+                Some(&phone_state),
+                None,
+                "Studio-PC",
+                false,
+            )
+            .is_none());
+        }
+
+        #[test]
+        fn phone_device_name_and_paired_phone_lookup_prefer_real_phone_in_multiclient() {
+            let phone_state = crate::service::AetherPhoneStateIpc {
+                client_id: 2,
+                device_name: "Pixel 9 Pro XL".to_owned(),
+                dnd_enabled: false,
+                torch_on: false,
+                ringer_mode: velox_core::protocol::AetherRingerMode::Normal,
+                media_volume_pct: 60,
+                call_state: velox_core::protocol::AetherCallState::Idle,
+                caller_label: None,
+                battery_pct: Some(82),
+                charging: false,
+                storage_used_gb: Some(64),
+                storage_total_gb: Some(256),
+                network_label: Some("Wi-Fi".to_owned()),
+                updated_unix: 1_700_000_000,
+            };
+            let empty_data = crate::service::PhoneDataStateIpc {
+                client_id: 2,
+                device_name: "   ".to_owned(),
+                sms_threads: Vec::new(),
+                sms_permission_missing: false,
+                photos: Vec::new(),
+                photos_total_count: 0,
+                photos_permission_missing: false,
+                contacts: Vec::new(),
+                contacts_permission_missing: false,
+                last_sms_result: None,
+                last_photo_status: None,
+                last_saved_photo_path: None,
+                saved_photo_ids: Vec::new(),
+                updated_unix: 1_700_000_000,
+            };
+            let filled_data = crate::service::PhoneDataStateIpc {
+                device_name: "Pixel 9 Pro XL (Data)".to_owned(),
+                ..empty_data.clone()
+            };
+
+            // Multi-client: `active_client_name` is `"2 dispositivi"` while `phone_state` has real phone name.
+            assert_eq!(
+                super::resolve_connected_phone_device_name(
+                    Some(&empty_data),
+                    Some(&phone_state),
+                    Some("2 dispositivi"),
+                ),
+                "Pixel 9 Pro XL"
+            );
+            assert_eq!(
+                super::resolve_connected_phone_device_name(
+                    Some(&filled_data),
+                    Some(&phone_state),
+                    Some("2 dispositivi"),
+                ),
+                "Pixel 9 Pro XL (Data)"
+            );
+            assert_eq!(
+                super::resolve_connected_phone_device_name(None, None, Some("Galaxy S25")),
+                "Galaxy S25"
+            );
+            assert_eq!(
+                super::resolve_connected_phone_device_name(None, None, Some("   ")),
+                crate::i18n::tr("Telefono")
+            );
+
+            // `find_paired_phone_name` skips Windows PCs and picks the first saved Android phone.
+            let items = vec![
+                ComboEntry::RemoteFriend {
+                    entry: FriendEntry {
+                        velox_id: "VLX-1111-AAAA".to_owned(),
+                        user_tag: None,
+                        name: "Work-Laptop".to_owned(),
+                        cert_sha256: TEST_SHA.to_owned(),
+                        friend_secret: "SECRET1234567890".to_owned(),
+                        access: FriendAccess::Unattended,
+                        os: "windows".to_owned(),
+                        port: 47984,
+                        lan_ip: None,
+                        public_endpoint: None,
+                        tailscale_ip: None,
+                        signaling_server: None,
+                        mac_address: None,
+                        inbox_pubkey: None,
+                    },
+                    online: true,
+                    telemetry: Default::default(),
+                },
+                ComboEntry::RemoteFriend {
+                    entry: FriendEntry {
+                        velox_id: "VLX-2222-BBBB".to_owned(),
+                        user_tag: None,
+                        name: "Pixel 9 Pro XL".to_owned(),
+                        cert_sha256: TEST_SHA.to_owned(),
+                        friend_secret: "SECRET1234567890".to_owned(),
+                        access: FriendAccess::Unattended,
+                        os: "android".to_owned(),
+                        port: 47984,
+                        lan_ip: None,
+                        public_endpoint: None,
+                        tailscale_ip: None,
+                        signaling_server: None,
+                        mac_address: None,
+                        inbox_pubkey: None,
+                    },
+                    online: false,
+                    telemetry: Default::default(),
+                },
+            ];
+            assert_eq!(
+                super::find_paired_phone_name(&items).as_deref(),
+                Some("Pixel 9 Pro XL")
+            );
         }
 
         #[test]

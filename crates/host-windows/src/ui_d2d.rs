@@ -400,6 +400,127 @@ pub fn phone_viewport(canvas_w: f32, canvas_h: f32) -> DipRect {
     DipRect::new(sx, STAGE_CONTENT_TOP, sw, (canvas_h - STAGE_CONTENT_TOP - 20.0).max(260.0))
 }
 
+/// Non-overlapping DIP layout for the `NavView::Phone` disconnected Phone Link QR card.
+#[derive(Debug, Clone, Copy)]
+pub struct PhoneLinkEmptyLayout {
+    pub card: DipRect,
+    pub qr_box: DipRect,
+    pub qr_caption: DipRect,
+    pub title: DipRect,
+    pub paired_badge: Option<DipRect>,
+    pub guide: DipRect,
+    pub access_code_hint: Option<DipRect>,
+    pub copy_code_btn: Option<DipRect>,
+    pub share_web_btn: DipRect,
+}
+
+impl PhoneLinkEmptyLayout {
+    pub fn shift_y(&mut self, dy: f32) {
+        self.card.y += dy;
+        self.qr_box.y += dy;
+        self.qr_caption.y += dy;
+        self.title.y += dy;
+        if let Some(ref mut b) = self.paired_badge {
+            b.y += dy;
+        }
+        self.guide.y += dy;
+        if let Some(ref mut h) = self.access_code_hint {
+            h.y += dy;
+        }
+        if let Some(ref mut c) = self.copy_code_btn {
+            c.y += dy;
+        }
+        self.share_web_btn.y += dy;
+    }
+}
+
+/// Computes responsive non-overlapping DIP geometry for the `NavView::Phone` empty state card
+/// (up to `640 × 276 DIP` with `188 × 188 DIP` Companion QR on standard windows, adapting cleanly
+/// down to `DASHBOARD_MIN_W × DASHBOARD_MIN_H` with zero clipping or overlap).
+pub fn compute_phone_link_empty_layout(
+    vp: DipRect,
+    has_paired_badge: bool,
+    has_access_code: bool,
+) -> PhoneLinkEmptyLayout {
+    let card_w = vp.w.min(640.0).max(460.0_f32.min(vp.w));
+    let card_h = (vp.h - 16.0).clamp(248.0, 276.0);
+    let card_x = (vp.x + (vp.w - card_w) * 0.5).floor();
+    let card_y = (vp.y + ((vp.h - card_h) * 0.34).max(8.0)).floor();
+    let card = DipRect::new(card_x, card_y, card_w, card_h);
+
+    let pad_x = 24.0_f32;
+    let pad_y = 22.0_f32;
+    let qr_size = if card_w < 600.0 || card_h < 268.0 {
+        168.0_f32
+    } else {
+        188.0_f32
+    };
+    let qr_box = DipRect::new(
+        (card.x + pad_x).floor(),
+        (card.y + pad_y).floor(),
+        qr_size,
+        qr_size,
+    );
+    let qr_caption_y = qr_box.y + qr_box.h + 8.0;
+    let qr_caption = DipRect::new(
+        qr_box.x,
+        qr_caption_y,
+        qr_box.w,
+        (card.y + card.h - qr_caption_y - 8.0).clamp(24.0, 36.0),
+    );
+
+    let rx = qr_box.x + qr_box.w + 22.0;
+    let rw = (card.x + card.w - pad_x - rx).max(180.0);
+
+    let title = DipRect::new(rx, card.y + pad_y, rw, 26.0);
+    let mut cursor_y = title.y + title.h + 8.0;
+
+    let paired_badge = if has_paired_badge {
+        let rc = DipRect::new(rx, cursor_y, rw.min(280.0), 26.0);
+        cursor_y = rc.y + rc.h + 10.0;
+        Some(rc)
+    } else {
+        cursor_y += 2.0;
+        None
+    };
+
+    let btn_h = 36.0_f32;
+    let btn_y = (card.y + card.h - pad_y - btn_h).floor();
+    let (copy_code_btn, share_web_btn) = if has_access_code {
+        let btn_gap = 10.0_f32;
+        let share_w = ((rw - btn_gap) * 0.48).clamp(124.0, 162.0);
+        let copy_w = (rw - btn_gap - share_w).clamp(116.0, 168.0);
+        let copy_rc = DipRect::new(rx, btn_y, copy_w, btn_h);
+        let share_rc = DipRect::new(copy_rc.x + copy_rc.w + btn_gap, btn_y, share_w, btn_h);
+        (Some(copy_rc), share_rc)
+    } else {
+        let share_w = rw.min(176.0);
+        (None, DipRect::new(rx, btn_y, share_w, btn_h))
+    };
+
+    let (guide_bottom, access_code_hint) = if has_access_code {
+        let hint_h = 20.0_f32;
+        let hint_y = btn_y - 10.0 - hint_h;
+        (hint_y - 6.0, Some(DipRect::new(rx, hint_y, rw, hint_h)))
+    } else {
+        (btn_y - 12.0, None)
+    };
+    let guide_h = (guide_bottom - cursor_y).max(44.0);
+    let guide = DipRect::new(rx, cursor_y, rw, guide_h);
+
+    PhoneLinkEmptyLayout {
+        card,
+        qr_box,
+        qr_caption,
+        title,
+        paired_badge,
+        guide,
+        access_code_hint,
+        copy_code_btn,
+        share_web_btn,
+    }
+}
+
 /// Split-pane rects `(threads_pane, chat_pane)` for `NavView::Phone` -> `Messaggi`.
 pub fn phone_sms_panes(canvas_w: f32, canvas_h: f32) -> (DipRect, DipRect) {
     let vp = phone_viewport(canvas_w, canvas_h);
@@ -2082,6 +2203,7 @@ pub enum DashboardHit {
     ApprovalAcceptOnce,
     ApprovalDeny,
     CardConnect(usize),
+    CardDisconnect(usize),
     CardWake(usize),
     CardMenu(usize),
     CardRemove(usize),
@@ -2538,6 +2660,10 @@ pub struct PhoneStageVm {
     pub connected: bool,
     pub device_name: String,
     pub sub_tab: PhoneSubTab,
+    pub link_qr_code: Option<QrCode>,
+    pub link_qr_error: Option<String>,
+    pub link_access_code: String,
+    pub paired_phone_name: Option<String>,
     pub photos: Vec<PhonePhotoTileVm>,
     pub photos_total_count: u32,
     pub photos_permission_missing: bool,
@@ -2612,6 +2738,7 @@ pub struct DashboardRenderVm {
     pub device_name: String,
     pub accepting_connections: bool,
     pub active_client_name: Option<String>,
+    pub active_client_names: Vec<String>,
     pub active_session_rtt_ms: Option<u32>,
     pub active_device_battery_pct: Option<u8>,
     pub active_device_charging: bool,
@@ -4251,7 +4378,7 @@ impl D2dUiRenderer {
             }
         }
 
-        // 4. Subtle Sidebar Footer (`<PC Name> · v0.24.0`)
+        // 4. Subtle Sidebar Footer (`<PC Name> · v0.25.0`)
         let footer_txt = format!("{} · {}", vm.device_name, vm.version_tag);
         self.draw_text(
             &footer_txt,
@@ -4712,8 +4839,16 @@ impl D2dUiRenderer {
         let info_w = (file_rc.x - info_x - 12.0).max(120.0);
 
         self.draw_glow_dot(info_x + 5.0, rc.y + 30.0, 4.0, C_GREEN);
+        let hero_title: std::borrow::Cow<'_, str> = if vm.phone.connected
+            && !vm.phone.device_name.trim().is_empty()
+            && !peer_name_matches_active(active_name, &vm.phone.device_name)
+        {
+            std::borrow::Cow::Owned(format!("{active_name} · {}", vm.phone.device_name))
+        } else {
+            std::borrow::Cow::Borrowed(active_name)
+        };
         self.draw_text(
-            active_name,
+            &hero_title,
             &self.formats.tile_name,
             DipRect::new(info_x + 16.0, rc.y + 18.0, (info_w - 16.0).max(80.0), 24.0),
             t.text_primary,
@@ -5047,16 +5182,25 @@ impl D2dUiRenderer {
     ) {
         let rt = &self.rt;
         let t = &self.theme;
+        let is_mobile = card.icon == DeviceIconKind::AndroidPhone;
         let is_connected = vm
             .active_client_name
             .as_deref()
-            .is_some_and(|active| peer_name_matches_active(active, &card.title));
+            .is_some_and(|active| peer_name_matches_active(active, &card.title))
+            || vm
+                .active_client_names
+                .iter()
+                .any(|active| peer_name_matches_active(active, &card.title))
+            || (is_mobile
+                && vm.phone.connected
+                && peer_name_matches_active(&vm.phone.device_name, &card.title));
         let is_online = card.online || is_connected;
         let is_drag_target = vm.drag_hover_card_index == Some(card.index);
         let card_hov = is_drag_target
             || matches!(
                 vm.hovered,
                 Some(DashboardHit::CardConnect(i))
+                    | Some(DashboardHit::CardDisconnect(i))
                     | Some(DashboardHit::CardWake(i))
                     | Some(DashboardHit::CardMenu(i))
                     | Some(DashboardHit::CancelCardTransfer(i))
@@ -5326,10 +5470,67 @@ impl D2dUiRenderer {
                     hits.push(HitRegion { rect: clipped, hit });
                 }
             }
+        } else if is_connected && is_mobile {
+            let open_w = ((btn_w - 8.0) * 0.54).floor();
+            let disc_w = btn_w - 8.0 - open_w;
+            let open_rc = DipRect::new(btn_x, btn_y, open_w, btn_h);
+            let disc_rc = DipRect::new(btn_x + open_w + 8.0, btn_y, disc_w, btn_h);
+            let open_hit = DashboardHit::NavSelect(NavView::Phone);
+            let oh = vm.hovered == Some(open_hit);
+            let op = vm.pressed == Some(open_hit);
+            let ofill = if op {
+                t.accent_press
+            } else if oh {
+                t.accent_hover
+            } else {
+                t.accent
+            };
+            self.fill_rrect(open_rc, btn_h * 0.5, ofill);
+            if t.is_glass {
+                self.draw_top_rim(open_rc, btn_h * 0.5, 0.30);
+            }
+            self.draw_text(
+                tr("Apri Telefono"),
+                &self.formats.pill_small,
+                open_rc,
+                t.accent_ink,
+            );
+            if let Some(clipped) = intersect_rects(open_rc, clip_bounds) {
+                hits.push(HitRegion {
+                    rect: clipped,
+                    hit: open_hit,
+                });
+            }
+
+            let disc_hit = DashboardHit::CardDisconnect(card.index);
+            let dh = vm.hovered == Some(disc_hit);
+            let dp = vm.pressed == Some(disc_hit);
+            let fill = if dp {
+                C_RED_DISCONNECT_PRESS
+            } else if dh {
+                C_RED_DISCONNECT_HOVER
+            } else {
+                C_RED_DISCONNECT
+            };
+            self.fill_rrect(disc_rc, btn_h * 0.5, fill);
+            self.draw_top_rim(disc_rc, btn_h * 0.5, 0.24);
+            self.draw_text(
+                tr("Disconnetti"),
+                &self.formats.pill_small,
+                disc_rc,
+                C_WHITE,
+            );
+            if let Some(clipped) = intersect_rects(disc_rc, clip_bounds) {
+                hits.push(HitRegion {
+                    rect: clipped,
+                    hit: disc_hit,
+                });
+            }
         } else if is_connected {
             let disc_rc = DipRect::new(btn_x, btn_y, btn_w, btn_h);
-            let dh = vm.hovered == Some(DashboardHit::KickActiveClient);
-            let dp = vm.pressed == Some(DashboardHit::KickActiveClient);
+            let disc_hit = DashboardHit::CardDisconnect(card.index);
+            let dh = vm.hovered == Some(disc_hit);
+            let dp = vm.pressed == Some(disc_hit);
             let fill = if dp {
                 C_RED_DISCONNECT_PRESS
             } else if dh {
@@ -5348,8 +5549,21 @@ impl D2dUiRenderer {
             if let Some(clipped) = intersect_rects(disc_rc, clip_bounds) {
                 hits.push(HitRegion {
                     rect: clipped,
-                    hit: DashboardHit::KickActiveClient,
+                    hit: disc_hit,
                 });
+            }
+        } else if !is_online && is_mobile {
+            let link_rc = DipRect::new(btn_x, btn_y, btn_w, btn_h);
+            let hit = DashboardHit::NavSelect(NavView::Phone);
+            self.draw_glass_pill_button(
+                link_rc,
+                tr("Collega telefono"),
+                vm.hovered == Some(hit),
+                vm.pressed == Some(hit),
+                btn_h * 0.5,
+            );
+            if let Some(clipped) = intersect_rects(link_rc, clip_bounds) {
+                hits.push(HitRegion { rect: clipped, hit });
             }
         } else if !is_online && card.can_wake {
             let wake_w = ((btn_w - 8.0) * 0.54).floor();
@@ -6052,15 +6266,16 @@ impl D2dUiRenderer {
             }
             ClipboardSubTab::Notifications => {
                 if vm.bridged_notifications.is_empty() {
+                    let show_link_cta = !vm.phone.connected;
                     let card_w = vp.w.min(480.0);
-                    let card_h = 196.0;
+                    let card_h = if show_link_cta { 236.0 } else { 196.0 };
                     let card_x = vp.x + (vp.w - card_w) * 0.5;
-                    let card_y = vp.y + ((vp.h - card_h) * 0.38).max(20.0) + slide_y;
+                    let card_y = vp.y + ((vp.h - card_h) * 0.36).max(16.0) + slide_y;
                     let empty_rc = DipRect::new(card_x, card_y, card_w, card_h);
                     self.draw_stage_glass_card(empty_rc, 20.0, false);
 
                     let badge =
-                        DipRect::new(card_x + (card_w - 48.0) * 0.5, card_y + 28.0, 48.0, 48.0);
+                        DipRect::new(card_x + (card_w - 48.0) * 0.5, card_y + 24.0, 48.0, 48.0);
                     self.fill_and_stroke_rrect(badge, 24.0, t.accent_bg, t.accent_border, 1.0);
                     if t.is_glass {
                         self.draw_top_rim(badge, 24.0, 0.22);
@@ -6074,15 +6289,36 @@ impl D2dUiRenderer {
                     self.draw_text(
                         tr("Nessuna notifica dal telefono"),
                         &self.formats.hero_device_name,
-                        DipRect::new(card_x + 24.0, card_y + 92.0, card_w - 48.0, 24.0),
+                        DipRect::new(card_x + 24.0, card_y + 84.0, card_w - 48.0, 24.0),
                         t.text_primary,
                     );
                     self.draw_text(
                         tr("Collega il tuo Android e attiva il Bridge Notifiche nelle impostazioni dell'app"),
                         &self.formats.small_center_wrap,
-                        DipRect::new(card_x + 32.0, card_y + 120.0, card_w - 64.0, 48.0),
+                        DipRect::new(card_x + 32.0, card_y + 112.0, card_w - 64.0, 48.0),
                         t.text_secondary,
                     );
+
+                    if show_link_cta {
+                        let cta_w = 180.0_f32.min(card_w - 48.0);
+                        let cta_rc = DipRect::new(
+                            card_x + (card_w - cta_w) * 0.5,
+                            card_y + 176.0,
+                            cta_w,
+                            36.0,
+                        );
+                        let hit = DashboardHit::NavSelect(NavView::Phone);
+                        self.draw_accent_pill_button(
+                            cta_rc,
+                            tr("Collega telefono"),
+                            vm.hovered == Some(hit),
+                            vm.pressed == Some(hit),
+                            cta_rc.h * 0.5,
+                        );
+                        if let Some(clipped) = intersect_rects(cta_rc, vp) {
+                            hits.push(HitRegion { rect: clipped, hit });
+                        }
+                    }
                 } else {
                     let max_scroll = compute_notifications_max_scroll(
                         vm.bridged_notifications.len(),
@@ -6556,6 +6792,24 @@ impl D2dUiRenderer {
         self.fill_and_stroke_rrect(target_pill, 13.0, t.accent_bg, t.accent_border, 1.0);
         self.draw_text(tr("A: Tutti"), &self.formats.pill_small, target_pill, t.accent);
 
+        if vm.active_client_name.is_none() && !vm.drop_entries.is_empty() {
+            let link_rc = DipRect::new(
+                target_pill.x + target_pill.w + 8.0,
+                STAGE_HEADER_TOP + 5.0,
+                142.0,
+                26.0,
+            );
+            let hit = DashboardHit::NavSelect(NavView::Phone);
+            self.draw_glass_pill_button(
+                link_rc,
+                tr("Collega telefono"),
+                vm.hovered == Some(hit),
+                vm.pressed == Some(hit),
+                13.0,
+            );
+            hits.push(HitRegion { rect: link_rc, hit });
+        }
+
         self.draw_text(
             tr("Invia note, link e file istantaneamente a tutti i tuoi dispositivi connessi"),
             &self.formats.small,
@@ -6606,8 +6860,9 @@ impl D2dUiRenderer {
         // 2. Scrollable Conversation Viewport
         let vp = drop_viewport(canvas_w, canvas_h);
         if vm.drop_entries.is_empty() {
+            let show_link_cta = vm.active_client_name.is_none();
             let card_w = vp.w.min(460.0);
-            let card_h = 176.0;
+            let card_h = if show_link_cta { 224.0 } else { 176.0 };
             let empty_rc = DipRect::new(
                 vp.x + (vp.w - card_w) * 0.5,
                 vp.y + ((vp.h - card_h) * 0.36).max(12.0) + slide_y,
@@ -6615,21 +6870,41 @@ impl D2dUiRenderer {
                 card_h,
             );
             self.draw_stage_glass_card(empty_rc, 20.0, false);
-            let badge = DipRect::new(empty_rc.x + (card_w - 46.0) * 0.5, empty_rc.y + 24.0, 46.0, 46.0);
+            let badge = DipRect::new(empty_rc.x + (card_w - 46.0) * 0.5, empty_rc.y + 22.0, 46.0, 46.0);
             self.fill_and_stroke_rrect(badge, 23.0, t.accent_bg, t.accent_border, 1.0);
             self.draw_nav_drop_icon(badge.x + 23.0, badge.y + 23.0, t.accent);
             self.draw_text(
                 tr("Nessun messaggio Drop"),
                 &self.formats.hero_device_name,
-                DipRect::new(empty_rc.x + 24.0, empty_rc.y + 84.0, card_w - 48.0, 24.0),
+                DipRect::new(empty_rc.x + 24.0, empty_rc.y + 80.0, card_w - 48.0, 24.0),
                 t.text_primary,
             );
             self.draw_text(
                 tr("Scrivi un messaggio qui sotto o allega un file per condividerlo con i tuoi dispositivi"),
                 &self.formats.small_center_wrap,
-                DipRect::new(empty_rc.x + 28.0, empty_rc.y + 112.0, card_w - 56.0, 44.0),
+                DipRect::new(empty_rc.x + 28.0, empty_rc.y + 108.0, card_w - 56.0, 44.0),
                 t.text_secondary,
             );
+            if show_link_cta {
+                let cta_w = 176.0_f32.min(card_w - 48.0);
+                let cta_rc = DipRect::new(
+                    empty_rc.x + (card_w - cta_w) * 0.5,
+                    empty_rc.y + 166.0,
+                    cta_w,
+                    34.0,
+                );
+                let hit = DashboardHit::NavSelect(NavView::Phone);
+                self.draw_glass_pill_button(
+                    cta_rc,
+                    tr("Collega telefono"),
+                    vm.hovered == Some(hit),
+                    vm.pressed == Some(hit),
+                    cta_rc.h * 0.5,
+                );
+                if let Some(clipped) = intersect_rects(cta_rc, vp) {
+                    hits.push(HitRegion { rect: clipped, hit });
+                }
+            }
         } else {
             let max_scroll = compute_drop_max_scroll(vm.drop_entries.len(), canvas_w, canvas_h);
             let clamped_scroll = vm.drop_scroll_y.clamp(0.0, max_scroll);
@@ -6857,19 +7132,17 @@ impl D2dUiRenderer {
             DipRect::new(sx, STAGE_HEADER_TOP, title_w, 34.0),
             t.text_primary,
         );
-        let sub_text = if phone.connected {
-            if !phone.feedback.is_empty() {
-                phone.feedback.clone()
-            } else {
-                pick(
-                    format!("Collegato a {} · Foto, SMS e Contatti", phone.device_name),
-                    format!("Connected to {} · Photos, SMS & Contacts", phone.device_name),
-                )
-            }
+        let sub_text = if !phone.feedback.is_empty() {
+            phone.feedback.clone()
+        } else if phone.connected {
+            pick(
+                format!("Collegato a {} · Foto, SMS e Contatti", phone.device_name),
+                format!("Connected to {} · Photos, SMS & Contacts", phone.device_name),
+            )
         } else {
             tr("Connetti il tuo telefono Android per accedere a foto, SMS e contatti").to_owned()
         };
-        let sub_color = if !phone.feedback.is_empty() && phone.connected {
+        let sub_color = if !phone.feedback.is_empty() {
             if phone.feedback_is_err {
                 t.red_text
             } else {
@@ -6944,29 +7217,140 @@ impl D2dUiRenderer {
 
         let vp = phone_viewport(canvas_w, canvas_h);
         if !phone.connected {
-            let card_w = vp.w.min(480.0);
-            let card_h = 186.0;
-            let card_x = vp.x + (vp.w - card_w) * 0.5;
-            let card_y = vp.y + ((vp.h - card_h) * 0.36).max(20.0) + slide_y;
-            let empty_rc = DipRect::new(card_x, card_y, card_w, card_h);
-            self.draw_stage_glass_card(empty_rc, 20.0, false);
+            let paired_name = phone
+                .paired_phone_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let access_code = phone.link_access_code.trim();
+            let has_code = !access_code.is_empty();
+            let mut lay = compute_phone_link_empty_layout(vp, paired_name.is_some(), has_code);
+            let shifted_y = (lay.card.y + slide_y).min(vp.y + (vp.h - lay.card.h).max(0.0));
+            let dy = shifted_y - lay.card.y;
+            lay.shift_y(dy);
 
-            let badge = DipRect::new(card_x + (card_w - 48.0) * 0.5, card_y + 28.0, 48.0, 48.0);
-            self.fill_and_stroke_rrect(badge, 14.0, t.accent_bg, t.accent_border, 1.0);
-            self.draw_nav_phone_icon(badge.x + 24.0, badge.y + 24.0, t.accent);
+            self.draw_stage_glass_card(lay.card, 20.0, false);
 
+            // Left column: Live Companion QR inside a crisp white rounded box (`radius: 14px`),
+            // or a recessed themed placeholder with WCAG AA contrast while preparing/unavailable.
+            if let Some(ref qr) = phone.link_qr_code {
+                self.fill_rrect(lay.qr_box, 14.0, C_WHITE);
+                self.draw_qr_matrix(
+                    qr,
+                    lay.qr_box.x + 6.0,
+                    lay.qr_box.y + 6.0,
+                    (lay.qr_box.w - 12.0).max(64.0),
+                );
+            } else {
+                self.fill_and_stroke_rrect(lay.qr_box, 14.0, t.track_recessed, t.tile_border, 1.0);
+                let err_msg = phone
+                    .link_qr_error
+                    .as_deref()
+                    .unwrap_or_else(|| tr("Preparazione QR Code in corso..."));
+                self.draw_text(
+                    err_msg,
+                    &self.formats.small_center_wrap,
+                    DipRect::new(
+                        lay.qr_box.x + 12.0,
+                        lay.qr_box.y + (lay.qr_box.h - 64.0) * 0.5,
+                        lay.qr_box.w - 24.0,
+                        64.0,
+                    ),
+                    t.text_secondary,
+                );
+            }
             self.draw_text(
-                tr("Nessun telefono collegato"),
-                &self.formats.title_center,
-                DipRect::new(card_x + 20.0, card_y + 88.0, card_w - 40.0, 26.0),
-                t.text_primary,
-            );
-            self.draw_text(
-                tr("Collega il tuo smartphone Android con Velox per sfogliare foto, inviare SMS e avviare chiamate direttamente dal PC."),
+                tr("Inquadra con Velox Android"),
                 &self.formats.small_center_wrap,
-                DipRect::new(card_x + 24.0, card_y + 118.0, card_w - 48.0, 48.0),
+                lay.qr_caption,
                 t.text_secondary,
             );
+
+            // Right column: Title, optional paired phone emerald badge, guide text, quick code & CTA row
+            self.draw_text(
+                tr("Collega il tuo smartphone Android"),
+                &self.formats.tile_name,
+                lay.title,
+                t.text_primary,
+            );
+
+            if let (Some(name), Some(badge_slot)) = (paired_name, lay.paired_badge) {
+                let badge_txt = pick(
+                    format!("{name} già abbinato"),
+                    format!("{name} already paired"),
+                );
+                let badge_w = ((badge_txt.chars().count() as f32) * 6.8 + 30.0)
+                    .clamp(132.0, badge_slot.w);
+                let badge_rc = DipRect::new(badge_slot.x, badge_slot.y, badge_w, badge_slot.h);
+                self.fill_and_stroke_rrect(
+                    badge_rc,
+                    badge_rc.h * 0.5,
+                    t.green_bg,
+                    t.green_border,
+                    1.0,
+                );
+                self.draw_glow_dot(
+                    badge_rc.x + 12.0,
+                    badge_rc.y + badge_rc.h * 0.5,
+                    3.2,
+                    C_GREEN,
+                );
+                self.draw_text(
+                    &badge_txt,
+                    &self.formats.small,
+                    DipRect::new(
+                        badge_rc.x + 22.0,
+                        badge_rc.y,
+                        (badge_rc.w - 30.0).max(40.0),
+                        badge_rc.h,
+                    ),
+                    t.green_text,
+                );
+            }
+
+            let guide_txt = if paired_name.is_some() {
+                tr("Apri Velox su Android e tocca «Collega» sotto questo PC (background, 0% video) oppure inquadra il QR.")
+            } else {
+                tr("Apri Velox su Android, inquadra questo QR oppure tocca «Collega» sotto questo PC per restare collegato in background (0% video).")
+            };
+            self.draw_text(guide_txt, &self.formats.small_wrap, lay.guide, t.text_secondary);
+
+            if let Some(hint_rc) = lay.access_code_hint {
+                let hint_txt = pick(
+                    format!("Codice rapido: {access_code}"),
+                    format!("Quick code: {access_code}"),
+                );
+                self.draw_text(&hint_txt, &self.formats.mono_small, hint_rc, t.accent);
+            }
+
+            if let Some(copy_rc) = lay.copy_code_btn {
+                let hit = DashboardHit::QrCopyCode;
+                self.draw_accent_pill_button(
+                    copy_rc,
+                    tr("Copia codice"),
+                    vm.hovered == Some(hit),
+                    vm.pressed == Some(hit),
+                    copy_rc.h * 0.5,
+                );
+                if let Some(clipped) = intersect_rects(copy_rc, vp) {
+                    hits.push(HitRegion { rect: clipped, hit });
+                }
+            }
+
+            let share_hit = DashboardHit::NavSelect(NavView::Share);
+            self.draw_glass_pill_button(
+                lay.share_web_btn,
+                tr("Condividi & Web"),
+                vm.hovered == Some(share_hit),
+                vm.pressed == Some(share_hit),
+                lay.share_web_btn.h * 0.5,
+            );
+            if let Some(clipped) = intersect_rects(lay.share_web_btn, vp) {
+                hits.push(HitRegion {
+                    rect: clipped,
+                    hit: share_hit,
+                });
+            }
             return;
         }
 
@@ -13185,5 +13569,66 @@ mod tests {
         let expected_max = (expected_total - vp.h).max(0.0);
         let actual_max = compute_phone_sms_messages_max_scroll(n, cw, ch);
         assert!((actual_max - expected_max).abs() < 1e-4);
+    }
+
+    #[test]
+    fn phone_link_empty_card_layout_never_clips_or_overlaps_across_viewports() {
+        for (cw, ch) in [
+            (DASHBOARD_MIN_W as f32, DASHBOARD_MIN_H as f32),
+            (DASHBOARD_W as f32, DASHBOARD_H as f32),
+            (1440.0, 900.0),
+        ] {
+            let vp = phone_viewport(cw, ch);
+            for has_paired in [false, true] {
+                for has_code in [false, true] {
+                    let lay = compute_phone_link_empty_layout(vp, has_paired, has_code);
+                    assert!(lay.card.x >= vp.x && lay.card.x + lay.card.w <= vp.x + vp.w + 0.5);
+                    assert!(lay.card.y >= vp.y && lay.card.y + lay.card.h <= vp.y + vp.h + 0.5);
+                    if cw >= DASHBOARD_W as f32 {
+                        assert!((lay.qr_box.w - 188.0).abs() < 0.5);
+                        assert!((lay.card.w - 640.0).abs() < 0.5);
+                        assert!((lay.card.h - 276.0).abs() < 0.5);
+                    }
+                    let mut parts = vec![
+                        lay.qr_box,
+                        lay.qr_caption,
+                        lay.title,
+                        lay.guide,
+                        lay.share_web_btn,
+                    ];
+                    if let Some(b) = lay.paired_badge {
+                        parts.push(b);
+                    }
+                    if let Some(h) = lay.access_code_hint {
+                        parts.push(h);
+                    }
+                    if let Some(c) = lay.copy_code_btn {
+                        parts.push(c);
+                    }
+                    for i in 0..parts.len() {
+                        assert!(
+                            parts[i].x >= lay.card.x
+                                && parts[i].x + parts[i].w <= lay.card.x + lay.card.w + 0.5,
+                            "horizontal overflow at {cw}x{ch}: {:?}",
+                            parts[i]
+                        );
+                        assert!(
+                            parts[i].y >= lay.card.y
+                                && parts[i].y + parts[i].h <= lay.card.y + lay.card.h + 0.5,
+                            "vertical overflow at {cw}x{ch}: {:?}",
+                            parts[i]
+                        );
+                        for j in (i + 1)..parts.len() {
+                            assert!(
+                                intersect_rects(parts[i], parts[j]).is_none(),
+                                "phone link card overlap at {cw}x{ch}: {:?} vs {:?}",
+                                parts[i],
+                                parts[j]
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

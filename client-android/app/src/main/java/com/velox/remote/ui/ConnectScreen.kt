@@ -124,6 +124,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -136,6 +137,8 @@ import com.velox.remote.PendingWidgetActionBridge
 import com.velox.remote.widget.VeloxQuickWidgetProvider
 import com.velox.remote.bridge.ActiveClientSession
 import com.velox.remote.bridge.AetherActivityStore
+import com.velox.remote.bridge.CompanionLinkState
+import com.velox.remote.bridge.CompanionSessionManager
 import com.velox.remote.bridge.CoreDiagnostics
 import com.velox.remote.bridge.DiscoveredPeer
 import com.velox.remote.bridge.InboundFriendSecret
@@ -251,7 +254,7 @@ private sealed interface FriendCodeDecodeResult {
 private sealed interface EndpointAttemptResult {
     data object Skipped : EndpointAttemptResult
     data class Connected(val session: ActiveClientSession, val connectedHost: String) : EndpointAttemptResult
-    data class TerminalFailure(val message: String) : EndpointAttemptResult
+    data class TerminalFailure(val message: String, val rawMessage: String = "") : EndpointAttemptResult
     data class NetworkFailure(
         val rawMessage: String,
         val isSymmetricNat: Boolean = false,
@@ -311,6 +314,8 @@ private data class LoadedConnectPrefs(
     val statsHudEnabled: Boolean,
     val sharpChroma444Enabled: Boolean,
     val notificationBridgeEnabled: Boolean,
+    val companionAutoLinkEnabled: Boolean,
+    val companionAutoHostId: String?,
     val cloudSignalingEnabled: Boolean,
     val cloudSignalingUrl: String,
     val pendingCloudRequests: List<PendingCloudFriendRequest>,
@@ -319,6 +324,8 @@ private data class LoadedConnectPrefs(
 @Composable
 fun ConnectScreen(
     onSessionConnected: (ActiveClientSession) -> Unit = {},
+    onPromoteCompanionToSession: (ActiveClientSession) -> Unit = {},
+    onCompanionSessionAttached: (ActiveClientSession) -> Unit = {},
     onRegisterReconnectFactory: (((suspend () -> Result<ActiveClientSession>)?) -> Unit)? = null,
     externalErrorMessage: String? = null,
     onConsumeExternalError: () -> Unit = {},
@@ -404,6 +411,13 @@ fun ConnectScreen(
     var statsHudEnabled by rememberSaveable { mutableStateOf(false) }
     var sharpChroma444Enabled by rememberSaveable { mutableStateOf(false) }
     var notificationBridgeEnabled by rememberSaveable { mutableStateOf(false) }
+    var companionAutoLinkEnabled by rememberSaveable { mutableStateOf(true) }
+    var companionAutoHostId by rememberSaveable { mutableStateOf<String?>(null) }
+    var manualCompanionDisconnected by rememberSaveable { mutableStateOf(false) }
+    var autoCompanionTriggeredForId by remember { mutableStateOf<String?>(null) }
+    val companionState by CompanionSessionManager.state.collectAsState()
+    val liveCompanionSession = (companionState as? CompanionLinkState.Connected)?.session
+        ?.takeUnless { it.isClosed || it.disconnectReason.value != null }
     var isNotifListenerGranted by remember { mutableStateOf(false) }
     var hasPhotosPerm by remember { mutableStateOf(PhoneDataBridge.hasPhotosPermission(context)) }
     var photosPermPermanentlyDenied by rememberSaveable { mutableStateOf(false) }
@@ -413,6 +427,7 @@ fun ConnectScreen(
 
     // Connection & 1-tap pairing state
     var isConnecting by remember { mutableStateOf(false) }
+    var activeConnectJob by remember { mutableStateOf<Job?>(null) }
     var connectingDeviceKey by remember { mutableStateOf<String?>(null) }
     var wakingDeviceKey by remember { mutableStateOf<String?>(null) }
     var connectError by remember { mutableStateOf<String?>(null) }
@@ -827,6 +842,8 @@ fun ConnectScreen(
                 statsHudEnabled = VeloxPrefs.isStatsHudEnabled(context),
                 sharpChroma444Enabled = VeloxPrefs.isSharpChroma444Enabled(context),
                 notificationBridgeEnabled = VeloxPrefs.isNotificationBridgeEnabled(context),
+                companionAutoLinkEnabled = VeloxPrefs.isCompanionAutoLinkEnabled(context),
+                companionAutoHostId = VeloxPrefs.getCompanionAutoHostId(context),
                 cloudSignalingEnabled = VeloxPrefs.isCloudSignalingEnabled(context),
                 cloudSignalingUrl = VeloxPrefs.getCloudSignalingUrl(context),
                 pendingCloudRequests = VeloxPrefs.getPendingCloudFriendRequests(context),
@@ -843,6 +860,8 @@ fun ConnectScreen(
         statsHudEnabled = loaded.statsHudEnabled
         sharpChroma444Enabled = loaded.sharpChroma444Enabled
         notificationBridgeEnabled = loaded.notificationBridgeEnabled
+        companionAutoLinkEnabled = loaded.companionAutoLinkEnabled
+        companionAutoHostId = loaded.companionAutoHostId
         cloudSignalingEnabled = loaded.cloudSignalingEnabled
         cloudSignalingUrl = loaded.cloudSignalingUrl
         pendingCloudRequests = loaded.pendingCloudRequests
@@ -1479,7 +1498,9 @@ fun ConnectScreen(
         cloudPunchPinOpt: String? = null,
         fallbackAccessCodeOnNetworkFailure: String? = null,
         onFallbackAccessCode: ((String) -> Unit)? = null,
+        onInvalidPairingFallback: (() -> Unit)? = null,
         initialRemoteMode: FfiAetherRemoteInputMode = FfiAetherRemoteInputMode.FULL_STREAM,
+        companionBackgroundMode: Boolean = false,
     ) {
         if (diagState !is DiagnosticsState.Ready || isConnecting) return
         if (activeFriend == null && manualEndpoint == null && extraDirectCandidates.isEmpty()) return
@@ -1487,6 +1508,19 @@ fun ConnectScreen(
         isConnecting = true
         connectingDeviceKey = deviceKey
         connectError = null
+
+        val companionTargetId = activeFriend?.veloxId?.trim().orEmpty()
+        val companionTargetName = activeFriend?.name?.trim()?.takeIf { it.isNotEmpty() }
+            ?: extraLivePeer?.name?.trim()?.takeIf { it.isNotEmpty() }
+            ?: manualEndpoint?.first?.trim()?.takeIf { it.isNotEmpty() }
+            ?: extraDirectCandidates.firstOrNull()?.first?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "PC"
+        val companionConnectingGen = if (companionBackgroundMode) {
+            manualCompanionDisconnected = false
+            CompanionSessionManager.setConnecting(companionTargetId, companionTargetName)
+        } else {
+            -1L
+        }
 
         val clientName = deviceName.ifBlank { fallbackDeviceModelName() }
         val codecSnapshot = selectedCodec
@@ -1517,23 +1551,90 @@ fun ConnectScreen(
             cloudSignalingUrl = cloudUrlSnapshot,
             phoneCertSha256 = phoneCertSnapshot,
         )
+        val reconnectFactory: suspend () -> Result<ActiveClientSession> = {
+            reconnectFriendOrManualSession(
+                appContext = appContext,
+                spec = reconnectSpec,
+                onDiscoverLocalIps = onDiscoverLocalIps,
+            )
+        }
         val deliverConnected: (ActiveClientSession) -> Unit = { connectedSession ->
-            if (initialRemoteMode != FfiAetherRemoteInputMode.FULL_STREAM) {
-                connectedSession.setRemoteInputMode(initialRemoteMode)
+            if (companionBackgroundMode) {
+                if (manualCompanionDisconnected ||
+                    (companionConnectingGen > 0L && !CompanionSessionManager.isGenerationCurrent(companionConnectingGen))
+                ) {
+                    activeConnectJob?.cancel()
+                    scope.launch(NonCancellable + Dispatchers.IO) {
+                        connectedSession.closeSession()
+                    }
+                } else {
+                    val resolvedHostId = companionTargetId.ifBlank {
+                        val certFp = runCatching { connectedSession.welcome.peerCertSha256 }.getOrNull()
+                            ?: targetCertPin
+                        certFp?.trim()?.takeIf { it.length == 64 }?.let { fp ->
+                            runCatching { deriveVeloxId(fp) }.getOrNull()
+                        }.orEmpty()
+                    }
+                    val matchedFriendName = resolvedHostId.takeIf { it.isNotBlank() }?.let { id ->
+                        friends.firstOrNull { it.veloxId.equals(id, ignoreCase = true) }
+                            ?.name
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() && !isRawIpLiteralString(it) }
+                    }
+                    val sessionHostLabel = connectedSession.hostLabel.trim().takeIf {
+                        it.isNotEmpty() && !isRawIpLiteralString(it)
+                    }
+                    val resolvedHostName = companionTargetName.trim()
+                        .takeIf {
+                            it.isNotEmpty() &&
+                                !isRawIpLiteralString(it) &&
+                                !it.equals("PC", ignoreCase = true)
+                        }
+                        ?: matchedFriendName
+                        ?: sessionHostLabel
+                        ?: companionTargetName.trim().ifEmpty { connectedSession.hostLabel.trim().ifEmpty { "PC" } }
+                    val attached = CompanionSessionManager.attachConnectedSession(
+                        context = appContext,
+                        hostVeloxId = resolvedHostId,
+                        hostName = resolvedHostName,
+                        session = connectedSession,
+                        reconnectFactory = reconnectFactory,
+                        expectedGeneration = companionConnectingGen,
+                    )
+                    if (attached) {
+                        if (resolvedHostId.isNotBlank()) {
+                            companionAutoHostId = resolvedHostId
+                            scope.launch(Dispatchers.IO) {
+                                VeloxPrefs.setCompanionAutoHostId(appContext, resolvedHostId)
+                            }
+                        }
+                        homeNotice = trf("✓ Telefono collegato a %s in background (0%% video)", resolvedHostName)
+                        onCompanionSessionAttached(connectedSession)
+                    }
+                }
+            } else {
+                if (initialRemoteMode != FfiAetherRemoteInputMode.FULL_STREAM) {
+                    connectedSession.setRemoteInputMode(initialRemoteMode)
+                }
+                onRegisterReconnectFactory?.invoke(reconnectFactory)
+                onSessionConnected(connectedSession)
             }
-            onRegisterReconnectFactory?.invoke {
-                reconnectFriendOrManualSession(
-                    appContext = appContext,
-                    spec = reconnectSpec,
-                    onDiscoverLocalIps = onDiscoverLocalIps,
-                )
-            }
-            onSessionConnected(connectedSession)
         }
 
-        scope.launch {
+        activeConnectJob?.cancel()
+        var launchedJobRef: Job? = null
+        val launchedJob = scope.launch {
             val pendingSession = AtomicReference<ActiveClientSession?>(null)
             var triggerFallbackAccessCode: String? = null
+            var triggerInvalidPairingFallback = false
+
+            fun handleTerminalFailure(res: EndpointAttemptResult.TerminalFailure) {
+                if (onInvalidPairingFallback != null && isRevokedOrInvalidPairingError(res.rawMessage)) {
+                    triggerInvalidPairingFallback = true
+                } else {
+                    connectError = res.message
+                }
+            }
 
             suspend fun attemptRelayFallback(
                 relayCertSha: String?,
@@ -1572,7 +1673,7 @@ fun ConnectScreen(
                     } catch (e: FfiException) {
                         val raw = VeloxBridge.formatFfiError(e)
                         if (isTerminalAuthOrRejectionError(raw)) {
-                            EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                            EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw), raw)
                         } else {
                             EndpointAttemptResult.NetworkFailure(raw)
                         }
@@ -1581,7 +1682,7 @@ fun ConnectScreen(
                     } catch (e: RuntimeException) {
                         val raw = VeloxBridge.formatFfiError(e)
                         if (isTerminalAuthOrRejectionError(raw)) {
-                            EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                            EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw), raw)
                         } else {
                             EndpointAttemptResult.NetworkFailure(raw)
                         }
@@ -1636,7 +1737,7 @@ fun ConnectScreen(
                     } catch (e: FfiException) {
                         val raw = VeloxBridge.formatFfiError(e)
                         if (isTerminalAuthOrRejectionError(raw)) {
-                            EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                            EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw), raw)
                         } else {
                             EndpointAttemptResult.NetworkFailure(raw)
                         }
@@ -1645,7 +1746,7 @@ fun ConnectScreen(
                     } catch (e: RuntimeException) {
                         val raw = VeloxBridge.formatFfiError(e)
                         if (isTerminalAuthOrRejectionError(raw)) {
-                            EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                            EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw), raw)
                         } else {
                             EndpointAttemptResult.NetworkFailure(raw)
                         }
@@ -1675,7 +1776,7 @@ fun ConnectScreen(
                             }
 
                             is EndpointAttemptResult.TerminalFailure -> {
-                                connectError = res.message
+                                handleTerminalFailure(res)
                                 return@launch
                             }
 
@@ -1695,7 +1796,7 @@ fun ConnectScreen(
                             }
 
                             is EndpointAttemptResult.TerminalFailure -> {
-                                connectError = res.message
+                                handleTerminalFailure(res)
                                 return@launch
                             }
 
@@ -1722,7 +1823,7 @@ fun ConnectScreen(
                             }
 
                             is EndpointAttemptResult.TerminalFailure -> {
-                                connectError = res.message
+                                handleTerminalFailure(res)
                                 return@launch
                             }
 
@@ -1749,7 +1850,7 @@ fun ConnectScreen(
                             }
 
                             is EndpointAttemptResult.TerminalFailure -> {
-                                connectError = res.message
+                                handleTerminalFailure(res)
                                 return@launch
                             }
 
@@ -1800,7 +1901,7 @@ fun ConnectScreen(
                             } catch (e: FfiException) {
                                 val raw = VeloxBridge.formatFfiError(e)
                                 if (isTerminalAuthOrRejectionError(raw)) {
-                                    EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                                    EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw), raw)
                                 } else {
                                     EndpointAttemptResult.NetworkFailure(raw)
                                 }
@@ -1809,7 +1910,7 @@ fun ConnectScreen(
                             } catch (e: RuntimeException) {
                                 val raw = VeloxBridge.formatFfiError(e)
                                 if (isTerminalAuthOrRejectionError(raw)) {
-                                    EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                                    EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw), raw)
                                 } else {
                                     EndpointAttemptResult.NetworkFailure(raw)
                                 }
@@ -1823,7 +1924,7 @@ fun ConnectScreen(
                             }
 
                             is EndpointAttemptResult.TerminalFailure -> {
-                                connectError = signalingResult.message
+                                handleTerminalFailure(signalingResult)
                                 return@launch
                             }
 
@@ -1844,7 +1945,7 @@ fun ConnectScreen(
                             }
 
                             is EndpointAttemptResult.TerminalFailure -> {
-                                connectError = res.message
+                                handleTerminalFailure(res)
                                 return@launch
                             }
 
@@ -1928,7 +2029,7 @@ fun ConnectScreen(
                             } catch (e: FfiException) {
                                 val raw = VeloxBridge.formatFfiError(e)
                                 if (isTerminalAuthOrRejectionError(raw)) {
-                                    EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                                    EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw), raw)
                                 } else {
                                     EndpointAttemptResult.NetworkFailure(raw, isSymmetricNat = isSymNat)
                                 }
@@ -1937,7 +2038,7 @@ fun ConnectScreen(
                             } catch (e: RuntimeException) {
                                 val raw = VeloxBridge.formatFfiError(e)
                                 if (isTerminalAuthOrRejectionError(raw)) {
-                                    EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw))
+                                    EndpointAttemptResult.TerminalFailure(friendlyConnectError(raw), raw)
                                 } else {
                                     EndpointAttemptResult.NetworkFailure(raw, isSymmetricNat = isSymNat)
                                 }
@@ -1957,7 +2058,7 @@ fun ConnectScreen(
                             }
 
                             is EndpointAttemptResult.TerminalFailure -> {
-                                connectError = cloudPunchResult.message
+                                handleTerminalFailure(cloudPunchResult)
                                 return@launch
                             }
 
@@ -1981,7 +2082,7 @@ fun ConnectScreen(
                             }
 
                             is EndpointAttemptResult.TerminalFailure -> {
-                                connectError = relayRes.message
+                                handleTerminalFailure(relayRes)
                                 return@launch
                             }
 
@@ -2067,13 +2168,23 @@ fun ConnectScreen(
                 }
                 throw e
             } finally {
+                if (activeConnectJob === launchedJobRef) {
+                    activeConnectJob = null
+                }
+                CompanionSessionManager.clearConnectingIfGeneration(companionConnectingGen)
                 isConnecting = false
                 connectingDeviceKey = null
             }
             val fallbackToRun = triggerFallbackAccessCode
-            if (fallbackToRun != null && onFallbackAccessCode != null) {
+            if (triggerInvalidPairingFallback && onInvalidPairingFallback != null) {
+                onInvalidPairingFallback()
+            } else if (fallbackToRun != null && onFallbackAccessCode != null) {
                 onFallbackAccessCode(fallbackToRun)
             }
+        }
+        launchedJobRef = launchedJob
+        if (launchedJob.isActive) {
+            activeConnectJob = launchedJob
         }
     }
 
@@ -2091,6 +2202,7 @@ fun ConnectScreen(
         fallbackUserTag: String?,
         fallbackMacAddress: String? = null,
         initialRemoteMode: FfiAetherRemoteInputMode = FfiAetherRemoteInputMode.FULL_STREAM,
+        companionBackgroundMode: Boolean = false,
     ) {
         if (diagState !is DiagnosticsState.Ready || isConnecting || pendingPairing != null) return
         val distinctEndpoints = endpoints
@@ -2204,14 +2316,18 @@ fun ConnectScreen(
                             ?: globalSignalingSnapshot.takeIf { it.isNotBlank() },
                         macAddress = resolvedMac,
                     )
-                    val inboundGrant = InboundFriendSecret(
-                        veloxId = enrichedFriend.veloxId,
-                        userTag = enrichedFriend.userTag,
-                        name = enrichedFriend.name,
-                        secret = proposedSecret,
-                        access = "ask_approval",
-                    )
                     val updatedList = withContext(Dispatchers.IO) {
+                        val existingInboundAccess = VeloxPrefs.getInboundFriendSecrets(appCtx)
+                            .firstOrNull { it.veloxId.equals(enrichedFriend.veloxId, ignoreCase = true) }
+                            ?.access
+                            ?: "ask_approval"
+                        val inboundGrant = InboundFriendSecret(
+                            veloxId = enrichedFriend.veloxId,
+                            userTag = enrichedFriend.userTag,
+                            name = enrichedFriend.name,
+                            secret = proposedSecret,
+                            access = existingInboundAccess,
+                        )
                         val saved = VeloxPrefs.saveFriend(appCtx, enrichedFriend)
                         VeloxPrefs.saveInboundFriendSecret(appCtx, inboundGrant)
                         VeloxScreenHostService.syncInboundFriendGrants(appCtx)
@@ -2232,6 +2348,7 @@ fun ConnectScreen(
                         deviceKey = "friend:${persisted.veloxId}",
                         preferredHost = connectedIp,
                         initialRemoteMode = initialRemoteMode,
+                        companionBackgroundMode = companionBackgroundMode,
                     )
                 } else {
                     pendingPairing = null
@@ -2256,6 +2373,7 @@ fun ConnectScreen(
     fun connectWithAccessCode(
         rawCode: String,
         expectedCertSha256: String? = null,
+        companionBackgroundMode: Boolean = false,
     ) {
         val normalized = parseAccessCodeSafe(rawCode) ?: run {
             connectError = tr("Codice di accesso non valido (usa 8 caratteri, es. ABCD-1234).")
@@ -2266,6 +2384,15 @@ fun ConnectScreen(
         isConnecting = true
         connectingDeviceKey = "code:$normalized"
         connectError = null
+
+        val companionConnectingGen = if (companionBackgroundMode) {
+            manualCompanionDisconnected = false
+            CompanionSessionManager.setConnecting("", normalized)
+        } else {
+            -1L
+        }
+        var resolvedCompanionVeloxId = ""
+        var resolvedCompanionHostName = ""
 
         val clientName = deviceName.ifBlank { fallbackDeviceModelName() }
         val codecSnapshot = selectedCodec
@@ -2283,18 +2410,73 @@ fun ConnectScreen(
             relayServer = relayServerSnapshot,
             cloudSignalingUrl = cloudUrlSnapshot,
         )
+        val accessCodeReconnectFactory: suspend () -> Result<ActiveClientSession> = {
+            reconnectAccessCodeSession(
+                appContext = appContext,
+                spec = accessCodeSpec,
+                onDiscoverLocalIps = onDiscoverLocalIps,
+            )
+        }
         val deliverAccessCodeConnected: (ActiveClientSession) -> Unit = { connectedSession ->
-            onRegisterReconnectFactory?.invoke {
-                reconnectAccessCodeSession(
-                    appContext = appContext,
-                    spec = accessCodeSpec,
-                    onDiscoverLocalIps = onDiscoverLocalIps,
-                )
+            if (companionBackgroundMode) {
+                if (manualCompanionDisconnected ||
+                    (companionConnectingGen > 0L && !CompanionSessionManager.isGenerationCurrent(companionConnectingGen))
+                ) {
+                    activeConnectJob?.cancel()
+                    scope.launch(NonCancellable + Dispatchers.IO) {
+                        connectedSession.closeSession()
+                    }
+                } else {
+                    val hostId = resolvedCompanionVeloxId.ifBlank {
+                        val certFp = runCatching { connectedSession.welcome.peerCertSha256 }.getOrNull()
+                            ?: expectedCertSha256
+                        certFp?.trim()?.takeIf { it.length == 64 }?.let { fp ->
+                            runCatching { deriveVeloxId(fp) }.getOrNull()
+                        }.orEmpty()
+                    }
+                    val matchedFriendName = hostId.takeIf { it.isNotBlank() }?.let { id ->
+                        friends.firstOrNull { it.veloxId.equals(id, ignoreCase = true) }
+                            ?.name
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() && !isRawIpLiteralString(it) }
+                    }
+                    val sessionHostLabel = connectedSession.hostLabel.trim().takeIf {
+                        it.isNotEmpty() && !isRawIpLiteralString(it)
+                    }
+                    val hostLabel = resolvedCompanionHostName.trim()
+                        .takeIf { it.isNotEmpty() && !isRawIpLiteralString(it) }
+                        ?: matchedFriendName
+                        ?: sessionHostLabel
+                        ?: resolvedCompanionHostName.trim()
+                            .ifEmpty { connectedSession.hostLabel.trim().ifEmpty { normalized } }
+                    val attached = CompanionSessionManager.attachConnectedSession(
+                        context = appContext,
+                        hostVeloxId = hostId,
+                        hostName = hostLabel,
+                        session = connectedSession,
+                        reconnectFactory = accessCodeReconnectFactory,
+                        expectedGeneration = companionConnectingGen,
+                    )
+                    if (attached) {
+                        if (hostId.isNotBlank()) {
+                            companionAutoHostId = hostId
+                            scope.launch(Dispatchers.IO) {
+                                VeloxPrefs.setCompanionAutoHostId(appContext, hostId)
+                            }
+                        }
+                        homeNotice = trf("✓ Telefono collegato a %s in background (0%% video)", hostLabel)
+                        onCompanionSessionAttached(connectedSession)
+                    }
+                }
+            } else {
+                onRegisterReconnectFactory?.invoke(accessCodeReconnectFactory)
+                onSessionConnected(connectedSession)
             }
-            onSessionConnected(connectedSession)
         }
 
-        scope.launch {
+        activeConnectJob?.cancel()
+        var launchedJobRef: Job? = null
+        val launchedJob = scope.launch {
             val pendingSession = AtomicReference<ActiveClientSession?>(null)
             try {
                 if (!cloudEnabledSnapshot) {
@@ -2306,6 +2488,8 @@ fun ConnectScreen(
                     connectError = trf("Codice %s non trovato o scaduto. Controlla il codice sull'altro dispositivo.", normalized)
                     return@launch
                 }
+                resolvedCompanionVeloxId = resolved.veloxId.trim()
+                resolvedCompanionHostName = resolved.hostName.trim()
                 val pinnedCert = expectedCertSha256?.trim()?.takeIf { it.isNotEmpty() }
                 if (pinnedCert != null && !resolved.certSha256.trim().equals(pinnedCert, ignoreCase = true)) {
                     connectError = tr("Il certificato del PC non corrisponde al QR Code scansionato.")
@@ -2591,9 +2775,17 @@ fun ConnectScreen(
                 }
                 throw e
             } finally {
+                if (activeConnectJob === launchedJobRef) {
+                    activeConnectJob = null
+                }
+                CompanionSessionManager.clearConnectingIfGeneration(companionConnectingGen)
                 isConnecting = false
                 connectingDeviceKey = null
             }
+        }
+        launchedJobRef = launchedJob
+        if (launchedJob.isActive) {
+            activeConnectJob = launchedJob
         }
     }
 
@@ -3117,6 +3309,7 @@ fun ConnectScreen(
     fun handlePeerConnectTap(
         peer: DiscoveredPeer,
         initialRemoteMode: FfiAetherRemoteInputMode = FfiAetherRemoteInputMode.FULL_STREAM,
+        companionBackgroundMode: Boolean = false,
     ) {
         if (diagState !is DiagnosticsState.Ready || isConnecting || pendingPairing != null) return
         val endpoints = buildList {
@@ -3136,6 +3329,7 @@ fun ConnectScreen(
             fallbackUserTag = peer.userTag,
             fallbackMacAddress = peer.macAddress,
             initialRemoteMode = initialRemoteMode,
+            companionBackgroundMode = companionBackgroundMode,
         )
     }
 
@@ -3151,6 +3345,9 @@ fun ConnectScreen(
             return
         }
         connectError = null
+        val isCompanionQr = runCatching {
+            trimmed.toUri().getQueryParameter("mode").equals("companion", ignoreCase = true)
+        }.getOrDefault(false)
 
         when {
             trimmed.startsWith(QR_URI_PREFIX, ignoreCase = true) -> {
@@ -3186,14 +3383,80 @@ fun ConnectScreen(
                         return@launch
                     }
 
+                    val cleanTargetId = target.veloxId.trim().takeIf { it.isNotEmpty() }
+                    val cleanCert = target.certSha256.trim().takeIf { it.length == 64 }
+                    val cleanMac = VeloxPrefs.normalizeMacAddress(target.macAddress)
+                    val existingSaved = cleanTargetId?.let { vid ->
+                        friends.firstOrNull { it.veloxId.equals(vid, ignoreCase = true) }
+                    }
+                    val savedCert = existingSaved?.certSha256?.trim()?.takeIf { it.length == 64 }
+                    val certMatches = cleanCert == null || savedCert == null || cleanCert.equals(savedCert, ignoreCase = true)
+
+                    if (existingSaved != null && existingSaved.friendSecret.isNotBlank() && certMatches) {
+                        val mergedName = target.name.trim()
+                            .takeIf { it.isNotEmpty() && !isRawIpLiteralString(it) }
+                            ?: existingSaved.name
+                        val merged = existingSaved.copy(
+                            name = mergedName,
+                            port = port,
+                            lanIp = lan ?: existingSaved.lanIp,
+                            tailscaleIp = ts ?: existingSaved.tailscaleIp,
+                            userTag = target.userTag ?: existingSaved.userTag,
+                            macAddress = cleanMac ?: existingSaved.macAddress,
+                        )
+                        if (merged != existingSaved) {
+                            val savedList = withContext(Dispatchers.IO) {
+                                VeloxPrefs.saveFriend(context, merged)
+                            }
+                            friends = savedList
+                        }
+                        val alreadyLinkedId = CompanionSessionManager.connectedHostVeloxId()
+                        if (alreadyLinkedId != null && alreadyLinkedId.equals(merged.veloxId, ignoreCase = true)) {
+                            if (isCompanionQr) {
+                                homeNotice = trf("✓ %s già collegato in background (0%% video)", merged.name)
+                                return@launch
+                            }
+                            val promoted = CompanionSessionManager.promoteToInteractive(
+                                FfiAetherRemoteInputMode.FULL_STREAM,
+                            )
+                            if (promoted != null) {
+                                onPromoteCompanionToSession(promoted)
+                                return@launch
+                            }
+                        }
+                        launchConnection(
+                            activeFriend = merged,
+                            manualEndpoint = null,
+                            targetCertPin = cleanCert ?: savedCert,
+                            explicitPin = merged.friendSecret,
+                            deviceKey = "friend:${merged.veloxId}",
+                            extraDirectCandidates = orderedEndpoints,
+                            companionBackgroundMode = isCompanionQr,
+                            onInvalidPairingFallback = {
+                                startZeroFrictionPairAndConnect(
+                                    targetDisplayName = merged.name,
+                                    endpoints = orderedEndpoints,
+                                    expectedCertSha256 = cleanCert ?: savedCert,
+                                    fallbackLanIp = lan,
+                                    fallbackTailscaleIp = ts,
+                                    fallbackUserTag = target.userTag ?: merged.userTag,
+                                    fallbackMacAddress = cleanMac ?: merged.macAddress,
+                                    companionBackgroundMode = isCompanionQr,
+                                )
+                            },
+                        )
+                        return@launch
+                    }
+
                     startZeroFrictionPairAndConnect(
                         targetDisplayName = target.name,
                         endpoints = orderedEndpoints,
-                        expectedCertSha256 = target.certSha256.trim().takeIf { it.length == 64 },
+                        expectedCertSha256 = cleanCert,
                         fallbackLanIp = lan,
                         fallbackTailscaleIp = ts,
                         fallbackUserTag = target.userTag,
-                        fallbackMacAddress = VeloxPrefs.normalizeMacAddress(target.macAddress),
+                        fallbackMacAddress = cleanMac,
+                        companionBackgroundMode = isCompanionQr,
                     )
                 }
             }
@@ -3279,45 +3542,84 @@ fun ConnectScreen(
                         addCandidate(cleanPub)
                         addCandidate(rawHost)
 
+                        val existingSaved = cleanVeloxId?.let { vid ->
+                            friends.firstOrNull { it.veloxId.equals(vid, ignoreCase = true) }
+                        }
                         val primaryEp = orderedCandidates.firstOrNull() ?: (rawHost to basePort)
                         hostInput = primaryEp.first
                         portText = primaryEp.second.toString()
-                        certPin = cleanCert
-                        pinInput = cleanCode
-                        val targetLabel = cleanTag ?: rawHost.ifEmpty { cleanVeloxId ?: "PC" }
+                        certPin = existingSaved?.certSha256?.trim()?.takeIf { it.isNotEmpty() } ?: cleanCert
+                        pinInput = existingSaved?.friendSecret?.trim()?.takeIf { it.isNotEmpty() } ?: cleanCode
+                        val targetLabel = existingSaved?.name?.trim()
+                            ?.takeIf { it.isNotEmpty() && !isRawIpLiteralString(it) }
+                            ?: cleanTag
+                            ?: rawHost.takeIf { it.isNotEmpty() && !isRawIpLiteralString(it) }
+                            ?: cleanVeloxId
+                            ?: "PC"
                         homeNotice = trf("Connessione diretta a %s...", targetLabel)
                         val fallbackAccessCode = parseAccessCodeSafe(cleanCode)
 
                         if (cleanVeloxId != null) {
-                            val ephemeralTarget = SavedFriend(
-                                veloxId = cleanVeloxId,
-                                name = targetLabel,
-                                certSha256 = cleanCert.orEmpty(),
-                                friendSecret = cleanCode,
-                                access = "ask_approval",
-                                os = "windows",
-                                port = basePort,
-                                lanIp = cleanLan,
-                                publicEndpoint = cleanPub,
-                                tailscaleIp = cleanTs,
-                                signalingServer = null,
-                                userTag = cleanTag,
-                                macAddress = cleanMac,
-                            )
+                            val resolvedTarget = if (existingSaved != null) {
+                                val merged = existingSaved.copy(
+                                    lanIp = cleanLan ?: existingSaved.lanIp,
+                                    tailscaleIp = cleanTs ?: existingSaved.tailscaleIp,
+                                    publicEndpoint = cleanPub ?: existingSaved.publicEndpoint,
+                                    macAddress = cleanMac ?: existingSaved.macAddress,
+                                    userTag = cleanTag ?: existingSaved.userTag,
+                                )
+                                if (merged != existingSaved) {
+                                    val savedList = withContext(Dispatchers.IO) {
+                                        VeloxPrefs.saveFriend(context, merged)
+                                    }
+                                    friends = savedList
+                                }
+                                merged
+                            } else {
+                                SavedFriend(
+                                    veloxId = cleanVeloxId,
+                                    name = targetLabel,
+                                    certSha256 = cleanCert.orEmpty(),
+                                    friendSecret = cleanCode,
+                                    access = "ask_approval",
+                                    os = "windows",
+                                    port = basePort,
+                                    lanIp = cleanLan,
+                                    publicEndpoint = cleanPub,
+                                    tailscaleIp = cleanTs,
+                                    signalingServer = null,
+                                    userTag = cleanTag,
+                                    macAddress = cleanMac,
+                                )
+                            }
+                            val effectiveCertPin = existingSaved?.certSha256?.trim()?.takeIf { it.isNotEmpty() }
+                                ?: cleanCert
+                            val effectivePin = existingSaved?.friendSecret?.trim()?.takeIf { it.isNotEmpty() }
+                                ?: cleanCode
+                            val effectiveCloudPunchPin = if (existingSaved != null &&
+                                existingSaved.friendSecret.isNotBlank()
+                            ) {
+                                null
+                            } else {
+                                cleanCode
+                            }
                             launchConnection(
-                                activeFriend = ephemeralTarget,
+                                activeFriend = resolvedTarget,
                                 manualEndpoint = null,
-                                targetCertPin = cleanCert,
-                                explicitPin = cleanCode,
+                                targetCertPin = effectiveCertPin,
+                                explicitPin = effectivePin,
+                                deviceKey = if (existingSaved != null) "friend:${resolvedTarget.veloxId}" else null,
                                 extraDirectCandidates = orderedCandidates,
-                                cloudPunchPinOpt = cleanCode,
+                                cloudPunchPinOpt = effectiveCloudPunchPin,
                                 fallbackAccessCodeOnNetworkFailure = fallbackAccessCode,
                                 onFallbackAccessCode = { code ->
                                     connectWithAccessCode(
                                         rawCode = code,
-                                        expectedCertSha256 = cleanCert,
+                                        expectedCertSha256 = effectiveCertPin,
+                                        companionBackgroundMode = isCompanionQr,
                                     )
                                 },
+                                companionBackgroundMode = isCompanionQr,
                             )
                         } else {
                             launchConnection(
@@ -3331,8 +3633,10 @@ fun ConnectScreen(
                                     connectWithAccessCode(
                                         rawCode = code,
                                         expectedCertSha256 = cleanCert,
+                                        companionBackgroundMode = isCompanionQr,
                                     )
                                 },
+                                companionBackgroundMode = isCompanionQr,
                             )
                         }
                     } else {
@@ -3356,8 +3660,10 @@ fun ConnectScreen(
                                         connectWithAccessCode(
                                             rawCode = code,
                                             expectedCertSha256 = cleanCert,
+                                            companionBackgroundMode = isCompanionQr,
                                         )
                                     },
+                                    companionBackgroundMode = isCompanionQr,
                                 )
                             }
 
@@ -3446,6 +3752,19 @@ fun ConnectScreen(
 
         when (widgetAction) {
             VeloxQuickWidgetProvider.WIDGET_ACTION_CONNECT -> {
+                val linkedId = CompanionSessionManager.connectedHostVeloxId()
+                if (targetFriend != null &&
+                    linkedId != null &&
+                    linkedId.equals(targetFriend.veloxId, ignoreCase = true)
+                ) {
+                    val promoted = CompanionSessionManager.promoteToInteractive(
+                        FfiAetherRemoteInputMode.FULL_STREAM,
+                    )
+                    if (promoted != null) {
+                        onPromoteCompanionToSession(promoted)
+                        return@LaunchedEffect
+                    }
+                }
                 if (targetFriend != null) {
                     launchConnection(
                         activeFriend = targetFriend,
@@ -3473,6 +3792,19 @@ fun ConnectScreen(
             }
 
             VeloxQuickWidgetProvider.WIDGET_ACTION_CONTROLLER -> {
+                val linkedId = CompanionSessionManager.connectedHostVeloxId()
+                if (targetFriend != null &&
+                    linkedId != null &&
+                    linkedId.equals(targetFriend.veloxId, ignoreCase = true)
+                ) {
+                    val promoted = CompanionSessionManager.promoteToInteractive(
+                        FfiAetherRemoteInputMode.TOUCHPAD_ONLY,
+                    )
+                    if (promoted != null) {
+                        onPromoteCompanionToSession(promoted)
+                        return@LaunchedEffect
+                    }
+                }
                 if (targetFriend != null) {
                     launchConnection(
                         activeFriend = targetFriend,
@@ -4210,6 +4542,47 @@ fun ConnectScreen(
         searchingTagInFlight == null &&
         addingCloudPeerId == null
     val parsedManualEndpoint = remember(hostInput, portText) { extractHostAndPort(hostInput, portText) }
+
+    // Auto-link in background Companion mode (0% video) once per launch when the remembered PC is online.
+    LaunchedEffect(
+        diagState,
+        prefsLoaded,
+        companionAutoLinkEnabled,
+        companionAutoHostId,
+        savedDevices,
+        companionState,
+        canInitiateAction,
+        manualCompanionDisconnected,
+    ) {
+        if (!prefsLoaded ||
+            !companionAutoLinkEnabled ||
+            manualCompanionDisconnected ||
+            !canInitiateAction ||
+            companionState !is CompanionLinkState.Disconnected
+        ) {
+            return@LaunchedEffect
+        }
+        val targetId = companionAutoHostId?.trim()?.takeIf { it.isNotEmpty() } ?: return@LaunchedEffect
+        if (autoCompanionTriggeredForId?.equals(targetId, ignoreCase = true) == true) {
+            return@LaunchedEffect
+        }
+        val match = savedDevices.firstOrNull { item ->
+            item.friend.veloxId.equals(targetId, ignoreCase = true) &&
+                item.isOnline &&
+                !isMobileOs(item.friend.os)
+        } ?: return@LaunchedEffect
+        autoCompanionTriggeredForId = targetId
+        val livePeer = peers.firstOrNull { peerMatchesFriend(it, match.friend) }
+        launchConnection(
+            activeFriend = match.friend,
+            manualEndpoint = null,
+            targetCertPin = match.friend.certSha256,
+            explicitPin = match.friend.friendSecret,
+            deviceKey = "friend:${match.friend.veloxId}",
+            extraLivePeer = livePeer,
+            companionBackgroundMode = true,
+        )
+    }
     val homeScrollState = rememberScrollState()
     val activeShareUri = remember(hostActive, localIps, phoneHostState.pairingCode, phoneHostState.localPort) {
         if (!hostActive) null else localIps.firstOrNull()?.let { VeloxScreenHostService.buildPairingUri(it) }
@@ -4361,6 +4734,45 @@ fun ConnectScreen(
                                 isError = shown.second,
                                 onDismiss = {
                                     if (shown.second) updateErrorText = null else updateStatusText = null
+                                },
+                            )
+                        }
+                    }
+
+                    // Active background Phone Link / Companion banner (0% video, survives screen lock)
+                    AnimatedVisibility(
+                        visible = companionState !is CompanionLinkState.Disconnected,
+                        enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.96f),
+                        exit = fadeOut(tween(130)) + scaleOut(tween(130), targetScale = 0.96f),
+                    ) {
+                        val shownCompanion = companionState
+                        if (shownCompanion !is CompanionLinkState.Disconnected) {
+                            CompanionStatusCard(
+                                state = shownCompanion,
+                                onOpenScreen = {
+                                    val promoted = CompanionSessionManager.promoteToInteractive(
+                                        FfiAetherRemoteInputMode.FULL_STREAM,
+                                    )
+                                    if (promoted != null) {
+                                        onPromoteCompanionToSession(promoted)
+                                    }
+                                },
+                                onOpenController = {
+                                    val promoted = CompanionSessionManager.promoteToInteractive(
+                                        FfiAetherRemoteInputMode.TOUCHPAD_ONLY,
+                                    )
+                                    if (promoted != null) {
+                                        onPromoteCompanionToSession(promoted)
+                                    }
+                                },
+                                onOpenDrop = {
+                                    dropActivityTab = DropActivityTab.DROP
+                                },
+                                onDisconnect = {
+                                    manualCompanionDisconnected = true
+                                    activeConnectJob?.cancel()
+                                    CompanionSessionManager.disconnect(context)
+                                    homeNotice = tr("Telefono scollegato dal PC")
                                 },
                             )
                         }
@@ -4527,18 +4939,34 @@ fun ConnectScreen(
                                             livePeer?.lanIp?.let { isPrivateLanIp(it) } == true -> "LAN"
                                             else -> null
                                         }
+                                        val isCompanionLinkedThis = (companionState as? CompanionLinkState.Connected)
+                                            ?.let { c ->
+                                                !c.session.isClosed &&
+                                                    c.session.disconnectReason.value == null &&
+                                                    c.hostVeloxId.equals(item.friend.veloxId, ignoreCase = true)
+                                            } == true
                                         DeviceHomeCard(
                                             name = item.displayName,
                                             isMobile = isMobileDevice,
-                                            isOnline = item.isOnline,
+                                            isOnline = item.isOnline || isCompanionLinkedThis,
                                             rttMs = livePeer?.rttMs,
                                             networkBadge = netBadge,
                                             batteryPct = livePeer?.batteryPct,
                                             charging = livePeer?.charging == true,
                                             isConnectingThis = isConnecting && connectingDeviceKey == itemKey,
                                             isWakingThis = wakingDeviceKey == itemKey,
+                                            isCompanionLinkedThis = isCompanionLinkedThis,
                                             connectEnabled = canInitiateAction,
                                             onConnectClick = {
+                                                if (isCompanionLinkedThis) {
+                                                    val promoted = CompanionSessionManager.promoteToInteractive(
+                                                        FfiAetherRemoteInputMode.FULL_STREAM,
+                                                    )
+                                                    if (promoted != null) {
+                                                        onPromoteCompanionToSession(promoted)
+                                                        return@DeviceHomeCard
+                                                    }
+                                                }
                                                 launchConnection(
                                                     activeFriend = item.friend,
                                                     manualEndpoint = null,
@@ -4548,8 +4976,38 @@ fun ConnectScreen(
                                                     extraLivePeer = livePeer,
                                                 )
                                             },
-                                            onControllerClick = if (item.isOnline && !isMobileDevice) {
+                                            onCompanionClick = if ((item.isOnline || isCompanionLinkedThis) && !isMobileDevice) {
                                                 {
+                                                    if (isCompanionLinkedThis) {
+                                                        manualCompanionDisconnected = true
+                                                        CompanionSessionManager.disconnect(context)
+                                                        homeNotice = tr("Telefono scollegato dal PC")
+                                                    } else {
+                                                        launchConnection(
+                                                            activeFriend = item.friend,
+                                                            manualEndpoint = null,
+                                                            targetCertPin = item.friend.certSha256,
+                                                            explicitPin = item.friend.friendSecret,
+                                                            deviceKey = itemKey,
+                                                            extraLivePeer = livePeer,
+                                                            companionBackgroundMode = true,
+                                                        )
+                                                    }
+                                                }
+                                            } else {
+                                                null
+                                            },
+                                            onControllerClick = if ((item.isOnline || isCompanionLinkedThis) && !isMobileDevice) {
+                                                {
+                                                    if (isCompanionLinkedThis) {
+                                                        val promoted = CompanionSessionManager.promoteToInteractive(
+                                                            FfiAetherRemoteInputMode.TOUCHPAD_ONLY,
+                                                        )
+                                                        if (promoted != null) {
+                                                            onPromoteCompanionToSession(promoted)
+                                                            return@DeviceHomeCard
+                                                        }
+                                                    }
                                                     launchConnection(
                                                         activeFriend = item.friend,
                                                         manualEndpoint = null,
@@ -4563,7 +5021,7 @@ fun ConnectScreen(
                                             } else {
                                                 null
                                             },
-                                            onWakeClick = if (canWakeOffline) {
+                                            onWakeClick = if (canWakeOffline && !isCompanionLinkedThis) {
                                                 { triggerWakeOnLan(item.friend) }
                                             } else {
                                                 null
@@ -4595,19 +5053,63 @@ fun ConnectScreen(
                                                 peer.lanIp?.let { isPrivateLanIp(it) } == true -> "LAN"
                                                 else -> null
                                             }
+                                            val isPeerCompanionLinked = (companionState as? CompanionLinkState.Connected)
+                                                ?.let { c ->
+                                                    !c.session.isClosed &&
+                                                        c.session.disconnectReason.value == null &&
+                                                        !peer.veloxId.isNullOrBlank() &&
+                                                        c.hostVeloxId.equals(peer.veloxId, ignoreCase = true)
+                                                } == true
                                             DeviceHomeCard(
                                                 name = peer.name,
                                                 isMobile = isPeerMobile,
-                                                isOnline = isPeerOnline,
+                                                isOnline = isPeerOnline || isPeerCompanionLinked,
                                                 rttMs = peer.rttMs,
                                                 networkBadge = peerNetBadge,
                                                 batteryPct = peer.batteryPct,
                                                 charging = peer.charging,
                                                 isConnectingThis = isConnecting && connectingDeviceKey == peerKey,
+                                                isCompanionLinkedThis = isPeerCompanionLinked,
                                                 connectEnabled = canInitiateAction,
-                                                onConnectClick = { handlePeerConnectTap(peer) },
-                                                onControllerClick = if (isPeerOnline && !isPeerMobile) {
+                                                onConnectClick = {
+                                                    if (isPeerCompanionLinked) {
+                                                        val promoted = CompanionSessionManager.promoteToInteractive(
+                                                            FfiAetherRemoteInputMode.FULL_STREAM,
+                                                        )
+                                                        if (promoted != null) {
+                                                            onPromoteCompanionToSession(promoted)
+                                                            return@DeviceHomeCard
+                                                        }
+                                                    }
+                                                    handlePeerConnectTap(peer)
+                                                },
+                                                onCompanionClick = if ((isPeerOnline || isPeerCompanionLinked) && !isPeerMobile) {
                                                     {
+                                                        if (isPeerCompanionLinked) {
+                                                            manualCompanionDisconnected = true
+                                                            CompanionSessionManager.disconnect(context)
+                                                            homeNotice = tr("Telefono scollegato dal PC")
+                                                        } else {
+                                                            handlePeerConnectTap(
+                                                                peer = peer,
+                                                                companionBackgroundMode = true,
+                                                            )
+                                                        }
+                                                    }
+                                                } else {
+                                                    null
+                                                },
+                                                onControllerClick = if ((isPeerOnline || isPeerCompanionLinked) && !isPeerMobile) {
+                                                    {
+                                                        if (isPeerCompanionLinked) {
+                                                            val promoted = CompanionSessionManager.promoteToInteractive(
+                                                                FfiAetherRemoteInputMode.TOUCHPAD_ONLY,
+                                                            )
+                                                            if (promoted != null) {
+                                                                onPromoteCompanionToSession(promoted)
+                                                                return@DeviceHomeCard
+                                                            }
+                                                        }
                                                         handlePeerConnectTap(
                                                             peer = peer,
                                                             initialRemoteMode = FfiAetherRemoteInputMode.TOUCHPAD_ONLY,
@@ -4668,6 +5170,18 @@ fun ConnectScreen(
                     VeloxScreenHostService.stopHost(context)
                 },
                 onOpenAccessibility = openAccessibility,
+                companionAutoLinkEnabled = companionAutoLinkEnabled,
+                onToggleCompanionAutoLink = { enabled ->
+                    companionAutoLinkEnabled = enabled
+                    if (enabled) {
+                        manualCompanionDisconnected = false
+                        autoCompanionTriggeredForId = null
+                    }
+                    scope.launch(Dispatchers.IO) {
+                        val appCtx = context.applicationContext ?: context
+                        VeloxPrefs.setCompanionAutoLinkEnabled(appCtx, enabled)
+                    }
+                },
                 notificationBridgeEnabled = notificationBridgeEnabled,
                 isNotifListenerGranted = isNotifListenerGranted,
                 onToggleNotificationBridge = { enabled ->
@@ -4900,7 +5414,7 @@ fun ConnectScreen(
     if (homeDropActivityTab != null) {
         DropAndActivitySheet(
             initialTab = homeDropActivityTab,
-            activeSession = null,
+            activeSession = liveCompanionSession,
             onDismiss = { dropActivityTab = null },
         )
     }
@@ -6586,6 +7100,8 @@ private fun DeviceHomeCard(
     networkBadge: String? = null,
     batteryPct: Int? = null,
     charging: Boolean = false,
+    isCompanionLinkedThis: Boolean = false,
+    onCompanionClick: (() -> Unit)? = null,
     onControllerClick: (() -> Unit)? = null,
     isWakingThis: Boolean = false,
     onWakeClick: (() -> Unit)? = null,
@@ -6769,47 +7285,106 @@ private fun DeviceHomeCard(
                 }
             }
 
-            // Element 4: Primary Aether Sky pill CTA (+ compact glass-blue Controller pill on Online PC cards)
+            // Element 4: Primary Aether Sky pill CTA (+ Companion Phone Link & Controller pills on Online PC cards)
             when {
-                isOnline && !isMobile && onControllerClick != null -> {
-                    Row(
+                isOnline && !isMobile && (onCompanionClick != null || onControllerClick != null) -> {
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         VeloxGradientCtaButton(
-                            label = if (isConnectingThis) tr("Connessione in corso...") else tr("Connetti"),
+                            label = when {
+                                isConnectingThis -> tr("Connessione in corso...")
+                                isCompanionLinkedThis -> tr("Schermo PC")
+                                else -> tr("Connetti")
+                            },
                             loading = isConnectingThis,
                             enabled = connectEnabled && !isConnectingThis,
                             onClick = onConnectClick,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.fillMaxWidth(),
                         )
-                        val controllerDesc = tr("Modalità Controller (senza video)")
-                        OutlinedButton(
-                            onClick = onControllerClick,
-                            enabled = connectEnabled && !isConnectingThis,
-                            modifier = Modifier
-                                .heightIn(min = 50.dp)
-                                .semantics { contentDescription = controllerDesc },
-                            shape = AetherPillShape,
-                            border = BorderStroke(1.dp, AetherActivePillBorder),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = AetherActivePillFill,
-                                contentColor = VeloxColors.CyanOnContainer,
-                                disabledContainerColor = VeloxColors.GlassBase.copy(alpha = 0.45f),
-                                disabledContentColor = VeloxColors.TextMuted,
-                            ),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = tr("Controller"),
-                                maxLines = 1,
-                                softWrap = false,
-                                style = MaterialTheme.typography.labelLarge.copy(
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                ),
-                            )
+                            if (onCompanionClick != null) {
+                                val companionDesc = if (isCompanionLinkedThis) {
+                                    tr("Collegato in background (0% video) — tocca per scollegare")
+                                } else {
+                                    tr("Collega telefono in background (0% video)")
+                                }
+                                OutlinedButton(
+                                    onClick = onCompanionClick,
+                                    enabled = connectEnabled && !isConnectingThis,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 44.dp)
+                                        .semantics { contentDescription = companionDesc },
+                                    shape = AetherPillShape,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isCompanionLinkedThis) VeloxColors.EmeraldBorder else AetherActivePillBorder,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = if (isCompanionLinkedThis) {
+                                            VeloxColors.EmeraldContainer.copy(alpha = 0.85f)
+                                        } else {
+                                            AetherActivePillFill
+                                        },
+                                        contentColor = if (isCompanionLinkedThis) {
+                                            VeloxColors.Emerald
+                                        } else {
+                                            VeloxColors.CyanOnContainer
+                                        },
+                                        disabledContainerColor = VeloxColors.GlassBase.copy(alpha = 0.45f),
+                                        disabledContentColor = VeloxColors.TextMuted,
+                                    ),
+                                ) {
+                                    Text(
+                                        text = if (isCompanionLinkedThis) tr("Collegato ✓") else tr("Collega"),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                    )
+                                }
+                            }
+                            if (onControllerClick != null) {
+                                val controllerDesc = tr("Modalità Controller (senza video)")
+                                OutlinedButton(
+                                    onClick = onControllerClick,
+                                    enabled = connectEnabled && !isConnectingThis,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 44.dp)
+                                        .semantics { contentDescription = controllerDesc },
+                                    shape = AetherPillShape,
+                                    border = BorderStroke(1.dp, GlassCardBorderBrush),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = VeloxColors.GlassBase.copy(alpha = 0.72f),
+                                        contentColor = VeloxColors.TextPrimary,
+                                        disabledContainerColor = VeloxColors.GlassBase.copy(alpha = 0.45f),
+                                        disabledContentColor = VeloxColors.TextMuted,
+                                    ),
+                                ) {
+                                    Text(
+                                        text = tr("Controller"),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -6957,6 +7532,221 @@ private fun DeviceHomeCard(
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompanionStatusCard(
+    state: CompanionLinkState,
+    onOpenScreen: () -> Unit,
+    onOpenController: () -> Unit,
+    onOpenDrop: () -> Unit,
+    onDisconnect: () -> Unit,
+) {
+    val isConnected = state is CompanionLinkState.Connected
+    val isReconnecting = state is CompanionLinkState.Reconnecting
+    val hostName = when (state) {
+        is CompanionLinkState.Connected -> state.hostName
+        is CompanionLinkState.Connecting -> state.hostName
+        is CompanionLinkState.Reconnecting -> state.hostName
+        CompanionLinkState.Disconnected -> ""
+    }.ifBlank { "PC" }
+
+    val borderColor = when {
+        isConnected -> VeloxColors.EmeraldBorder
+        isReconnecting -> VeloxColors.AmberBorder
+        else -> AetherActivePillBorder
+    }
+    val accentColor = when {
+        isConnected -> VeloxColors.Emerald
+        isReconnecting -> VeloxColors.Amber
+        else -> VeloxColors.Cyan
+    }
+    val titleText = when (state) {
+        is CompanionLinkState.Connected -> trf("Collegato a %s", hostName)
+        is CompanionLinkState.Connecting -> trf("Collegamento a %s…", hostName)
+        is CompanionLinkState.Reconnecting -> trf("Riconnessione a %s…", hostName)
+        CompanionLinkState.Disconnected -> ""
+    }
+    val subtitleText = when (state) {
+        is CompanionLinkState.Connected ->
+            tr("Companion attivo (0% video) · Foto, SMS, Notifiche, Drop")
+        is CompanionLinkState.Connecting ->
+            tr("Companion in avvio (0% video)")
+        is CompanionLinkState.Reconnecting -> trf(
+            "Tentativo %d/%d · In attesa della rete",
+            state.attempt,
+            CompanionSessionManager.MAX_RECONNECT_ATTEMPTS,
+        )
+        CompanionLinkState.Disconnected -> ""
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = AetherCardShape,
+        color = VeloxColors.GlassBase.copy(alpha = 0.86f),
+        border = BorderStroke(1.25.dp, borderColor),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(FluentGlassFillBrush)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (isConnected) {
+                    StatusDot(isOnline = true)
+                } else {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = accentColor,
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = titleText,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = VeloxColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = subtitleText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = accentColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (isConnected) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    VeloxGradientCtaButton(
+                        label = tr("Schermo PC"),
+                        loading = false,
+                        enabled = true,
+                        onClick = onOpenScreen,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        onClick = onOpenController,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 50.dp),
+                        shape = AetherPillShape,
+                        border = BorderStroke(1.dp, AetherActivePillBorder),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = AetherActivePillFill,
+                            contentColor = VeloxColors.CyanOnContainer,
+                        ),
+                    ) {
+                        Text(
+                            text = tr("Controller"),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onOpenDrop,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 42.dp),
+                        shape = AetherPillShape,
+                        border = BorderStroke(1.dp, GlassCardBorderBrush),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = VeloxColors.GlassBase.copy(alpha = 0.72f),
+                            contentColor = VeloxColors.TextPrimary,
+                        ),
+                    ) {
+                        Text(
+                            text = tr("Drop"),
+                            maxLines = 1,
+                            softWrap = false,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onDisconnect,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 42.dp),
+                        shape = AetherPillShape,
+                        border = BorderStroke(1.dp, VeloxColors.RoseBorder),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = VeloxColors.RoseContainer.copy(alpha = 0.70f),
+                            contentColor = VeloxColors.Rose,
+                        ),
+                    ) {
+                        Text(
+                            text = tr("Disconnetti"),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                        )
+                    }
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onDisconnect,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 42.dp),
+                    shape = AetherPillShape,
+                    border = BorderStroke(1.dp, VeloxColors.RoseBorder),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = VeloxColors.RoseContainer.copy(alpha = 0.70f),
+                        contentColor = VeloxColors.Rose,
+                    ),
+                ) {
+                    Text(
+                        text = tr("Disconnetti"),
+                        maxLines = 1,
+                        softWrap = false,
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                    )
                 }
             }
         }
@@ -7555,6 +8345,8 @@ private fun SettingsOverlayScreen(
     onStartShare: () -> Unit,
     onStopShare: () -> Unit,
     onOpenAccessibility: () -> Unit,
+    companionAutoLinkEnabled: Boolean,
+    onToggleCompanionAutoLink: (Boolean) -> Unit,
     notificationBridgeEnabled: Boolean,
     isNotifListenerGranted: Boolean,
     onToggleNotificationBridge: (Boolean) -> Unit,
@@ -8108,6 +8900,54 @@ private fun SettingsOverlayScreen(
                         if (shareError != null) {
                             Text(text = shareError, style = MaterialTheme.typography.bodySmall, color = VeloxColors.Rose)
                         }
+                    }
+
+                    // 2a-bis. Auto-collega al PC (Companion in background, 0% video)
+                    SettingsCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = tr("Collega automaticamente al PC (Companion)"),
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = VeloxColors.TextPrimary,
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    StatusDot(isOnline = companionAutoLinkEnabled)
+                                    Text(
+                                        text = if (companionAutoLinkEnabled) tr("Attivo") else tr("Disattivo"),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (companionAutoLinkEnabled) VeloxColors.Emerald else VeloxColors.TextMuted,
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Switch(
+                                checked = companionAutoLinkEnabled,
+                                onCheckedChange = onToggleCompanionAutoLink,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = VeloxColors.CyanDeep,
+                                    checkedTrackColor = VeloxColors.Cyan,
+                                    uncheckedThumbColor = VeloxColors.TextSecondary,
+                                    uncheckedTrackColor = VeloxColors.SlateContainer,
+                                    uncheckedBorderColor = VeloxColors.SlateBorder,
+                                ),
+                            )
+                        }
+                        Text(
+                            text = tr("Collega il telefono in background (0% video, 0% GPU) all'ultimo PC associato quando è online, per Foto, SMS, Notifiche, Drop e Quick Actions."),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VeloxColors.TextSecondary,
+                        )
                     }
 
                     // 2b. Bridge Notifiche verso PC (opt-in privacy-first)
@@ -11343,6 +12183,25 @@ private fun isRawIpv4String(text: String): Boolean {
     return parts.all { p ->
         p.isNotEmpty() && p.length <= 3 && p.all { it in '0'..'9' } && (p.toIntOrNull() ?: -1) in 0..255
     }
+}
+
+private fun isRawIpLiteralString(text: String): Boolean {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return false
+    if (isRawIpv4String(trimmed)) return true
+    val beforePort = trimmed.substringBeforeLast(':')
+    if (beforePort.length < trimmed.length && isRawIpv4String(beforePort)) return true
+    if (trimmed.startsWith("[")) return true
+    if (trimmed.count { it == ':' } >= 2) return true
+    return false
+}
+
+private fun isRevokedOrInvalidPairingError(raw: String): Boolean {
+    val lower = raw.lowercase(Locale.US)
+    if ("certificate" in lower || "fingerprint" in lower || "host paused" in lower || "host shutdown" in lower) {
+        return false
+    }
+    return "invalid pairing" in lower || "invalid pin" in lower || "unauthorized" in lower
 }
 
 private fun isPrivateLanIp(ip: String): Boolean {

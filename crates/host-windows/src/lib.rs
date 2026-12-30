@@ -2528,6 +2528,53 @@ fn has_full_control_client(clients: &[ConnectedClientInfo]) -> bool {
         .any(|c| c.access_level == AccessLevel::FullControl)
 }
 
+fn client_name_matches_target(client_name: &str, target_name: &str) -> bool {
+    let a = client_name.trim();
+    let b = target_name.trim();
+    !a.is_empty() && !b.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
+/// Selects only the connected `client_id`s matching a targeted disconnect request so
+/// disconnecting one card in a multi-client session leaves all other connected clients untouched.
+fn select_matching_client_ids(
+    clients: &[ConnectedClientInfo],
+    req: &service::IpcKickClientRequest,
+) -> Vec<u64> {
+    if let Some(cid) = req.target_client_id.filter(|&id| id > 0) {
+        if clients.iter().any(|c| c.client_id == cid) {
+            return vec![cid];
+        }
+    }
+    let Some(target_name) = req
+        .target_client_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+    clients
+        .iter()
+        .filter(|c| client_name_matches_target(&c.client_name, target_name))
+        .map(|c| c.client_id)
+        .collect()
+}
+
+async fn kick_matching_connected_clients(
+    server: &QuicHostServer,
+    req: &service::IpcKickClientRequest,
+) -> usize {
+    let clients = server.connected_clients_info().await;
+    let target_ids = select_matching_client_ids(&clients, req);
+    let mut kicked = 0usize;
+    for cid in target_ids {
+        if server.kick_client(cid).await {
+            kicked += 1;
+        }
+    }
+    kicked
+}
+
 /// Classifies a peer's origin respecting the `is_relayed` trust boundary.
 ///
 /// SECURITY: Relayed peers connect to the host through a local loopback UDP bridge (`127.0.0.1`),
@@ -8420,6 +8467,22 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             });
         });
 
+        let server_for_target_disconnect = Arc::clone(&server);
+        let rt_for_target_disconnect = tokio::runtime::Handle::current();
+        let on_disconnect_target: crate::tray::DisconnectTargetCallback = Arc::new(move |req| {
+            let srv = Arc::clone(&server_for_target_disconnect);
+            rt_for_target_disconnect.spawn(async move {
+                let kicked = kick_matching_connected_clients(&srv, &req).await;
+                tracing::info!(
+                    target_client_id = ?req.target_client_id,
+                    target_client_name = ?req.target_client_name,
+                    kicked,
+                    "handled targeted per-client disconnect request"
+                );
+            });
+            Ok(())
+        });
+
         let server_for_accepting = Arc::clone(&server);
         let accepting_flag_for_cb = Arc::clone(&host_accepting_connections);
         let dirty_for_accepting = Arc::clone(&live_status_dirty);
@@ -8464,6 +8527,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                 on_access_key_saved: Some(on_access_key_saved),
                 on_signaling_saved: Some(on_signaling_saved),
                 on_disconnect_client: Some(on_disconnect_client),
+                on_disconnect_target: Some(on_disconnect_target),
                 on_accepting_connections_changed: Some(on_accepting_connections_changed),
                 shutdown: Arc::clone(&shutdown),
             })
@@ -9116,6 +9180,21 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             }
                         }
 
+                        if service::poll_kick_client_req_event() || periodic_ipc {
+                            if let Some(req) = service::take_kick_client_request(&id_dir) {
+                                let srv = Arc::clone(&server);
+                                tokio::spawn(async move {
+                                    let kicked = kick_matching_connected_clients(&srv, &req).await;
+                                    tracing::info!(
+                                        target_client_id = ?req.target_client_id,
+                                        target_client_name = ?req.target_client_name,
+                                        kicked,
+                                        "kicked targeted client per Dashboard IPC request"
+                                    );
+                                });
+                            }
+                        }
+
                         if service::poll_phone_action_event() || periodic_ipc {
                             if let Some(req) = service::take_phone_action_request(&id_dir) {
                                 let ts = if req.timestamp_unix == 0 {
@@ -9570,6 +9649,11 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                         // so a flooded `event_tx` channel can NEVER self-deadlock `--system-host`.
                         let kick_block = service::poll_kick_and_block_active_client();
                         let kick_only = service::poll_kick_active_client();
+                        if !client_active.load(Ordering::Relaxed)
+                            && service::poll_kick_client_req_event()
+                        {
+                            let _ = service::take_kick_client_request(&id_dir);
+                        }
                         if kick_block {
                             // Failsafe: immediately disable Privacy Curtain, gamepads & mic on kick.
                             privacy_curtain = None;
@@ -12301,6 +12385,20 @@ fn run_companion_dashboard(starts_minimized: bool, explicit_gui: bool) -> ExitCo
         .unwrap_or_else(|| effective_settings.effective_device_name(&host_name));
     let active_device_name = Arc::new(RwLock::new(initial_device_name));
 
+    let kick_ipc_dir = config_dir.clone();
+    let on_disconnect_target: crate::tray::DisconnectTargetCallback =
+        Arc::new(move |req| service::write_kick_client_request(&kick_ipc_dir, &req));
+    let on_disconnect_client: crate::tray::DisconnectClientCallback = Arc::new(|mode| {
+        match mode {
+            session_badge::BadgeKickMode::KickNow => {
+                let _ = service::signal_kick_active_client();
+            }
+            session_badge::BadgeKickMode::KickAndBlock5m => {
+                let _ = service::signal_kick_and_block_active_client();
+            }
+        }
+    });
+
     let Some(tray_handle) = start_tray(TrayConfig {
         host_name,
         active_device_name,
@@ -12327,16 +12425,8 @@ fn run_companion_dashboard(starts_minimized: bool, explicit_gui: bool) -> ExitCo
         network_snapshot,
         on_access_key_saved: Some(on_access_key_saved),
         on_signaling_saved: Some(on_signaling_saved),
-        on_disconnect_client: Some(Arc::new(|mode| {
-            match mode {
-                session_badge::BadgeKickMode::KickNow => {
-                    let _ = service::signal_kick_active_client();
-                }
-                session_badge::BadgeKickMode::KickAndBlock5m => {
-                    let _ = service::signal_kick_and_block_active_client();
-                }
-            }
-        })),
+        on_disconnect_client: Some(on_disconnect_client),
+        on_disconnect_target: Some(on_disconnect_target),
         on_accepting_connections_changed: None,
         shutdown,
     }) else {
@@ -13458,6 +13548,62 @@ mod tests {
         assert_eq!(s_from_tick.rtt_ms, Some(28));
         assert_eq!(s_from_tick.network_kind.as_deref(), Some("5G"));
         assert!(active_client_telemetry_changed(&s1, &s_from_tick));
+    }
+
+    #[test]
+    fn select_matching_client_ids_kicks_only_targeted_client_in_multiclient() {
+        let laptop = ConnectedClientInfo {
+            client_id: 1,
+            client_name: "Work-Laptop".to_owned(),
+            peer_addr: SocketAddr::from(([192, 168, 1, 20], 50001)),
+            platform: PlatformKind::Windows,
+            access_level: AccessLevel::FullControl,
+            is_relayed: false,
+        };
+        let phone = ConnectedClientInfo {
+            client_id: 2,
+            client_name: "Pixel 9 Pro".to_owned(),
+            peer_addr: SocketAddr::from(([192, 168, 1, 21], 50002)),
+            platform: PlatformKind::Android,
+            access_level: AccessLevel::FullControl,
+            is_relayed: false,
+        };
+        let clients = vec![laptop, phone];
+
+        // 1. Kicking Phone by explicit client_id + name kicks ONLY client_id=2 (Laptop untouched).
+        let phone_req = service::IpcKickClientRequest {
+            target_client_id: Some(2),
+            target_client_name: Some("Pixel 9 Pro".to_owned()),
+        };
+        assert_eq!(select_matching_client_ids(&clients, &phone_req), vec![2]);
+
+        // 2. Kicking Laptop by case-insensitive name kicks ONLY client_id=1 (Phone untouched).
+        let laptop_req = service::IpcKickClientRequest {
+            target_client_id: None,
+            target_client_name: Some("  work-laptop ".to_owned()),
+        };
+        assert_eq!(select_matching_client_ids(&clients, &laptop_req), vec![1]);
+
+        // 3. Stale client_id falls back cleanly to exact case-insensitive name match.
+        let stale_id_req = service::IpcKickClientRequest {
+            target_client_id: Some(99),
+            target_client_name: Some("pixel 9 pro".to_owned()),
+        };
+        assert_eq!(select_matching_client_ids(&clients, &stale_id_req), vec![2]);
+
+        // 4. Unknown / already-disconnected device kicks 0 clients (never falls back to kick-all!).
+        let unknown_req = service::IpcKickClientRequest {
+            target_client_id: Some(99),
+            target_client_name: Some("Old-Tablet".to_owned()),
+        };
+        assert!(select_matching_client_ids(&clients, &unknown_req).is_empty());
+
+        // 5. Substring name must NOT match another peer.
+        let partial_req = service::IpcKickClientRequest {
+            target_client_id: None,
+            target_client_name: Some("Laptop".to_owned()),
+        };
+        assert!(select_matching_client_ids(&clients, &partial_req).is_empty());
     }
 
     #[test]

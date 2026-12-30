@@ -67,6 +67,9 @@ import androidx.core.content.IntentCompat
 import androidx.core.net.toUri
 import com.velox.remote.bridge.ActiveClientSession
 import com.velox.remote.bridge.ClipboardHistoryStore
+import com.velox.remote.bridge.CompanionDemoteResult
+import com.velox.remote.bridge.CompanionLinkState
+import com.velox.remote.bridge.CompanionSessionManager
 import com.velox.remote.bridge.VeloxPrefs
 import com.velox.remote.ffi.FfiAetherRemoteCaptureMode
 import com.velox.remote.ffi.FfiAetherRemoteInputMode
@@ -205,6 +208,7 @@ object PendingShareBridge {
 class MainActivity : ComponentActivity() {
 
     private var activeSession by mutableStateOf<ActiveClientSession?>(null)
+    private var activeSessionFromCompanion by mutableStateOf(false)
     private var lastReconnectFactory: (suspend () -> Result<ActiveClientSession>)? = null
     private var pendingHomeMessage by mutableStateOf<String?>(null)
     private var pendingQuickClipboardSend: Boolean = false
@@ -229,7 +233,7 @@ class MainActivity : ComponentActivity() {
             restoreAutoPipIfActive()
             return@registerForActivityResult
         }
-        val live = (activeSession ?: retainedSession)
+        val live = (activeSession ?: retainedSession ?: CompanionSessionManager.currentSession())
             ?.takeIf { !it.isClosed && it.disconnectReason.value == null && it.sessionId == cap.sessionId }
         restoreAutoPipIfActive(live ?: activeSession ?: retainedSession)
         if (captured && cap.outputFile.isFile && cap.outputFile.length() > 0L && live != null) {
@@ -253,7 +257,7 @@ class MainActivity : ComponentActivity() {
             restoreAutoPipIfActive()
             return@registerForActivityResult
         }
-        val live = (activeSession ?: retainedSession)
+        val live = (activeSession ?: retainedSession ?: CompanionSessionManager.currentSession())
             ?.takeIf { !it.isClosed && it.disconnectReason.value == null && it.sessionId == pending.sessionId }
         if (live == null) {
             restoreAutoPipIfActive()
@@ -281,6 +285,7 @@ class MainActivity : ComponentActivity() {
             retainedSession = null
             lastReconnectFactory = retainedReconnectFactory
             retainedReconnectFactory = null
+            activeSessionFromCompanion = CompanionSessionManager.isOwnedSession(activeSession)
         }
         activeSession?.let {
             it.initializeContext(applicationContext)
@@ -345,12 +350,15 @@ class MainActivity : ComponentActivity() {
                 val pendingFriendReq by AndroidFriendInbox.pendingFriendRequest.collectAsState()
                 val pendingConnApproval by VeloxScreenHostService.pendingConnectionApproval.collectAsState()
                 val pendingRemoteCapture by PendingRemoteCaptureBridge.pendingRequest.collectAsState()
+                val companionState by CompanionSessionManager.state.collectAsState()
+                val companionSession = (companionState as? CompanionLinkState.Connected)?.session
+                    ?.takeUnless { it.isClosed || it.disconnectReason.value != null }
 
-                LaunchedEffect(pendingRemoteCapture, currentSession) {
+                LaunchedEffect(pendingRemoteCapture, currentSession, companionSession) {
                     if (pendingRemoteCapture == null) return@LaunchedEffect
                     val req = PendingRemoteCaptureBridge.consumePendingRequest() ?: return@LaunchedEffect
-                    val live = currentSession
-                        ?.takeIf { !it.isClosed && it.disconnectReason.value == null && it.sessionId == req.sessionId }
+                    val live = listOfNotNull(currentSession, companionSession)
+                        .firstOrNull { !it.isClosed && it.disconnectReason.value == null && it.sessionId == req.sessionId }
                         ?: return@LaunchedEffect
                     handleRemoteCaptureRequest(req, live)
                 }
@@ -366,29 +374,106 @@ class MainActivity : ComponentActivity() {
                     LaunchedEffect(Unit) {
                         updatePipParams(autoEnter = false, videoSize = 16 to 9)
                     }
-                    ConnectScreen(
-                        onSessionConnected = { newSession ->
-                            pendingHomeMessage = null
-                            newSession.initializeContext(applicationContext)
-                            val previous = activeSession
-                            if (previous != null && previous !== newSession) {
-                                activeSession = null
-                                closeSessionAsync(previous, clearTileAndHistory = false)
+                    val companionIncomingRezume = companionSession?.incomingRezume?.collectAsState()?.value
+                    var lastCompanionRezume by remember { mutableStateOf<FfiAetherRezumeHandoff?>(null) }
+                    if (companionIncomingRezume != null) {
+                        lastCompanionRezume = companionIncomingRezume
+                    }
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        ConnectScreen(
+                            onSessionConnected = { newSession ->
+                                pendingHomeMessage = null
+                                newSession.initializeContext(applicationContext)
+                                if (!CompanionSessionManager.isOwnedSession(newSession) &&
+                                    CompanionSessionManager.state.value !is CompanionLinkState.Disconnected
+                                ) {
+                                    CompanionSessionManager.disconnect(applicationContext)
+                                }
+                                val previous = activeSession
+                                if (previous != null && previous !== newSession) {
+                                    activeSession = null
+                                    closeSessionAsync(previous, clearTileAndHistory = false)
+                                }
+                                activeSessionFromCompanion = false
+                                activeSession = newSession
+                                liveSessionRef = newSession
+                                syncQuickSettingsTile(newSession)
+                                VeloxQuickWidgetProvider.refreshAll(applicationContext)
+                                dispatchPendingShareToSession(newSession)
+                            },
+                            onPromoteCompanionToSession = { promotedSession ->
+                                pendingHomeMessage = null
+                                promotedSession.initializeContext(applicationContext)
+                                lastReconnectFactory = CompanionSessionManager.currentReconnectFactory()
+                                val previous = activeSession
+                                if (previous != null && previous !== promotedSession) {
+                                    activeSession = null
+                                    if (!CompanionSessionManager.isOwnedSession(previous)) {
+                                        closeSessionAsync(previous, clearTileAndHistory = false)
+                                    }
+                                }
+                                activeSessionFromCompanion = true
+                                activeSession = promotedSession
+                                liveSessionRef = promotedSession
+                                syncQuickSettingsTile(promotedSession)
+                                VeloxQuickWidgetProvider.refreshAll(applicationContext)
+                                dispatchPendingShareToSession(promotedSession)
+                            },
+                            onCompanionSessionAttached = { attached ->
+                                dispatchPendingShareToSession(attached)
+                            },
+                            onRegisterReconnectFactory = { factory ->
+                                lastReconnectFactory = factory
+                            },
+                            externalErrorMessage = pendingHomeMessage,
+                            onConsumeExternalError = { pendingHomeMessage = null },
+                        )
+
+                        AnimatedVisibility(
+                            visible = companionIncomingRezume != null,
+                            enter = fadeIn(tween(150)) + slideInVertically(tween(170)) { -it / 2 },
+                            exit = fadeOut(tween(130)) + slideOutVertically(tween(150)) { -it / 2 },
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .zIndex(12f)
+                                .statusBarsPadding()
+                                .displayCutoutPadding()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            val handoff = companionIncomingRezume ?: lastCompanionRezume
+                            if (handoff != null) {
+                                IncomingRezumeBanner(
+                                    handoff = handoff,
+                                    onOpen = {
+                                        companionSession?.dismissIncomingRezume()
+                                        openIncomingRezumeUrl(handoff)
+                                    },
+                                    onDismiss = {
+                                        companionSession?.dismissIncomingRezume()
+                                    },
+                                )
                             }
-                            activeSession = newSession
-                            liveSessionRef = newSession
-                            syncQuickSettingsTile(newSession)
-                            VeloxQuickWidgetProvider.refreshAll(applicationContext)
-                            dispatchPendingShareToSession(newSession)
-                        },
-                        onRegisterReconnectFactory = { factory ->
-                            lastReconnectFactory = factory
-                        },
-                        externalErrorMessage = pendingHomeMessage,
-                        onConsumeExternalError = { pendingHomeMessage = null },
-                    )
+                        }
+                    }
                 } else {
                     key(currentSession) {
+                        LaunchedEffect(currentSession, companionState, activeSessionFromCompanion) {
+                            if (currentSession.isClosed ||
+                                (activeSessionFromCompanion && companionState is CompanionLinkState.Disconnected)
+                            ) {
+                                gamepadController.resetAllStates(currentSession)
+                                lastReconnectFactory = null
+                                retainedReconnectFactory = null
+                                activeSessionFromCompanion = false
+                                if (activeSession === currentSession) {
+                                    activeSession = null
+                                }
+                                if (liveSessionRef === currentSession) {
+                                    liveSessionRef = null
+                                }
+                                syncQuickSettingsTile(null)
+                            }
+                        }
                         val remoteMode by currentSession.remoteInputMode.collectAsState()
                         val streamVideoSize by currentSession.videoSize.collectAsState()
                         val streamDisconnectReason by currentSession.disconnectReason.collectAsState()
@@ -403,27 +488,96 @@ class MainActivity : ComponentActivity() {
                         val handleExitSession: () -> Unit = {
                             lastReconnectFactory = null
                             retainedReconnectFactory = null
+                            activeSessionFromCompanion = false
                             if (activeSession === currentSession) {
                                 activeSession = null
                             }
                             if (liveSessionRef === currentSession) {
                                 liveSessionRef = null
                             }
-                            closeSessionAsync(currentSession)
+                            if (CompanionSessionManager.isOwnedSession(currentSession)) {
+                                gamepadController.resetAllStates(currentSession)
+                                currentSession.setGamepadRumbleCallback(null)
+                                currentSession.stopMicCapture()
+                                currentSession.detachDecoder()
+                                currentSession.detachAudioPlayer()
+                                when (
+                                    CompanionSessionManager.demoteBackToCompanion(
+                                        applicationContext,
+                                        currentSession,
+                                    )
+                                ) {
+                                    CompanionDemoteResult.DEMOTED_LIVE -> {
+                                        pendingHomeMessage = tr("Resti collegato in background (Companion · 0% video)")
+                                    }
+
+                                    CompanionDemoteResult.BACKGROUND_RECOVERY_STARTED -> {
+                                        pendingHomeMessage = tr("Riconnessione Companion in background…")
+                                    }
+
+                                    CompanionDemoteResult.TERMINATED -> Unit
+                                }
+                            } else {
+                                closeSessionAsync(currentSession)
+                            }
                         }
                         val handleReconnectExit: (String) -> Unit = { exitMessage ->
                             lastReconnectFactory = null
                             retainedReconnectFactory = null
-                            if (exitMessage.isNotBlank()) {
-                                pendingHomeMessage = exitMessage
-                            }
+                            activeSessionFromCompanion = false
                             if (activeSession === currentSession) {
                                 activeSession = null
                             }
                             if (liveSessionRef === currentSession) {
                                 liveSessionRef = null
                             }
-                            closeSessionAsync(currentSession)
+                            if (CompanionSessionManager.isOwnedSession(currentSession)) {
+                                gamepadController.resetAllStates(currentSession)
+                                currentSession.setGamepadRumbleCallback(null)
+                                currentSession.stopMicCapture()
+                                currentSession.detachDecoder()
+                                currentSession.detachAudioPlayer()
+                                val canHandOffToCompanion = currentSession.lastDisconnectWasNetworkDrop.value &&
+                                    !CompanionSessionManager.isTerminalReason(exitMessage) &&
+                                    !currentSession.isClosed
+                                if (canHandOffToCompanion) {
+                                    when (
+                                        CompanionSessionManager.demoteBackToCompanion(
+                                            applicationContext,
+                                            currentSession,
+                                        )
+                                    ) {
+                                        CompanionDemoteResult.DEMOTED_LIVE -> {
+                                            pendingHomeMessage = tr(
+                                                "Resti collegato in background (Companion · 0% video)",
+                                            )
+                                        }
+
+                                        CompanionDemoteResult.BACKGROUND_RECOVERY_STARTED -> {
+                                            pendingHomeMessage = tr("Riconnessione Companion in background…")
+                                        }
+
+                                        CompanionDemoteResult.TERMINATED -> {
+                                            if (exitMessage.isNotBlank()) {
+                                                pendingHomeMessage = exitMessage
+                                            }
+                                            if (CompanionSessionManager.state.value !is CompanionLinkState.Disconnected) {
+                                                CompanionSessionManager.disconnect(applicationContext)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    if (exitMessage.isNotBlank()) {
+                                        pendingHomeMessage = exitMessage
+                                    }
+                                    CompanionSessionManager.disconnect(applicationContext)
+                                }
+                            } else {
+                                if (exitMessage.isNotBlank()) {
+                                    pendingHomeMessage = exitMessage
+                                }
+                                closeSessionAsync(currentSession)
+                            }
                         }
                         val handleReconnected: (ActiveClientSession) -> Unit = { reconnectedSession ->
                             pendingHomeMessage = null
@@ -431,6 +585,13 @@ class MainActivity : ComponentActivity() {
                             val desiredMode = currentSession.remoteInputMode.value
                             if (desiredMode != FfiAetherRemoteInputMode.FULL_STREAM) {
                                 reconnectedSession.setRemoteInputMode(desiredMode)
+                            }
+                            if (CompanionSessionManager.isOwnedSession(currentSession)) {
+                                CompanionSessionManager.replacePromotedSession(
+                                    applicationContext,
+                                    previousSession = currentSession,
+                                    newSession = reconnectedSession,
+                                )
                             }
                             val previous = activeSession
                             activeSession = reconnectedSession
@@ -686,7 +847,8 @@ class MainActivity : ComponentActivity() {
         if (hasFocus) {
             val handledQuickSend = consumePendingQuickClipboardSend()
             if (!handledQuickSend) {
-                (activeSession ?: retainedSession)?.syncClipboardOnFocus()
+                (activeSession ?: retainedSession ?: CompanionSessionManager.currentSession())
+                    ?.syncClipboardOnFocus()
             }
             VeloxScreenHostService.syncClipboardOnFocus()
         }
@@ -712,10 +874,26 @@ class MainActivity : ComponentActivity() {
             (!isFinishing && (activeRemoteCapture != null || pendingCameraPermCapture != null))
         val session = activeSession
         activeSession = null
+        activeSessionFromCompanion = false
         if (session != null) {
             if (keepForActivityRecreation) {
                 retainedSession = session
                 retainedReconnectFactory = lastReconnectFactory
+            } else if (CompanionSessionManager.isOwnedSession(session)) {
+                if (retainedSession === session) {
+                    retainedSession = null
+                }
+                if (liveSessionRef === session) {
+                    liveSessionRef = null
+                }
+                retainedReconnectFactory = null
+                lastReconnectFactory = null
+                gamepadController.resetAllStates(session)
+                session.setGamepadRumbleCallback(null)
+                session.stopMicCapture()
+                session.detachDecoder()
+                session.detachAudioPlayer()
+                CompanionSessionManager.demoteBackToCompanion(applicationContext, session)
             } else {
                 if (retainedSession === session) {
                     retainedSession = null
@@ -952,7 +1130,8 @@ class MainActivity : ComponentActivity() {
         val sameActivitySession = (activeSession ?: retainedSession)
             ?.takeUnless { it.isClosed || it.disconnectReason.value != null }
         val crossTaskSession = if (sameActivitySession == null) {
-            liveSessionRef?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+            (liveSessionRef ?: CompanionSessionManager.currentSession())
+                ?.takeUnless { it.isClosed || it.disconnectReason.value != null }
         } else {
             null
         }
@@ -997,7 +1176,8 @@ class MainActivity : ComponentActivity() {
         val sameActivitySession = (activeSession ?: retainedSession)
             ?.takeUnless { it.isClosed || it.disconnectReason.value != null }
         val crossTaskSession = if (sameActivitySession == null) {
-            liveSessionRef?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+            (liveSessionRef ?: CompanionSessionManager.currentSession())
+                ?.takeUnless { it.isClosed || it.disconnectReason.value != null }
         } else {
             null
         }

@@ -4,7 +4,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/Release-v0.24.0-6EB5FF?style=for-the-badge&labelColor=151518)](https://github.com/cosminministeri/velox/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.25.0-6EB5FF?style=for-the-badge&labelColor=151518)](https://github.com/cosminministeri/velox/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Native_Core_%26_Windows-F97316?style=for-the-badge&logo=rust&logoColor=white&labelColor=0F172A)](crates/core)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack_Compose_Android-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white&labelColor=0F172A)](client-android)
 [![Transport](https://img.shields.io/badge/Transport-MoQ_%2B_RS--GF256_FEC_%2B_BBR-34D399?style=for-the-badge&labelColor=0F172A)](#architettura-end-to-end)
@@ -27,8 +27,9 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.24.0 (TwinDesk × Aether Glass Complete · Velox Web Zero-Install · PhoneData SMS/Foto/Contatti/Scan · Notchie Dynamic Island · KVM Pro · Portable · Bulletproof WoL)** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.25.0 (Phone Link Background Companion `0%` Video · TwinDesk × Aether Glass Complete · Velox Web Zero-Install · PhoneData · Notchie · KVM Pro · Portable · Bulletproof WoL)** | Client tradizionali (Electron / Cloud) |
 |---|---|---|
+| **Phone Link / Companion Background (`0%` Video, `0%` GPU)** | **Collegamento smartphone permanente in background (`VeloxPhoneLinkService` + `CompanionSessionManager`)**: resta collegato al PC anche a schermo spento o in altre app per **Foto, SMS, Contatti, Scatto Remoto, Notifiche, Auto-OTP 2FA, Call Pause, Quick Actions, Drop, Appunti e Notchie**, con **QR Companion diretto** nella scheda `Telefono` del PC, promozione `0 ms` a `Schermo PC`/`Controller` e auto-riconnessione intelligente | Richiedono mirroring video acceso o cloud esterni |
 | **Aether Glass UI (Windows Direct2D + Android Jetpack Compose)** | **Estetica flagship unificata `#151518` + doppio bloom radiale `#0A84FF`/`#5E5CE6`**: Frameless Titlebar Windows 11 fusa sul vetro, sidebar ultra-snella a 4 voci (`Dispositivi`, `Appunti`, `Condividi`, `Impostazioni`), card vetro `20dp` con top specular rim `1px`, pillole CTA `#6EB5FF`/`#101114` (AAA 8.8:1), **0% CPU a riposo** e parità totale su Android | Interfacce Electron pesanti o disallineate tra desktop e mobile |
 | **Clipboard V2 + Drag & Drop sulle Card + Media & Volume Live** | **Cronologia Appunti sincronizzata (`Appunti`)** event-driven protetta da password manager · **Drag & Drop UIPI-safe direttamente sulle Card Dispositivi** con progress bar inline e trasferimento `0% GPU` · **Controllo Media & Volume PC live** (WASAPI + WinRT SMTC Now Playing sincronizzato su Android) | Trasferimenti separati o nessun controllo media/volume sincronizzato |
 | **Floating Toolbar, Telemetria Live & Controller Android `0% GPU`** | **Floating Toolbar Aether Glass a scomparsa** sullo streaming PC & Android · **Telemetria live su card** (`● Online · X ms · LAN/TS` + pillola batteria vettoriale + WoL) · **Modalità Controller Android senza video (`0% GPU` sul PC)** con switch istantaneo senza disconnessione tra **Touchpad**, **Telecomando** e **Gamepad Xbox 360** | Streaming video acceso anche solo per telecomando/touchpad |

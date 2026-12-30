@@ -105,6 +105,10 @@ pub const PHONE_STATE_FILENAME: &str = "phone_state.json";
 pub const PHONE_ACTION_FILENAME: &str = "phone_action.json";
 /// Named kernel auto-reset event signaled when a phone control action is ready.
 pub const PHONE_ACTION_EVENT: &str = "Global\\VeloxPhoneAction";
+/// Runtime IPC file carrying a targeted per-client disconnect request (SYSTEM+Admins).
+pub const KICK_CLIENT_REQ_FILENAME: &str = "kick_client_req.json";
+/// Named kernel auto-reset event signaled when a targeted per-client disconnect request is ready.
+pub const KICK_CLIENT_REQ_EVENT: &str = "Global\\VeloxKickTarget";
 /// Runtime IPC file carrying a sanitized Auto-OTP copied indicator (app name only, NEVER digits).
 pub const OTP_TOAST_FILENAME: &str = "otp_toast.json";
 /// Runtime IPC file carrying connected phone SMS/Photos/Contacts state (SYSTEM+Admins).
@@ -147,6 +151,7 @@ const MAX_DROP_INBOX_IPC_BYTES: usize = velox_core::drop_store::MAX_DROP_STORE_F
 const MAX_DROP_PUSH_IPC_BYTES: usize = 96 * 1024;
 const MAX_PHONE_STATE_IPC_BYTES: usize = 8 * 1024;
 const MAX_PHONE_ACTION_IPC_BYTES: usize = 4 * 1024;
+const MAX_KICK_CLIENT_REQ_IPC_BYTES: usize = 2 * 1024;
 const MAX_PHONE_DATA_STATE_IPC_BYTES: usize = 384 * 1024;
 const MAX_PHONE_DATA_REQ_IPC_BYTES: usize = 16 * 1024;
 const MAX_PHONE_THUMBS_CACHED: usize = 24;
@@ -169,6 +174,7 @@ static IN_PROCESS_REZUME_PUSH_SIGNAL: AtomicBool = AtomicBool::new(false);
 static IN_PROCESS_DROP_PUSH_SIGNAL: AtomicBool = AtomicBool::new(false);
 static IN_PROCESS_PHONE_ACTION_SIGNAL: AtomicBool = AtomicBool::new(false);
 static IN_PROCESS_PHONE_DATA_REQ_SIGNAL: AtomicBool = AtomicBool::new(false);
+static IN_PROCESS_KICK_CLIENT_REQ_SIGNAL: AtomicBool = AtomicBool::new(false);
 static IN_PROCESS_EXPLORER_ACTION_SIGNAL: AtomicBool = AtomicBool::new(false);
 
 fn detect_sibling_portable_marker() -> bool {
@@ -3774,6 +3780,7 @@ pub fn clear_pending_session_ipc_files(dir: &Path) {
         PHONE_ACTION_FILENAME,
         PHONE_DATA_STATE_FILENAME,
         PHONE_DATA_REQ_FILENAME,
+        KICK_CLIENT_REQ_FILENAME,
         OTP_TOAST_FILENAME,
     ] {
         remove_ipc_file_safe(&dir.join(name));
@@ -5035,6 +5042,126 @@ pub fn take_phone_action_request(dir: &Path) -> Option<IpcPhoneActionRequest> {
 pub(crate) fn poll_phone_action_event() -> bool {
     let local = IN_PROCESS_PHONE_ACTION_SIGNAL.swap(false, Ordering::AcqRel);
     let kernel = poll_existing_admin_event(PHONE_ACTION_EVENT);
+    local || kernel
+}
+
+/// Targeted per-client disconnect request written by the Dashboard (when clicking `[Disconnetti]`
+/// or `⋮ → Disconnetti` on a specific device card) and consumed atomically by the host runtime so
+/// disconnecting one peer in a multi-client session never kicks unrelated connected devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcKickClientRequest {
+    /// Optional explicit `client_id` (e.g. `phone_state.client_id` for a mobile Companion card).
+    pub target_client_id: Option<u64>,
+    /// Optional target client display name (matched case-insensitively against connected clients).
+    pub target_client_name: Option<String>,
+}
+
+fn sanitize_kick_client_request(req: &IpcKickClientRequest) -> Result<IpcKickClientRequest, String> {
+    let target_client_id = req.target_client_id.filter(|&id| id > 0);
+    let target_client_name = match req.target_client_name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => {
+            if name.len() > 128 || name.chars().any(is_unsafe_ipc_char) {
+                return Err("invalid target_client_name in kick request".to_owned());
+            }
+            Some(name.to_owned())
+        }
+        _ => None,
+    };
+    if target_client_id.is_none() && target_client_name.is_none() {
+        return Err("targeted kick request requires target_client_id or target_client_name".to_owned());
+    }
+    Ok(IpcKickClientRequest {
+        target_client_id,
+        target_client_name,
+    })
+}
+
+fn serialize_kick_client_request_json(req: &IpcKickClientRequest) -> Result<String, String> {
+    let clean = sanitize_kick_client_request(req)?;
+    let mut out = String::with_capacity(160);
+    out.push('{');
+    push_json_key(&mut out, "target_client_id", true);
+    match clean.target_client_id {
+        Some(id) => out.push_str(&id.to_string()),
+        None => out.push_str("null"),
+    }
+    push_json_key(&mut out, "target_client_name", false);
+    push_json_opt_str(&mut out, clean.target_client_name.as_deref());
+    out.push('}');
+    Ok(out)
+}
+
+fn parse_kick_client_request_object(parser: &mut JsonParser<'_>) -> Option<IpcKickClientRequest> {
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return None;
+    }
+
+    let mut target_client_id: Option<u64> = None;
+    let mut target_client_name: Option<String> = None;
+
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "target_client_id" => target_client_id = parser.parse_opt_u64()?,
+            "target_client_name" => target_client_name = parser.parse_opt_string()?,
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    sanitize_kick_client_request(&IpcKickClientRequest {
+        target_client_id,
+        target_client_name,
+    })
+    .ok()
+}
+
+/// Validates, atomically writes `kick_client_req.json` (`SYSTEM + Administrators` DACL),
+/// and signals `KICK_CLIENT_REQ_EVENT`.
+pub fn write_kick_client_request(dir: &Path, req: &IpcKickClientRequest) -> Result<(), String> {
+    let json = serialize_kick_client_request_json(req)?;
+    write_admin_only_file_atomic_bounded(
+        dir,
+        KICK_CLIENT_REQ_FILENAME,
+        &json,
+        MAX_KICK_CLIENT_REQ_IPC_BYTES,
+    )?;
+    IN_PROCESS_KICK_CLIENT_REQ_SIGNAL.store(true, Ordering::Release);
+    let _ = signal_existing_admin_event(KICK_CLIENT_REQ_EVENT);
+    Ok(())
+}
+
+/// Reads and atomically consumes `kick_client_req.json`.
+pub fn take_kick_client_request(dir: &Path) -> Option<IpcKickClientRequest> {
+    let raw = claim_and_read_bounded_ipc_file(
+        dir,
+        KICK_CLIENT_REQ_FILENAME,
+        MAX_KICK_CLIENT_REQ_IPC_BYTES,
+    )?;
+    let mut parser = JsonParser::new(&raw);
+    let req = parse_kick_client_request_object(&mut parser)?;
+    parser.skip_ws();
+    (parser.pos == parser.bytes.len()).then_some(req)
+}
+
+pub(crate) fn poll_kick_client_req_event() -> bool {
+    let local = IN_PROCESS_KICK_CLIENT_REQ_SIGNAL.swap(false, Ordering::AcqRel);
+    let kernel = poll_existing_admin_event(KICK_CLIENT_REQ_EVENT);
     local || kernel
 }
 
@@ -6622,7 +6749,8 @@ mod win {
         FRIEND_RESPONSE_TOAST_FILENAME, FRIENDS_LOCK_MUTEX, HANDLED_FRIEND_REQUESTS_FILENAME,
         HOST_FILE_PUSH_CANCEL_EVENT, HOST_FILE_PUSH_EVENT, HOST_FILE_PUSH_IPC_FILENAME,
         HOST_FILE_PUSH_STATUS_FILENAME, INBOX_KEY_FILENAME, KICK_ACTIVE_CLIENT_EVENT,
-        KICK_AND_BLOCK_CLIENT_EVENT, LIVE_STATUS_FILENAME, NOTIFICATIONS_INBOX_FILENAME,
+        KICK_AND_BLOCK_CLIENT_EVENT, KICK_CLIENT_REQ_EVENT, KICK_CLIENT_REQ_FILENAME,
+        LIVE_STATUS_FILENAME, NOTIFICATIONS_INBOX_FILENAME,
         NOTIFICATION_ACTION_EVENT, NOTIFICATION_ACTION_FILENAME, NOW_PLAYING_FILENAME,
         PENDING_APPROVAL_FILENAME, PENDING_DECISION_FILENAME,
         PENDING_FRIEND_REQUESTS_FILENAME, REZUME_INBOX_FILENAME, REZUME_PUSH_EVENT,
@@ -9172,6 +9300,7 @@ mod win {
             PHONE_ACTION_FILENAME,
             PHONE_DATA_STATE_FILENAME,
             PHONE_DATA_REQ_FILENAME,
+            KICK_CLIENT_REQ_FILENAME,
             OTP_TOAST_FILENAME,
             velox_core::drop_store::DROP_STORE_FILENAME,
         ];
@@ -10202,6 +10331,7 @@ mod win {
                     PHONE_ACTION_FILENAME,
                     PHONE_DATA_STATE_FILENAME,
                     PHONE_DATA_REQ_FILENAME,
+                    KICK_CLIENT_REQ_FILENAME,
                     OTP_TOAST_FILENAME,
                 ] {
                     remove_regular_file_if_present(&program_data_dir.join(runtime_file));
@@ -10878,6 +11008,8 @@ mod win {
             create_named_auto_event(PHONE_ACTION_EVENT, APPROVAL_EVENT_SDDL).ok();
         let _phone_data_req_event =
             create_named_auto_event(PHONE_DATA_REQ_EVENT, APPROVAL_EVENT_SDDL).ok();
+        let _kick_client_req_event =
+            create_named_auto_event(KICK_CLIENT_REQ_EVENT, APPROVAL_EVENT_SDDL).ok();
         let _explorer_action_event =
             create_named_auto_event(EXPLORER_ACTION_EVENT, UI_WAKE_EVENT_SDDL).ok();
 
@@ -12843,6 +12975,77 @@ mod tests {
         assert!(!base.join(PHONE_STATE_FILENAME).exists());
         assert!(!base.join(PHONE_ACTION_FILENAME).exists());
         assert!(!base.join(OTP_TOAST_FILENAME).exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn kick_client_request_ipc_roundtrip_validation_and_cleanup() {
+        let base = std::env::temp_dir().join(format!(
+            "velox-kick-target-ipc-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp dir");
+
+        // 1. Round-trip with both explicit client_id and name (trimmed cleanly).
+        let phone_req = IpcKickClientRequest {
+            target_client_id: Some(42),
+            target_client_name: Some("  Pixel 9 Pro  ".to_owned()),
+        };
+        write_kick_client_request(&base, &phone_req).expect("write phone kick_client_req.json");
+        assert!(poll_kick_client_req_event());
+        let taken = take_kick_client_request(&base).expect("take phone kick_client_req.json");
+        assert_eq!(
+            taken,
+            IpcKickClientRequest {
+                target_client_id: Some(42),
+                target_client_name: Some("Pixel 9 Pro".to_owned()),
+            }
+        );
+        // Atomic single-consumption: second take returns None.
+        assert!(take_kick_client_request(&base).is_none());
+
+        // 2. Round-trip with name only (e.g. non-mobile Work-Laptop card).
+        let laptop_req = IpcKickClientRequest {
+            target_client_id: None,
+            target_client_name: Some("Work-Laptop".to_owned()),
+        };
+        write_kick_client_request(&base, &laptop_req).expect("write laptop kick_client_req.json");
+        let taken_laptop = take_kick_client_request(&base).expect("take laptop kick");
+        assert_eq!(taken_laptop, laptop_req);
+
+        // 3. Rejects empty target (neither valid id nor non-empty name) and unsafe control chars.
+        assert!(write_kick_client_request(
+            &base,
+            &IpcKickClientRequest {
+                target_client_id: None,
+                target_client_name: Some("   ".to_owned()),
+            }
+        )
+        .is_err());
+        assert!(write_kick_client_request(
+            &base,
+            &IpcKickClientRequest {
+                target_client_id: Some(0),
+                target_client_name: None,
+            }
+        )
+        .is_err());
+        assert!(write_kick_client_request(
+            &base,
+            &IpcKickClientRequest {
+                target_client_id: None,
+                target_client_name: Some("Bad\nName".to_owned()),
+            }
+        )
+        .is_err());
+
+        // 4. Session teardown removes pending kick_client_req.json.
+        write_kick_client_request(&base, &laptop_req).expect("reseed kick_client_req");
+        assert!(base.join(KICK_CLIENT_REQ_FILENAME).exists());
+        clear_pending_session_ipc_files(&base);
+        assert!(!base.join(KICK_CLIENT_REQ_FILENAME).exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }
