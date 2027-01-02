@@ -316,6 +316,8 @@ private data class LoadedConnectPrefs(
     val notificationBridgeEnabled: Boolean,
     val companionAutoLinkEnabled: Boolean,
     val companionAutoHostId: String?,
+    val pcToPhoneNotificationsEnabled: Boolean,
+    val veloxDriveEnabled: Boolean,
     val cloudSignalingEnabled: Boolean,
     val cloudSignalingUrl: String,
     val pendingCloudRequests: List<PendingCloudFriendRequest>,
@@ -379,6 +381,7 @@ fun ConnectScreen(
     var showEditDeviceNameDialog by rememberSaveable { mutableStateOf(false) }
     var showEditUsernameDialog by rememberSaveable { mutableStateOf(false) }
     var showAddFriendDialog by rememberSaveable { mutableStateOf(false) }
+    var showPhoneLinkSetupSheet by rememberSaveable { mutableStateOf(false) }
     var prefilledFriendInput by remember { mutableStateOf("") }
     var pendingDeleteFriend by remember { mutableStateOf<SavedFriend?>(null) }
     val searchFocusRequester = remember { FocusRequester() }
@@ -413,6 +416,8 @@ fun ConnectScreen(
     var notificationBridgeEnabled by rememberSaveable { mutableStateOf(false) }
     var companionAutoLinkEnabled by rememberSaveable { mutableStateOf(true) }
     var companionAutoHostId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pcToPhoneNotificationsEnabled by rememberSaveable { mutableStateOf(true) }
+    var veloxDriveEnabled by rememberSaveable { mutableStateOf(false) }
     var manualCompanionDisconnected by rememberSaveable { mutableStateOf(false) }
     var autoCompanionTriggeredForId by remember { mutableStateOf<String?>(null) }
     val companionState by CompanionSessionManager.state.collectAsState()
@@ -844,6 +849,8 @@ fun ConnectScreen(
                 notificationBridgeEnabled = VeloxPrefs.isNotificationBridgeEnabled(context),
                 companionAutoLinkEnabled = VeloxPrefs.isCompanionAutoLinkEnabled(context),
                 companionAutoHostId = VeloxPrefs.getCompanionAutoHostId(context),
+                pcToPhoneNotificationsEnabled = VeloxPrefs.isPcToPhoneNotificationsEnabled(context),
+                veloxDriveEnabled = VeloxPrefs.isVeloxDriveEnabled(context),
                 cloudSignalingEnabled = VeloxPrefs.isCloudSignalingEnabled(context),
                 cloudSignalingUrl = VeloxPrefs.getCloudSignalingUrl(context),
                 pendingCloudRequests = VeloxPrefs.getPendingCloudFriendRequests(context),
@@ -862,6 +869,8 @@ fun ConnectScreen(
         notificationBridgeEnabled = loaded.notificationBridgeEnabled
         companionAutoLinkEnabled = loaded.companionAutoLinkEnabled
         companionAutoHostId = loaded.companionAutoHostId
+        pcToPhoneNotificationsEnabled = loaded.pcToPhoneNotificationsEnabled
+        veloxDriveEnabled = loaded.veloxDriveEnabled
         cloudSignalingEnabled = loaded.cloudSignalingEnabled
         cloudSignalingUrl = loaded.cloudSignalingUrl
         pendingCloudRequests = loaded.pendingCloudRequests
@@ -3348,6 +3357,12 @@ fun ConnectScreen(
         val isCompanionQr = runCatching {
             trimmed.toUri().getQueryParameter("mode").equals("companion", ignoreCase = true)
         }.getOrDefault(false)
+        if (isCompanionQr &&
+            !VeloxPrefs.isPhoneLinkOnboardingDone(context) &&
+            !PhoneLinkPermissionsSnapshot.capture(context).allCoreGranted
+        ) {
+            showPhoneLinkSetupSheet = true
+        }
 
         when {
             trimmed.startsWith(QR_URI_PREFIX, ignoreCase = true) -> {
@@ -4423,7 +4438,8 @@ fun ConnectScreen(
                 )
             }
             .sortedWith(
-                compareByDescending<SavedDeviceUiItem> { it.isOnline }
+                compareByDescending<SavedDeviceUiItem> { it.friend.isFavorite }
+                    .thenByDescending { it.isOnline }
                     .thenBy { it.displayName.lowercase(Locale.ROOT) },
             )
     }
@@ -4562,7 +4578,18 @@ fun ConnectScreen(
         ) {
             return@LaunchedEffect
         }
-        val targetId = companionAutoHostId?.trim()?.takeIf { it.isNotEmpty() } ?: return@LaunchedEffect
+        val onlineIdsLower = savedDevices
+            .asSequence()
+            .filter { it.isOnline && !isMobileOs(it.friend.os) }
+            .map { it.friend.veloxId.trim().lowercase(Locale.US) }
+            .toSet()
+        val preferredFriend = CompanionSessionManager.resolvePreferredAutoLinkFriend(
+            friends = savedDevices.map { it.friend },
+            autoHostId = companionAutoHostId,
+            onlineVeloxIdsLower = onlineIdsLower,
+        ) ?: return@LaunchedEffect
+        val targetId = preferredFriend.veloxId.trim()
+        if (targetId.isEmpty()) return@LaunchedEffect
         if (autoCompanionTriggeredForId?.equals(targetId, ignoreCase = true) == true) {
             return@LaunchedEffect
         }
@@ -4949,6 +4976,23 @@ fun ConnectScreen(
                                             name = item.displayName,
                                             isMobile = isMobileDevice,
                                             isOnline = item.isOnline || isCompanionLinkedThis,
+                                            isFavorite = item.friend.isFavorite,
+                                            onToggleFavoriteClick = {
+                                                val fid = item.friend.veloxId
+                                                scope.launch {
+                                                    val nowFav = withContext(Dispatchers.IO) {
+                                                        VeloxPrefs.toggleFavoriteFriend(context, fid)
+                                                    }
+                                                    friends = withContext(Dispatchers.IO) {
+                                                        VeloxPrefs.getSavedFriends(context)
+                                                    }
+                                                    homeNotice = if (nowFav) {
+                                                        trf("★ %s aggiunto ai Preferiti", item.displayName)
+                                                    } else {
+                                                        trf("%s rimosso dai Preferiti", item.displayName)
+                                                    }
+                                                }
+                                            },
                                             rttMs = livePeer?.rttMs,
                                             networkBadge = netBadge,
                                             batteryPct = livePeer?.batteryPct,
@@ -4983,6 +5027,11 @@ fun ConnectScreen(
                                                         CompanionSessionManager.disconnect(context)
                                                         homeNotice = tr("Telefono scollegato dal PC")
                                                     } else {
+                                                        if (!VeloxPrefs.isPhoneLinkOnboardingDone(context) &&
+                                                            !PhoneLinkPermissionsSnapshot.capture(context).allCoreGranted
+                                                        ) {
+                                                            showPhoneLinkSetupSheet = true
+                                                        }
                                                         launchConnection(
                                                             activeFriend = item.friend,
                                                             manualEndpoint = null,
@@ -5090,6 +5139,11 @@ fun ConnectScreen(
                                                             CompanionSessionManager.disconnect(context)
                                                             homeNotice = tr("Telefono scollegato dal PC")
                                                         } else {
+                                                            if (!VeloxPrefs.isPhoneLinkOnboardingDone(context) &&
+                                                                !PhoneLinkPermissionsSnapshot.capture(context).allCoreGranted
+                                                            ) {
+                                                                showPhoneLinkSetupSheet = true
+                                                            }
                                                             handlePeerConnectTap(
                                                                 peer = peer,
                                                                 companionBackgroundMode = true,
@@ -5170,6 +5224,7 @@ fun ConnectScreen(
                     VeloxScreenHostService.stopHost(context)
                 },
                 onOpenAccessibility = openAccessibility,
+                onOpenPhoneLinkSetup = { showPhoneLinkSetupSheet = true },
                 companionAutoLinkEnabled = companionAutoLinkEnabled,
                 onToggleCompanionAutoLink = { enabled ->
                     companionAutoLinkEnabled = enabled
@@ -5180,6 +5235,43 @@ fun ConnectScreen(
                     scope.launch(Dispatchers.IO) {
                         val appCtx = context.applicationContext ?: context
                         VeloxPrefs.setCompanionAutoLinkEnabled(appCtx, enabled)
+                    }
+                },
+                pcToPhoneNotificationsEnabled = pcToPhoneNotificationsEnabled,
+                onTogglePcToPhoneNotifications = { enabled ->
+                    pcToPhoneNotificationsEnabled = enabled
+                    scope.launch(Dispatchers.IO) {
+                        val appCtx = context.applicationContext ?: context
+                        VeloxPrefs.setPcToPhoneNotificationsEnabled(appCtx, enabled)
+                    }
+                },
+                veloxDriveEnabled = veloxDriveEnabled,
+                onToggleVeloxDrive = { enabled ->
+                    veloxDriveEnabled = enabled
+                    scope.launch(Dispatchers.IO) {
+                        val appCtx = context.applicationContext ?: context
+                        VeloxPrefs.setVeloxDriveEnabled(appCtx, enabled)
+                        if (enabled) {
+                            ActiveClientSession.currentOrCompanion?.triggerVeloxDriveSyncNow()
+                        }
+                    }
+                },
+                onSyncVeloxDriveNow = {
+                    val live = ActiveClientSession.currentOrCompanion
+                    if (live != null) {
+                        if (!veloxDriveEnabled) {
+                            veloxDriveEnabled = true
+                            scope.launch(Dispatchers.IO) {
+                                val appCtx = context.applicationContext ?: context
+                                VeloxPrefs.setVeloxDriveEnabled(appCtx, true)
+                                live.triggerVeloxDriveSyncNow()
+                            }
+                        } else {
+                            live.triggerVeloxDriveSyncNow()
+                        }
+                        homeNotice = tr("Sincronizzazione Velox Drive avviata")
+                    } else {
+                        homeNotice = tr("Collega prima un PC per sincronizzare Velox Drive.")
                     }
                 },
                 notificationBridgeEnabled = notificationBridgeEnabled,
@@ -5416,6 +5508,20 @@ fun ConnectScreen(
             initialTab = homeDropActivityTab,
             activeSession = liveCompanionSession,
             onDismiss = { dropActivityTab = null },
+        )
+    }
+
+    // Guided Windows Phone Link ("Collegamento al Telefono") Onboarding & Setup Sheet
+    if (showPhoneLinkSetupSheet) {
+        PhoneLinkSetupSheet(
+            onDismiss = { showPhoneLinkSetupSheet = false },
+            onPermissionsUpdated = { snap ->
+                hasPhotosPerm = snap.galleryGranted
+                hasSmsPerm = PhoneDataBridge.hasSmsPermission(context)
+                hasContactsPerm = PhoneDataBridge.hasContactsPermission(context)
+                isNotifListenerGranted = snap.notificationListenerEnabled
+                notificationBridgeEnabled = VeloxPrefs.isNotificationBridgeEnabled(context)
+            },
         )
     }
 
@@ -7096,6 +7202,8 @@ private fun DeviceHomeCard(
     connectEnabled: Boolean,
     onConnectClick: () -> Unit,
     onRemoveClick: (() -> Unit)?,
+    isFavorite: Boolean = false,
+    onToggleFavoriteClick: (() -> Unit)? = null,
     rttMs: Int? = null,
     networkBadge: String? = null,
     batteryPct: Int? = null,
@@ -7106,7 +7214,12 @@ private fun DeviceHomeCard(
     isWakingThis: Boolean = false,
     onWakeClick: (() -> Unit)? = null,
 ) {
-    val cardBorderBrush = if (isOnline) GlassCardBorderActiveBrush else GlassCardBorderBrush
+    var hasDpadFocusWithin by remember { mutableStateOf(false) }
+    val cardBorderBrush = when {
+        hasDpadFocusWithin -> Brush.linearGradient(listOf(VeloxColors.Cyan, VeloxColors.CyanOnContainer))
+        isOnline -> GlassCardBorderActiveBrush
+        else -> GlassCardBorderBrush
+    }
     val cardBaseColor by animateColorAsState(
         targetValue = if (isOnline) {
             VeloxColors.GlassBase.copy(alpha = 0.80f)
@@ -7117,7 +7230,11 @@ private fun DeviceHomeCard(
         label = "device_card_bg",
     )
     val cardBorderWidth by animateDpAsState(
-        targetValue = if (isOnline) 1.25.dp else 1.dp,
+        targetValue = when {
+            hasDpadFocusWithin -> 2.dp
+            isOnline -> 1.25.dp
+            else -> 1.dp
+        },
         animationSpec = tween(durationMillis = 160),
         label = "device_card_border_w",
     )
@@ -7138,7 +7255,9 @@ private fun DeviceHomeCard(
     val showWakeAction = !isOnline && onWakeClick != null
 
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .onFocusChanged { hasDpadFocusWithin = it.hasFocus },
         shape = AetherCardShape,
         color = cardBaseColor,
         border = BorderStroke(cardBorderWidth, cardBorderBrush),
@@ -7261,6 +7380,40 @@ private fun DeviceHomeCard(
                     }
                 }
 
+                if (onToggleFavoriteClick != null) {
+                    var favFocused by remember { mutableStateOf(false) }
+                    val favoriteDesc = if (isFavorite) {
+                        trf("Rimuovi %s dai Preferiti", name)
+                    } else {
+                        trf("Aggiungi %s ai Preferiti", name)
+                    }
+                    Surface(
+                        onClick = onToggleFavoriteClick,
+                        modifier = Modifier
+                            .size(44.dp)
+                            .onFocusChanged { favFocused = it.isFocused }
+                            .semantics { contentDescription = favoriteDesc },
+                        shape = CircleShape,
+                        color = Color.Transparent,
+                        border = if (favFocused) BorderStroke(2.dp, VeloxColors.Cyan) else null,
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = if (isFavorite) "★" else "☆",
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                                color = if (isFavorite) {
+                                    Color(0xFFFFD60A)
+                                } else {
+                                    VeloxColors.TextMuted.copy(alpha = 0.78f)
+                                },
+                            )
+                        }
+                    }
+                }
+
                 if (onRemoveClick != null) {
                     val removeDeviceDesc = trf("Rimuovi %s", name)
                     Surface(
@@ -7309,6 +7462,7 @@ private fun DeviceHomeCard(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             if (onCompanionClick != null) {
+                                var companionFocused by remember { mutableStateOf(false) }
                                 val companionDesc = if (isCompanionLinkedThis) {
                                     tr("Collegato in background (0% video) — tocca per scollegare")
                                 } else {
@@ -7320,11 +7474,16 @@ private fun DeviceHomeCard(
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = 44.dp)
+                                        .onFocusChanged { companionFocused = it.isFocused }
                                         .semantics { contentDescription = companionDesc },
                                     shape = AetherPillShape,
                                     border = BorderStroke(
-                                        1.dp,
-                                        if (isCompanionLinkedThis) VeloxColors.EmeraldBorder else AetherActivePillBorder,
+                                        if (companionFocused) 2.dp else 1.dp,
+                                        when {
+                                            companionFocused -> VeloxColors.Cyan
+                                            isCompanionLinkedThis -> VeloxColors.EmeraldBorder
+                                            else -> AetherActivePillBorder
+                                        },
                                     ),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                     colors = ButtonDefaults.outlinedButtonColors(
@@ -7355,6 +7514,7 @@ private fun DeviceHomeCard(
                                 }
                             }
                             if (onControllerClick != null) {
+                                var controllerFocused by remember { mutableStateOf(false) }
                                 val controllerDesc = tr("Modalità Controller (senza video)")
                                 OutlinedButton(
                                     onClick = onControllerClick,
@@ -7362,9 +7522,14 @@ private fun DeviceHomeCard(
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = 44.dp)
+                                        .onFocusChanged { controllerFocused = it.isFocused }
                                         .semantics { contentDescription = controllerDesc },
                                     shape = AetherPillShape,
-                                    border = BorderStroke(1.dp, GlassCardBorderBrush),
+                                    border = if (controllerFocused) {
+                                        BorderStroke(2.dp, VeloxColors.Cyan)
+                                    } else {
+                                        BorderStroke(1.dp, GlassCardBorderBrush)
+                                    },
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                     colors = ButtonDefaults.outlinedButtonColors(
                                         containerColor = VeloxColors.GlassBase.copy(alpha = 0.72f),
@@ -7762,16 +7927,18 @@ private fun VeloxGradientCtaButton(
     modifier: Modifier = Modifier,
 ) {
     val active = enabled && !loading
+    var isFocused by remember { mutableStateOf(false) }
     Box(
         modifier = modifier
             .heightIn(min = 50.dp)
             .clip(AetherPillShape)
             .background(if (active) VeloxCtaGradient else VeloxCtaDisabledGradient)
             .border(
-                width = 1.dp,
-                color = VeloxColors.GlassHighlight,
+                width = if (isFocused) 2.dp else 1.dp,
+                color = if (isFocused) Color.White else VeloxColors.GlassHighlight,
                 shape = AetherPillShape,
             )
+            .onFocusChanged { isFocused = it.isFocused }
             .clickable(
                 enabled = active,
                 role = Role.Button,
@@ -8345,8 +8512,14 @@ private fun SettingsOverlayScreen(
     onStartShare: () -> Unit,
     onStopShare: () -> Unit,
     onOpenAccessibility: () -> Unit,
+    onOpenPhoneLinkSetup: () -> Unit,
     companionAutoLinkEnabled: Boolean,
     onToggleCompanionAutoLink: (Boolean) -> Unit,
+    pcToPhoneNotificationsEnabled: Boolean,
+    onTogglePcToPhoneNotifications: (Boolean) -> Unit,
+    veloxDriveEnabled: Boolean,
+    onToggleVeloxDrive: (Boolean) -> Unit,
+    onSyncVeloxDriveNow: () -> Unit,
     notificationBridgeEnabled: Boolean,
     isNotifListenerGranted: Boolean,
     onToggleNotificationBridge: (Boolean) -> Unit,
@@ -8914,6 +9087,49 @@ private fun SettingsOverlayScreen(
                                 verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
                                 Text(
+                                    text = tr("Configura Collegamento al Telefono"),
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = VeloxColors.TextPrimary,
+                                )
+                                Text(
+                                    text = tr("Permessi guidati e sincronizzazione istantanea Foto, SMS, Contatti, Chiamate e Notifiche."),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = VeloxColors.TextSecondary,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            var setupFocused by remember { mutableStateOf(false) }
+                            OutlinedButton(
+                                onClick = onOpenPhoneLinkSetup,
+                                modifier = Modifier
+                                    .heightIn(min = 44.dp)
+                                    .onFocusChanged { setupFocused = it.isFocused },
+                                shape = AetherPillShape,
+                                border = BorderStroke(
+                                    if (setupFocused) 2.dp else 1.dp,
+                                    if (setupFocused) VeloxColors.Cyan else VeloxColors.CyanBorder,
+                                ),
+                            ) {
+                                Text(
+                                    text = tr("Configura"),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = VeloxColors.Cyan,
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
                                     text = tr("Collega automaticamente al PC (Companion)"),
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                                     color = VeloxColors.TextPrimary,
@@ -8948,6 +9164,120 @@ private fun SettingsOverlayScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = VeloxColors.TextSecondary,
                         )
+                    }
+
+                    // 2a-ter. Notifiche PC -> Telefono & Velox Drive (v0.26.0 Companion V3)
+                    SettingsCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = tr("Notifiche PC → Telefono"),
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = VeloxColors.TextPrimary,
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    StatusDot(isOnline = pcToPhoneNotificationsEnabled)
+                                    Text(
+                                        text = if (pcToPhoneNotificationsEnabled) tr("Attivo") else tr("Disattivo"),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (pcToPhoneNotificationsEnabled) VeloxColors.Emerald else VeloxColors.TextMuted,
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Switch(
+                                checked = pcToPhoneNotificationsEnabled,
+                                onCheckedChange = onTogglePcToPhoneNotifications,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = VeloxColors.CyanDeep,
+                                    checkedTrackColor = VeloxColors.Cyan,
+                                    uncheckedThumbColor = VeloxColors.TextSecondary,
+                                    uncheckedTrackColor = VeloxColors.SlateContainer,
+                                    uncheckedBorderColor = VeloxColors.SlateBorder,
+                                ),
+                            )
+                        }
+                        Text(
+                            text = tr("Ricevi sul telefono gli avvisi e le notifiche inoltrate dal PC Velox collegato."),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VeloxColors.TextSecondary,
+                        )
+
+                        HorizontalDivider(color = VeloxColors.SlateBorderSubtle)
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = tr("Velox Drive"),
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = VeloxColors.TextPrimary,
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    StatusDot(isOnline = veloxDriveEnabled)
+                                    Text(
+                                        text = if (veloxDriveEnabled) tr("Attivo") else tr("Disattivo"),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (veloxDriveEnabled) VeloxColors.Emerald else VeloxColors.TextMuted,
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Switch(
+                                checked = veloxDriveEnabled,
+                                onCheckedChange = onToggleVeloxDrive,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = VeloxColors.CyanDeep,
+                                    checkedTrackColor = VeloxColors.Cyan,
+                                    uncheckedThumbColor = VeloxColors.TextSecondary,
+                                    uncheckedTrackColor = VeloxColors.SlateContainer,
+                                    uncheckedBorderColor = VeloxColors.SlateBorder,
+                                ),
+                            )
+                        }
+                        Text(
+                            text = tr("Cartella condivisa bidirezionale automatica (Android/data/com.velox.remote/files/VeloxDrive) con il PC collegato."),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VeloxColors.TextSecondary,
+                        )
+                        var syncDriveFocused by remember { mutableStateOf(false) }
+                        OutlinedButton(
+                            onClick = onSyncVeloxDriveNow,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 44.dp)
+                                .onFocusChanged { syncDriveFocused = it.isFocused },
+                            shape = AetherPillShape,
+                            border = BorderStroke(
+                                if (syncDriveFocused) 2.dp else 1.dp,
+                                if (syncDriveFocused) VeloxColors.Cyan else VeloxColors.CyanBorder,
+                            ),
+                        ) {
+                            Text(
+                                text = tr("Sincronizza ora"),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = VeloxColors.Cyan,
+                            )
+                        }
                     }
 
                     // 2b. Bridge Notifiche verso PC (opt-in privacy-first)

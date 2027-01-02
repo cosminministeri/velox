@@ -2,6 +2,7 @@ package com.velox.remote
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
 import android.app.PictureInPictureParams
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -9,9 +10,12 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Rect
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.util.Rational
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -78,6 +82,12 @@ import com.velox.remote.ffi.FfiPlatform
 import com.velox.remote.host.AndroidFriendInbox
 import com.velox.remote.host.PendingRemoteCaptureBridge
 import com.velox.remote.host.PhoneDataBridge
+import com.velox.remote.host.VeloxPhoneLinkService
+import com.velox.remote.network.BiometricUnlockChallenge
+import com.velox.remote.network.PendingCompanionV3PromptBridge
+import com.velox.remote.network.WebcamForegroundRequest
+import com.velox.remote.network.WebcamPermissionRequest
+import com.velox.remote.ui.PhoneLinkPermissionsSnapshot
 import com.velox.remote.host.RemoteCaptureRequest
 import com.velox.remote.host.VeloxScreenHostService
 import com.velox.remote.i18n.I18n
@@ -216,6 +226,10 @@ class MainActivity : ComponentActivity() {
     val isInPipMode: StateFlow<Boolean> = _isInPipMode.asStateFlow()
     private val teardownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gamepadController by lazy { GamepadController(applicationContext) }
+    private var lastPhoneLinkPermSnapshot: PhoneLinkPermissionsSnapshot? = null
+    private var activeBiometricCancelSignal: CancellationSignal? = null
+    private var activeBiometricChallenge: BiometricUnlockChallenge? = null
+    private var activeBiometricRotationSuppressor: java.util.concurrent.atomic.AtomicBoolean? = null
 
     private data class ActiveRemoteCapture(
         val sessionId: Long,
@@ -275,11 +289,53 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val webcamCameraPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val pending = pendingWebcamPermRequest
+        pendingWebcamPermRequest = null
+        restoreAutoPipIfActive()
+        if (pending == null || !granted) return@registerForActivityResult
+        if (PendingCompanionV3PromptBridge.isActivityForeground()) {
+            val live = resolveLiveSessionForPrompt(pending.sessionId)
+                ?: return@registerForActivityResult
+            live.resumeWebcamAfterPermissionGrant(pending)
+        } else {
+            // ActivityResult can fire moments before `onResume()`; defer into
+            // `PendingCompanionV3PromptBridge` so `onResume()` opens Camera2 in RESUMED state
+            // without flashing a background foreground notification.
+            PendingCompanionV3PromptBridge.submitWebcamForegroundRequest(
+                WebcamForegroundRequest(
+                    sessionId = pending.sessionId,
+                    frontCamera = pending.frontCamera,
+                    maxDim = pending.maxDim,
+                    fps = pending.fps,
+                ),
+            )
+        }
+    }
+
+    private val legacyConfirmCredentialLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val challenge = activeLegacyBiometricChallenge
+        activeLegacyBiometricChallenge = null
+        restoreAutoPipIfActive()
+        if (challenge == null) return@registerForActivityResult
+        val live = (activeSession ?: retainedSession ?: CompanionSessionManager.currentSession())
+            ?.takeIf { !it.isClosed && it.disconnectReason.value == null && it.sessionId == challenge.sessionId }
+        live?.respondBiometricUnlock(
+            challengeNonce = challenge.challengeNonce,
+            approved = result.resultCode == RESULT_OK,
+        )
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         I18n.init(this)
         VeloxThemeStore.init(this)
         ActiveClientSession.configureAppContext(applicationContext)
+        lastPhoneLinkPermSnapshot = PhoneLinkPermissionsSnapshot.capture(applicationContext)
         if (activeSession == null && retainedSession != null) {
             activeSession = retainedSession
             retainedSession = null
@@ -350,17 +406,56 @@ class MainActivity : ComponentActivity() {
                 val pendingFriendReq by AndroidFriendInbox.pendingFriendRequest.collectAsState()
                 val pendingConnApproval by VeloxScreenHostService.pendingConnectionApproval.collectAsState()
                 val pendingRemoteCapture by PendingRemoteCaptureBridge.pendingRequest.collectAsState()
+                val pendingBiometric by PendingCompanionV3PromptBridge.pendingBiometric.collectAsState()
+                val pendingWebcamPerm by PendingCompanionV3PromptBridge.pendingWebcamPerm.collectAsState()
+                val pendingWebcamForeground by PendingCompanionV3PromptBridge.pendingWebcamForeground.collectAsState()
                 val companionState by CompanionSessionManager.state.collectAsState()
                 val companionSession = (companionState as? CompanionLinkState.Connected)?.session
                     ?.takeUnless { it.isClosed || it.disconnectReason.value != null }
 
                 LaunchedEffect(pendingRemoteCapture, currentSession, companionSession) {
-                    if (pendingRemoteCapture == null) return@LaunchedEffect
-                    val req = PendingRemoteCaptureBridge.consumePendingRequest() ?: return@LaunchedEffect
-                    val live = listOfNotNull(currentSession, companionSession)
-                        .firstOrNull { !it.isClosed && it.disconnectReason.value == null && it.sessionId == req.sessionId }
+                    val peeked = pendingRemoteCapture ?: return@LaunchedEffect
+                    val live = resolveLiveSessionForPrompt(peeked.sessionId, currentSession, companionSession)
                         ?: return@LaunchedEffect
+                    val req = PendingRemoteCaptureBridge.consumePendingRequest() ?: return@LaunchedEffect
+                    if (req.sessionId != live.sessionId) return@LaunchedEffect
                     handleRemoteCaptureRequest(req, live)
+                }
+
+                LaunchedEffect(pendingBiometric, currentSession, companionSession) {
+                    val peeked = pendingBiometric ?: return@LaunchedEffect
+                    if (activeBiometricCancelSignal != null || activeLegacyBiometricChallenge != null) {
+                        return@LaunchedEffect
+                    }
+                    val live = resolveLiveSessionForPrompt(peeked.sessionId, currentSession, companionSession)
+                        ?: return@LaunchedEffect
+                    val challenge = PendingCompanionV3PromptBridge.consumeBiometricChallengeForSession(
+                        sessionId = live.sessionId,
+                        expectedHex = peeked.challengeHex,
+                    ) ?: return@LaunchedEffect
+                    handleBiometricUnlockChallenge(challenge, live)
+                }
+
+                LaunchedEffect(pendingWebcamPerm, currentSession, companionSession) {
+                    val peeked = pendingWebcamPerm ?: return@LaunchedEffect
+                    if (pendingWebcamPermRequest != null) return@LaunchedEffect
+                    val live = resolveLiveSessionForPrompt(peeked.sessionId, currentSession, companionSession)
+                        ?: return@LaunchedEffect
+                    val req = PendingCompanionV3PromptBridge.consumeWebcamPermissionRequestForSession(
+                        sessionId = live.sessionId,
+                    ) ?: return@LaunchedEffect
+                    handleWebcamPermissionRequest(req, live)
+                }
+
+                LaunchedEffect(pendingWebcamForeground, currentSession, companionSession) {
+                    val peeked = pendingWebcamForeground ?: return@LaunchedEffect
+                    if (!PendingCompanionV3PromptBridge.isActivityForeground()) return@LaunchedEffect
+                    val live = resolveLiveSessionForPrompt(peeked.sessionId, currentSession, companionSession)
+                        ?: return@LaunchedEffect
+                    val req = PendingCompanionV3PromptBridge.consumeWebcamForegroundRequestForSession(
+                        sessionId = live.sessionId,
+                    ) ?: return@LaunchedEffect
+                    live.resumeWebcamFromForeground(req)
                 }
 
                 if (!languageChosen && currentSession == null) {
@@ -724,12 +819,32 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         PendingRemoteCaptureBridge.setActivityForeground(true)
+        PendingCompanionV3PromptBridge.setActivityForeground(true)
         _isInPipMode.value = isInPictureInPictureMode
         AppUpdater.resumePendingInstallIfPermitted(this)
+        dispatchPendingCompanionPromptsOnResume()
+
+        val currentPermSnap = PhoneLinkPermissionsSnapshot.capture(applicationContext)
+        val prevPermSnap = lastPhoneLinkPermSnapshot
+        lastPhoneLinkPermSnapshot = currentPermSnap
+        if (prevPermSnap != null) {
+            val newlyGranted = (!prevPermSnap.galleryGranted && currentPermSnap.galleryGranted) ||
+                (!prevPermSnap.smsGranted && currentPermSnap.smsGranted) ||
+                (!prevPermSnap.contactsAndCallsGranted && currentPermSnap.contactsAndCallsGranted) ||
+                (!prevPermSnap.postNotificationsGranted && currentPermSnap.postNotificationsGranted) ||
+                (!prevPermSnap.notificationListenerEnabled && currentPermSnap.notificationListenerEnabled)
+            if (newlyGranted) {
+                if (!prevPermSnap.notificationListenerEnabled && currentPermSnap.notificationListenerEnabled) {
+                    VeloxPrefs.setNotificationBridgeEnabled(applicationContext, true)
+                }
+                ActiveClientSession.currentOrCompanion?.triggerImmediatePhoneLinkSync()
+            }
+        }
     }
 
     override fun onPause() {
         PendingRemoteCaptureBridge.setActivityForeground(false)
+        PendingCompanionV3PromptBridge.setActivityForeground(false)
         super.onPause()
     }
 
@@ -837,6 +952,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        if (isChangingConfigurations) {
+            requeueActiveBiometricForConfigChange()
+        }
         gamepadController.stopAllRumble()
         AndroidFriendInbox.onAppBackgrounded(isConfigChange = isChangingConfigurations)
         super.onStop()
@@ -870,8 +988,16 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (isChangingConfigurations) {
+            requeueActiveBiometricForConfigChange()
+        }
         val keepForActivityRecreation = isChangingConfigurations ||
-            (!isFinishing && (activeRemoteCapture != null || pendingCameraPermCapture != null))
+            (!isFinishing && (
+                activeRemoteCapture != null ||
+                    pendingCameraPermCapture != null ||
+                    pendingWebcamPermRequest != null ||
+                    activeLegacyBiometricChallenge != null
+                ))
         val session = activeSession
         activeSession = null
         activeSessionFromCompanion = false
@@ -910,8 +1036,88 @@ class MainActivity : ComponentActivity() {
             activeRemoteCapture?.let { runCatching { it.outputFile.delete() } }
             activeRemoteCapture = null
             pendingCameraPermCapture = null
+            pendingWebcamPermRequest = null
+            activeLegacyBiometricChallenge = null
+            activeBiometricChallenge = null
+            activeBiometricRotationSuppressor = null
+            runCatching { activeBiometricCancelSignal?.cancel() }
+            activeBiometricCancelSignal = null
         }
         super.onDestroy()
+    }
+
+    private fun resolveLiveSessionForPrompt(
+        targetSessionId: Long,
+        currentOverride: ActiveClientSession? = activeSession,
+        companionOverride: ActiveClientSession? = CompanionSessionManager.currentSession(),
+    ): ActiveClientSession? {
+        val primary = (currentOverride ?: retainedSession ?: companionOverride)
+            ?.takeIf { !it.isClosed && it.disconnectReason.value == null }
+        if (primary != null && primary.sessionId == targetSessionId) {
+            return primary
+        }
+        return listOfNotNull(
+            currentOverride,
+            retainedSession,
+            companionOverride,
+            CompanionSessionManager.currentSession(),
+        ).firstOrNull { candidate ->
+            !candidate.isClosed &&
+                candidate.disconnectReason.value == null &&
+                candidate.sessionId == targetSessionId
+        }
+    }
+
+    private fun dispatchPendingCompanionPromptsOnResume() {
+        PendingCompanionV3PromptBridge.peekWebcamForegroundRequest()?.let { peeked ->
+            val live = resolveLiveSessionForPrompt(peeked.sessionId)
+            if (live != null) {
+                val req = PendingCompanionV3PromptBridge.consumeWebcamForegroundRequestForSession(
+                    sessionId = live.sessionId,
+                )
+                if (req != null) {
+                    live.resumeWebcamFromForeground(req)
+                }
+            }
+        }
+        if (activeBiometricCancelSignal == null && activeLegacyBiometricChallenge == null) {
+            PendingCompanionV3PromptBridge.peekBiometricChallenge()?.let { peeked ->
+                val live = resolveLiveSessionForPrompt(peeked.sessionId)
+                if (live != null) {
+                    val challenge = PendingCompanionV3PromptBridge.consumeBiometricChallengeForSession(
+                        sessionId = live.sessionId,
+                        expectedHex = peeked.challengeHex,
+                    )
+                    if (challenge != null) {
+                        handleBiometricUnlockChallenge(challenge, live)
+                    }
+                }
+            }
+        }
+        if (pendingWebcamPermRequest == null) {
+            PendingCompanionV3PromptBridge.peekWebcamPermissionRequest()?.let { peeked ->
+                val live = resolveLiveSessionForPrompt(peeked.sessionId)
+                if (live != null) {
+                    val req = PendingCompanionV3PromptBridge.consumeWebcamPermissionRequestForSession(
+                        sessionId = live.sessionId,
+                    )
+                    if (req != null) {
+                        handleWebcamPermissionRequest(req, live)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun requeueActiveBiometricForConfigChange() {
+        val signal = activeBiometricCancelSignal ?: return
+        val challenge = activeBiometricChallenge ?: return
+        activeBiometricRotationSuppressor?.set(true)
+        activeBiometricChallenge = null
+        activeBiometricCancelSignal = null
+        activeBiometricRotationSuppressor = null
+        PendingCompanionV3PromptBridge.submitBiometricChallenge(challenge)
+        runCatching { signal.cancel() }
     }
 
     private fun handleRemoteCaptureRequest(
@@ -1020,8 +1226,208 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun handleWebcamPermissionRequest(
+        request: WebcamPermissionRequest,
+        session: ActiveClientSession,
+    ) {
+        val hasCameraPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasCameraPerm) {
+            session.resumeWebcamAfterPermissionGrant(request)
+            return
+        }
+        if (pendingWebcamPermRequest != null) return
+        pendingWebcamPermRequest = request
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            updatePipParams(autoEnter = false, videoSize = session.videoSize.value)
+        }
+        try {
+            webcamCameraPermLauncher.launch(Manifest.permission.CAMERA)
+        } catch (_: RuntimeException) {
+            pendingWebcamPermRequest = null
+            restoreAutoPipIfActive(session)
+        }
+    }
+
+    private fun handleBiometricUnlockChallenge(
+        challenge: BiometricUnlockChallenge,
+        session: ActiveClientSession,
+    ) {
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        if (keyguard == null || !keyguard.isDeviceSecure) {
+            session.respondBiometricUnlock(challenge.challengeNonce, approved = false)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            updatePipParams(autoEnter = false, videoSize = session.videoSize.value)
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            launchNativeBiometricPromptApi28(challenge, session)
+        } else {
+            launchLegacyConfirmDeviceCredential(challenge, session)
+        }
+    }
+
+    private fun launchNativeBiometricPromptApi28(
+        challenge: BiometricUnlockChallenge,
+        session: ActiveClientSession,
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            launchLegacyConfirmDeviceCredential(challenge, session)
+            return
+        }
+        activeBiometricRotationSuppressor?.set(true)
+        runCatching { activeBiometricCancelSignal?.cancel() }
+        val cancelSignal = CancellationSignal()
+        val suppressedForConfigChange = java.util.concurrent.atomic.AtomicBoolean(false)
+        activeBiometricCancelSignal = cancelSignal
+        activeBiometricChallenge = challenge
+        activeBiometricRotationSuppressor = suppressedForConfigChange
+        val executor = ContextCompat.getMainExecutor(this)
+        val completed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        fun clearActiveTrackingIfMine() {
+            if (activeBiometricCancelSignal === cancelSignal) {
+                activeBiometricCancelSignal = null
+                activeBiometricChallenge = null
+                activeBiometricRotationSuppressor = null
+            }
+        }
+
+        fun finishOnce(approved: Boolean) {
+            if (!completed.compareAndSet(false, true)) return
+            clearActiveTrackingIfMine()
+            if (suppressedForConfigChange.get() && !approved) {
+                // Cancelled due to Activity configuration change / rotation after re-queuing
+                // `challenge` in `PendingCompanionV3PromptBridge`: do NOT reject on the PC!
+                return
+            }
+            if (approved) {
+                PendingCompanionV3PromptBridge.consumeBiometricChallengeForSession(
+                    sessionId = session.sessionId,
+                    expectedHex = challenge.challengeHex,
+                )
+            }
+            restoreAutoPipIfActive(session)
+            session.respondBiometricUnlock(challenge.challengeNonce, approved = approved)
+        }
+
+        try {
+            val builder = BiometricPrompt.Builder(this)
+                .setTitle(tr("Conferma sblocco PC con impronta"))
+                .setDescription(challenge.reason)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                builder.setAllowedAuthenticators(
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                        BiometricManager.Authenticators.DEVICE_CREDENTIAL,
+                )
+            } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+                @Suppress("DEPRECATION")
+                builder.setDeviceCredentialAllowed(true)
+            } else {
+                builder.setNegativeButton(tr("Annulla"), executor) { _, _ ->
+                    finishOnce(false)
+                }
+            }
+            val prompt = builder.build()
+            prompt.authenticate(
+                cancelSignal,
+                executor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                        finishOnce(true)
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                        if (suppressedForConfigChange.get()) {
+                            completed.set(true)
+                            clearActiveTrackingIfMine()
+                            return
+                        }
+                        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.P &&
+                            (errorCode == BiometricPrompt.BIOMETRIC_ERROR_NO_BIOMETRICS ||
+                                errorCode == BiometricPrompt.BIOMETRIC_ERROR_HW_NOT_PRESENT) &&
+                            completed.compareAndSet(false, true)
+                        ) {
+                            clearActiveTrackingIfMine()
+                            launchLegacyConfirmDeviceCredential(challenge, session)
+                            return
+                        }
+                        finishOnce(false)
+                    }
+                },
+            )
+        } catch (_: RuntimeException) {
+            if (completed.compareAndSet(false, true)) {
+                clearActiveTrackingIfMine()
+                launchLegacyConfirmDeviceCredential(challenge, session)
+            }
+        }
+    }
+
+    private fun launchLegacyConfirmDeviceCredential(
+        challenge: BiometricUnlockChallenge,
+        session: ActiveClientSession,
+    ) {
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        @Suppress("DEPRECATION")
+        val confirmIntent = keyguard?.createConfirmDeviceCredentialIntent(
+            tr("Conferma sblocco PC con impronta"),
+            challenge.reason,
+        )
+        if (confirmIntent == null) {
+            restoreAutoPipIfActive(session)
+            session.respondBiometricUnlock(challenge.challengeNonce, approved = false)
+            return
+        }
+        activeLegacyBiometricChallenge = challenge
+        try {
+            legacyConfirmCredentialLauncher.launch(confirmIntent)
+        } catch (_: RuntimeException) {
+            activeLegacyBiometricChallenge = null
+            restoreAutoPipIfActive(session)
+            session.respondBiometricUnlock(challenge.challengeNonce, approved = false)
+        }
+    }
+
     private fun handleIncomingIntent(incoming: Intent?) {
         if (incoming == null) return
+        if (incoming.action == VeloxPhoneLinkService.ACTION_OPEN_GAMEPAD) {
+            setIntent(Intent(Intent.ACTION_MAIN))
+            VeloxPhoneLinkService.setPcGamepadQuickOpenRequested(applicationContext, false)
+            val current = activeSession?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+            if (current != null) {
+                current.setRemoteInputMode(FfiAetherRemoteInputMode.GAMEPAD_ONLY)
+                current.sendNeutralGamepadState(0)
+            } else {
+                val promoted = CompanionSessionManager.promoteToInteractive(
+                    FfiAetherRemoteInputMode.GAMEPAD_ONLY,
+                )
+                if (promoted != null) {
+                    pendingHomeMessage = null
+                    promoted.initializeContext(applicationContext)
+                    promoted.sendNeutralGamepadState(0)
+                    lastReconnectFactory = CompanionSessionManager.currentReconnectFactory()
+                    activeSessionFromCompanion = true
+                    activeSession = promoted
+                    liveSessionRef = promoted
+                    syncQuickSettingsTile(promoted)
+                    VeloxQuickWidgetProvider.refreshAll(applicationContext)
+                }
+            }
+            return
+        }
+        if (incoming.action == PendingCompanionV3PromptBridge.ACTION_BIOMETRIC_UNLOCK ||
+            incoming.action == PendingCompanionV3PromptBridge.ACTION_WEBCAM_PERMISSION ||
+            incoming.action == PendingCompanionV3PromptBridge.ACTION_WEBCAM_FOREGROUND
+        ) {
+            setIntent(Intent(Intent.ACTION_MAIN))
+            return
+        }
         val widgetAction = try {
             incoming.getStringExtra(VeloxQuickWidgetProvider.EXTRA_WIDGET_ACTION)
                 ?.trim()
@@ -1426,6 +1832,8 @@ class MainActivity : ComponentActivity() {
         private var retainedReconnectFactory: (suspend () -> Result<ActiveClientSession>)? = null
         private var activeRemoteCapture: ActiveRemoteCapture? = null
         private var pendingCameraPermCapture: RemoteCaptureRequest? = null
+        private var pendingWebcamPermRequest: WebcamPermissionRequest? = null
+        private var activeLegacyBiometricChallenge: BiometricUnlockChallenge? = null
 
         @Volatile
         private var liveSessionRef: ActiveClientSession? = null

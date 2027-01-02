@@ -357,5 +357,45 @@ internal object I18nConnectTable {
             "Linked in background (0% video) — tap to unlink",
         "Collega il telefono in background (0% video, 0% GPU) all'ultimo PC associato quando è online, per Foto, SMS, Notifiche, Drop e Quick Actions." to
             "Automatically link your phone in the background (0% video, 0% GPU) to your last paired PC when online, for Photos, SMS, Notifications, Drop, and Quick Actions.",
+
+        // v0.26.0: Favorites, Guided Phone Link Onboarding, PC -> Phone Notifications & Velox Drive
+        "Aggiungi %s ai Preferiti" to "Add %s to Favorites",
+        "Rimuovi %s dai Preferiti" to "Remove %s from Favorites",
+        "★ %s aggiunto ai Preferiti" to "★ %s added to Favorites",
+        "%s rimosso dai Preferiti" to "%s removed from Favorites",
+        "Configura Collegamento al Telefono" to "Configure Phone Link",
+        "Configura" to "Configure",
+        "Permessi guidati e sincronizzazione istantanea Foto, SMS, Contatti, Chiamate e Notifiche." to
+            "Guided permissions and instant sync for Photos, SMS, Contacts, Calls, and Notifications.",
+        "Sincronizza istantaneamente Foto, SMS, Contatti, Chiamate e Notifiche con il tuo PC Windows a 0% consumo in standby." to
+            "Instantly sync Photos, SMS, Contacts, Calls, and Notifications with your Windows PC at 0% idle battery.",
+        "Galleria & Foto" to "Gallery & Photos",
+        "Anteprime istantanee e download foto recenti sul PC" to
+            "Instant thumbnails and recent photo downloads on PC",
+        "Messaggi SMS" to "SMS Messages",
+        "Conversazioni recenti e invio SMS dal PC" to "Recent threads and SMS sending from PC",
+        "Contatti & Chiamate" to "Contacts & Calls",
+        "Rubrica, avviso chiamate e risposta/rifiuto dal PC" to
+            "Contacts, call alerts, and answer/reject from PC",
+        "Notifiche & Risposte rapide" to "Notifications & Quick Replies",
+        "Bridge notifiche attivo con risposta rapida dal PC" to
+            "Notification bridge active with quick reply from PC",
+        "Richiede anche l'Accesso alle notifiche di Android" to
+            "Also requires Android Notification Access",
+        "Abilita Accesso alle notifiche" to "Enable Notification Access",
+        "Attiva sincronizzazione completa" to "Enable full sync",
+        "Sincronizzazione completa attiva ✓" to "Full sync active ✓",
+        "Continua" to "Continue",
+        "Più tardi" to "Later",
+        "Notifiche PC → Telefono" to "PC → Phone Notifications",
+        "Ricevi sul telefono gli avvisi e le notifiche inoltrate dal PC Velox collegato." to
+            "Receive alerts and notifications forwarded from your linked Velox PC on this phone.",
+        "Velox Drive" to "Velox Drive",
+        "Cartella condivisa bidirezionale automatica (Android/data/com.velox.remote/files/VeloxDrive) con il PC collegato." to
+            "Automatic two-way shared folder (Android/data/com.velox.remote/files/VeloxDrive) with your linked PC.",
+        "Sincronizza ora" to "Sync now",
+        "Sincronizzazione Velox Drive avviata" to "Velox Drive sync started",
+        "Collega prima un PC per sincronizzare Velox Drive." to
+            "Link a PC first to sync Velox Drive.",
     )
 }

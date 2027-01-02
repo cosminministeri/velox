@@ -119,6 +119,7 @@ import com.velox.remote.i18n.I18n
 import com.velox.remote.i18n.tr
 import com.velox.remote.i18n.trf
 import com.velox.remote.input.GamepadController
+import com.velox.remote.input.GyroGamepadSensor
 import com.velox.remote.input.KeyMapper
 import com.velox.remote.ui.theme.AetherActivePillBorder
 import com.velox.remote.ui.theme.AetherActivePillFill
@@ -246,6 +247,7 @@ fun RemoteControllerScreen(
     val haptic = LocalHapticFeedback.current
 
     val activeMode by session.remoteInputMode.collectAsState()
+    val pcRequestedGamepad by session.pcRequestedGamepadMode.collectAsState()
     var deckSelected by remember(session) { mutableStateOf(false) }
     val effectiveTab = if (deckSelected) {
         RemoteControllerTab.DECK
@@ -265,6 +267,21 @@ fun RemoteControllerScreen(
 
     var showImeBar by remember(session) { mutableStateOf(false) }
     var showDisconnectConfirm by remember(session) { mutableStateOf(false) }
+
+    LaunchedEffect(session, pcRequestedGamepad) {
+        if (pcRequestedGamepad == true) {
+            showImeBar = false
+            deckSelected = false
+            if (session.remoteInputMode.value != FfiAetherRemoteInputMode.GAMEPAD_ONLY) {
+                session.setRemoteInputMode(FfiAetherRemoteInputMode.GAMEPAD_ONLY)
+            }
+            session.sendNeutralGamepadState(0)
+            session.clearPcRequestedGamepadMode()
+        } else if (pcRequestedGamepad == false) {
+            session.sendNeutralGamepadState(0)
+            session.clearPcRequestedGamepadMode()
+        }
+    }
 
     // Transparent Wi-Fi <-> 5G Roaming Auto-Reconnect state
     var userInitiatedDisconnect by remember(session) { mutableStateOf(false) }
@@ -502,6 +519,7 @@ fun RemoteControllerScreen(
                             RemoteControllerTab.GAMEPAD -> {
                                 deckSelected = false
                                 session.setRemoteInputMode(FfiAetherRemoteInputMode.GAMEPAD_ONLY)
+                                session.sendNeutralGamepadState(0)
                             }
 
                             RemoteControllerTab.DECK -> {
@@ -1680,6 +1698,9 @@ private class VirtualGamepadStateHolder(
     private var thumbLy: Short = 0
     private var thumbRx: Short = 0
     private var thumbRy: Short = 0
+    private var touchLeftStickActive: Boolean = false
+    private var gyroEnabledFlag: Boolean = false
+    private var gyroSteerX: Short = 0
 
     fun setButton(bit: Int, pressed: Boolean) {
         val snapshot = synchronized(lock) {
@@ -1706,18 +1727,40 @@ private class VirtualGamepadStateHolder(
         session.sendGamepadState(snapshot)
     }
 
-    fun setStick(isLeft: Boolean, xNorm: Float, yNormScreen: Float) {
+    fun setStick(isLeft: Boolean, xNorm: Float, yNormScreen: Float, touchActive: Boolean = true) {
         val (sx, sy) = mapStickVector(xNorm, yNormScreen)
         val snapshot = synchronized(lock) {
             if (isLeft) {
-                if (thumbLx == sx && thumbLy == sy) return
-                thumbLx = sx
-                thumbLy = sy
+                touchLeftStickActive = touchActive
+                val effectiveLx = if (touchActive) {
+                    sx
+                } else if (gyroEnabledFlag) {
+                    gyroSteerX
+                } else {
+                    0
+                }
+                val effectiveLy = if (touchActive) sy else 0
+                if (thumbLx == effectiveLx && thumbLy == effectiveLy) return
+                thumbLx = effectiveLx
+                thumbLy = effectiveLy
             } else {
                 if (thumbRx == sx && thumbRy == sy) return
                 thumbRx = sx
                 thumbRy = sy
             }
+            buildStateLocked()
+        }
+        session.sendGamepadState(snapshot)
+    }
+
+    fun setGyroSteer(steerX: Short, enabled: Boolean) {
+        val snapshot = synchronized(lock) {
+            gyroEnabledFlag = enabled
+            gyroSteerX = if (enabled) steerX else 0
+            if (touchLeftStickActive) return
+            val targetLx: Short = if (enabled) gyroSteerX else 0
+            if (thumbLx == targetLx) return
+            thumbLx = targetLx
             buildStateLocked()
         }
         session.sendGamepadState(snapshot)
@@ -1732,6 +1775,8 @@ private class VirtualGamepadStateHolder(
             thumbLy = 0
             thumbRx = 0
             thumbRy = 0
+            touchLeftStickActive = false
+            gyroSteerX = 0
             buildStateLocked()
         }
         session.sendGamepadState(neutral)
@@ -1773,7 +1818,56 @@ private fun VirtualGamepadControllerTab(
     session: ActiveClientSession,
     lifecycleOwner: androidx.lifecycle.LifecycleOwner,
 ) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val stateHolder = remember(session) { VirtualGamepadStateHolder(session) }
+    var gyroEnabled by remember(session) { mutableStateOf(false) }
+    val gyroSensor = remember(context, stateHolder) {
+        GyroGamepadSensor(context) { steerX ->
+            stateHolder.setGyroSteer(steerX, enabled = true)
+        }
+    }
+
+    // Immediately transmit a neutral Xbox 360 state at t = 0 ms so Windows ViGEmBus plugs
+    // "Controller (Xbox 360 For Windows)" into joy.cpl and XInput immediately upon opening Gamepad.
+    LaunchedEffect(stateHolder) {
+        stateHolder.resetToNeutral()
+    }
+
+    // Strict 0% idle battery guarantee: register GyroGamepadSensor ONLY while gyroEnabled == true
+    // AND lifecycle is RESUMED; always unregister on toggle off, ON_PAUSE, ON_STOP, and onDispose.
+    DisposableEffect(gyroEnabled, lifecycleOwner, gyroSensor) {
+        if (gyroEnabled && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            gyroSensor.start()
+        } else {
+            gyroSensor.stop()
+            stateHolder.setGyroSteer(0, enabled = false)
+        }
+        val gyroObserver = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    if (gyroEnabled) {
+                        gyroSensor.start()
+                    }
+                }
+
+                Lifecycle.Event.ON_PAUSE,
+                Lifecycle.Event.ON_STOP,
+                -> {
+                    gyroSensor.stop()
+                    stateHolder.setGyroSteer(0, enabled = false)
+                }
+
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(gyroObserver)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(gyroObserver)
+            gyroSensor.stop()
+            stateHolder.setGyroSteer(0, enabled = false)
+        }
+    }
 
     // Always neutralize gamepad state when leaving tab, switching screens, or pausing activity.
     DisposableEffect(stateHolder, lifecycleOwner) {
@@ -1842,6 +1936,66 @@ private fun VirtualGamepadControllerTab(
                 )
             }
 
+            // Gyroscope tilt steering controls (0% battery when OFF)
+            if (gyroSensor.isAvailable) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val next = !gyroEnabled
+                            gyroEnabled = next
+                            if (!next) {
+                                gyroSensor.stop()
+                                stateHolder.setGyroSteer(0, enabled = false)
+                            }
+                        },
+                        shape = AetherPillShape,
+                        color = if (gyroEnabled) {
+                            AetherActivePillFill
+                        } else {
+                            VeloxColors.GlassBase.copy(alpha = 0.76f)
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (gyroEnabled) AetherActivePillBorder else VeloxColors.GlassBorderMid,
+                        ),
+                    ) {
+                        Text(
+                            text = if (gyroEnabled) "◎ ${tr("Giroscopio")}: ON" else "◎ ${tr("Giroscopio")}",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (gyroEnabled) VeloxColors.CyanOnContainer else VeloxColors.TextSecondary,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                            maxLines = 1,
+                        )
+                    }
+
+                    if (gyroEnabled) {
+                        Surface(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                gyroSensor.recenter()
+                                stateHolder.setGyroSteer(0, enabled = true)
+                            },
+                            shape = AetherPillShape,
+                            color = VeloxColors.GlassBase.copy(alpha = 0.76f),
+                            border = BorderStroke(1.dp, GlassCardBorderBrush),
+                        ) {
+                            Text(
+                                text = tr("Centra"),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = VeloxColors.TextPrimary,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+
             // Main multi-touch deck
             if (isLandscape) {
                 Row(
@@ -1863,7 +2017,13 @@ private fun VirtualGamepadControllerTab(
                             label = "LS",
                             size = stickSize,
                             onStickChanged = { x, y ->
-                                stateHolder.setStick(isLeft = true, xNorm = x, yNormScreen = y)
+                                val active = x != 0f || y != 0f
+                                stateHolder.setStick(
+                                    isLeft = true,
+                                    xNorm = x,
+                                    yNormScreen = y,
+                                    touchActive = active,
+                                )
                             },
                         )
                         GamepadDpadCluster(stateHolder = stateHolder)
@@ -1919,7 +2079,13 @@ private fun VirtualGamepadControllerTab(
                             label = "LS",
                             size = stickSize,
                             onStickChanged = { x, y ->
-                                stateHolder.setStick(isLeft = true, xNorm = x, yNormScreen = y)
+                                val active = x != 0f || y != 0f
+                                stateHolder.setStick(
+                                    isLeft = true,
+                                    xNorm = x,
+                                    yNormScreen = y,
+                                    touchActive = active,
+                                )
                             },
                         )
                         AnalogThumbStick(
@@ -2441,6 +2607,11 @@ internal fun StreamGamepadOverlay(
     modifier: Modifier = Modifier,
 ) {
     val stateHolder = remember(session) { VirtualGamepadStateHolder(session) }
+
+    // Plug Xbox 360 virtual controller into Windows ViGEmBus / XInput at t = 0 ms on overlay mount.
+    LaunchedEffect(stateHolder) {
+        stateHolder.resetToNeutral()
+    }
 
     DisposableEffect(stateHolder, lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->

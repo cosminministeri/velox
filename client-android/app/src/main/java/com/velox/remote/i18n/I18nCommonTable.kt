@@ -332,5 +332,39 @@ internal object I18nCommonTable {
         "Collegamento a %s…" to "Linking to %s…",
         "Companion in avvio (0% video)" to "Starting Companion (0% video)",
         "Disconnessione in corso…" to "Disconnecting…",
+
+        // v0.26.0: Companion V3, Gyroscope Gamepad, Webcam, Biometric Unlock & PC Notifications
+        "Gamepad Xbox 360 attivo sul PC · Tocca per aprire i controlli" to
+            "Xbox 360 Gamepad active on PC · Tap to open controls",
+        "Apri Gamepad" to "Open Gamepad",
+        "Giroscopio" to "Gyroscope",
+        "Centra" to "Recenter",
+        "Notifiche dal PC" to "PC Notifications",
+        "Mostra sul telefono le notifiche inoltrate dal PC Velox collegato." to
+            "Show notifications forwarded from your linked Velox PC on this phone.",
+        "Notifica dal PC" to "PC Notification",
+        "Sblocco biometrico Velox" to "Velox Biometric Unlock",
+        "Richieste di verifica biometrica inviate dal tuo PC Velox." to
+            "Biometric verification requests sent from your Velox PC.",
+        "Sblocco biometrico richiesto dal PC" to "Biometric unlock requested by PC",
+        "Conferma sblocco PC con impronta" to "Confirm PC unlock with fingerprint",
+        "Verifica" to "Verify",
+        "Webcam PC richiesta" to "PC Webcam requested",
+        "Tocca per consentire la fotocamera e avviare la Webcam Android sul PC." to
+            "Tap to allow camera access and start Android Webcam on your PC.",
+        "Consenti" to "Allow",
+        "Velox Camera" to "Velox Camera",
+        "Richieste di accesso e avvio fotocamera inviate dal tuo PC Velox." to
+            "Camera access and startup requests sent from your Velox PC.",
+        "Velox Camera richiesta dal PC" to "Velox Camera requested by PC",
+        "Tocca per aprire Velox in primo piano e avviare la fotocamera sul PC." to
+            "Tap to bring Velox to the foreground and start the camera on your PC.",
+        "Avvia fotocamera" to "Start camera",
+        "Fotocamera bloccata dalle impostazioni privacy di Android." to
+            "Camera is blocked by Android privacy settings.",
+        "Fotocamera attualmente in uso da un'altra app." to
+            "Camera is currently in use by another app.",
+        "Impossibile avviare Velox Camera sul telefono." to
+            "Unable to start Velox Camera on this phone.",
     )
 }

@@ -452,6 +452,81 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         "Operazione non riuscita" => "Operation failed",
         "QR di collegamento aggiornato." => "Link QR code refreshed.",
 
+        // ── v0.26.0: Favorites, Phone Hub, Gamepad, Webcam, Velox Drive, Biometric & Near-Lock ─
+        "Preferiti" => "Favorites",
+        "Aggiungi ai Preferiti" => "Add to Favorites",
+        "Rimuovi dai Preferiti" => "Remove from Favorites",
+        "Aggiunto ai Preferiti ★" => "Added to Favorites ★",
+        "Rimosso dai Preferiti" => "Removed from Favorites",
+        "Controller Xbox 360 attivo" => "Xbox 360 Controller active",
+        "Driver Xbox (ViGEmBus) pronto" => "Xbox driver (ViGEmBus) ready",
+        "Driver Xbox (ViGEmBus) già attivo" => "Xbox driver (ViGEmBus) already active",
+        "Driver Xbox installato, riavvio richiesto" => "Xbox driver installed, reboot required",
+        "Installazione driver Xbox (ViGEmBus)…" => "Installing Xbox driver (ViGEmBus)…",
+        "Modalità Gamepad Xbox attivata" => "Xbox Gamepad mode enabled",
+        "Modalità Gamepad Xbox disattivata" => "Xbox Gamepad mode disabled",
+        "Velox Camera attiva · URL MJPEG copiato" => "Velox Camera active · MJPEG URL copied",
+        "Velox Camera disattivata" => "Velox Camera disabled",
+        "Chiamata accettata sul telefono" => "Call answered on phone",
+        "Chiamata rifiutata sul telefono" => "Call declined on phone",
+        "Suoneria chiamata silenziata" => "Call ringer silenced",
+        "Avvio app richiesto sul telefono…" => "Requested app launch on phone…",
+        "Aggiornamento elenco app richiesto…" => "Requested phone app list refresh…",
+        "Verifica impronta inviata al telefono…" => "Fingerprint verification sent to phone…",
+        "Sincronizzazione in corso…" => "Sync in progress…",
+        "Sincronizzazione Velox Drive avviata…" => "Velox Drive sync started…",
+        "Cartella Velox Drive non disponibile" => "Velox Drive folder unavailable",
+        "Cartella Velox Drive aperta" => "Velox Drive folder opened",
+        "Impossibile aprire la cartella Velox Drive." => "Unable to open Velox Drive folder.",
+        "File ricevuti su PC" => "Files received on PC",
+        "File ricevuto su PC" => "File received on PC",
+        "Trasferimento completato su PC" => "Transfer completed on PC",
+        "File pronti per il lancio sul bordo KVM" => "Files staged for KVM edge flick",
+        "Modalità schermo aggiornata: Specchia" => "Screen mode updated: Mirror",
+        "Modalità schermo aggiornata: Estendi (2° Monitor)" => {
+            "Screen mode updated: Extend (2nd Monitor)"
+        }
+        "Notifiche PC → Telefono attivate" => "PC → Phone notifications enabled",
+        "Notifiche PC → Telefono disattivate" => "PC → Phone notifications disabled",
+        "Near-Lock attivato (blocco PC su disconnessione telefono)" => {
+            "Near-Lock enabled (locks PC when phone disconnects)"
+        }
+        "Near-Lock disattivato" => "Near-Lock disabled",
+        "Velox Drive attivato" => "Velox Drive enabled",
+        "Velox Drive disattivato" => "Velox Drive disabled",
+        "File pronti per il lancio KVM sul bordo schermo" => {
+            "Files ready for KVM edge flick"
+        }
+        "Nessun telefono collegato" => "No phone linked",
+        "Sincronizzazione cartella disattivata" => "Folder sync disabled",
+        "Cartella Documents\\Velox Drive pronta" => "Documents\\Velox Drive folder ready",
+        "Identità verificata dal telefono" => "Identity verified by phone",
+        "In attesa di impronta sul telefono…" => "Waiting for fingerprint on phone…",
+        "Verifica biometrica rifiutata" => "Biometric verification rejected",
+        "Richiedi conferma impronta sul telefono collegato" => {
+            "Request fingerprint confirmation on linked phone"
+        }
+        "Risposta chiamata inviata al telefono…" => "Call answer sent to phone…",
+        "Installazione driver Xbox ViGEm in corso…" => "Installing Xbox ViGEm driver…",
+        "Installazione driver Xbox ViGEm avviata…" => "Xbox ViGEm driver installation started…",
+        "Controller Xbox 360 scollegato" => "Xbox 360 Controller unplugged",
+        "Modalità schermo impostata su Specchia" => "Screen mode set to Mirror",
+        "Modalità Estendi attiva (2° monitor automatico alla connessione)" => {
+            "Extend mode active (auto 2nd monitor on connect)"
+        }
+        "Modalità Estendi selezionata · Installa Virtual Display nelle Impostazioni" => {
+            "Extend mode selected · Install Virtual Display in Settings"
+        }
+        "Near-Lock attivo: il PC si bloccherà se il telefono si disconnette" => {
+            "Near-Lock active: PC will lock if your phone disconnects"
+        }
+        "Cartella Velox Drive aperta in Esplora file" => {
+            "Velox Drive folder opened in File Explorer"
+        }
+        "Richiesta verifica impronta inviata al telefono…" => {
+            "Fingerprint verification request sent to phone…"
+        }
+
         _ => return None,
     })
 }

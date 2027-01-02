@@ -3906,6 +3906,13 @@ fn run_connect_session(opts: ConnectOptions) -> Result<(), ClientError> {
                             );
                             None
                         }
+                        Some(ClientEvent::CompanionV3(packet)) => {
+                            tracing::debug!(
+                                schema_version = packet.schema_version,
+                                "received CompanionV3 event in Windows viewer (ignored)"
+                            );
+                            None
+                        }
                         Some(ClientEvent::HostWolInfo {
                             mac_address,
                             lan_ip,

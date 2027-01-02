@@ -175,18 +175,20 @@ class VeloxQuickWidgetProvider : AppWidgetProvider() {
             val lastEndpoint = VeloxPrefs.getLastHost(appCtx)
             val lastHost = lastEndpoint?.host?.trim().orEmpty()
             val lastCert = lastEndpoint?.certSha256?.trim().orEmpty()
+            val favoriteCandidates = candidates.filter { it.isFavorite }
+            val pool = if (favoriteCandidates.isNotEmpty()) favoriteCandidates else candidates
             if (lastCert.isNotEmpty()) {
-                candidates.firstOrNull {
+                pool.firstOrNull {
                     it.certSha256.equals(lastCert, ignoreCase = true)
                 }?.let { return it }
             }
             if (lastHost.isNotEmpty()) {
-                candidates.firstOrNull {
+                pool.firstOrNull {
                     it.lanIp.equals(lastHost, ignoreCase = true) ||
                         it.tailscaleIp.equals(lastHost, ignoreCase = true)
                 }?.let { return it }
             }
-            return candidates.firstOrNull()
+            return pool.firstOrNull()
         }
 
         fun refreshAll(context: Context) {

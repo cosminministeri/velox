@@ -19,6 +19,7 @@ pub mod security;
 pub mod settings;
 pub mod stats;
 pub mod transport;
+pub mod velox_drive;
 pub mod web_portal;
 pub mod wol;
 
@@ -29,15 +30,17 @@ pub use drop_store::{DropEntry, DropStore, DROP_STORE_FILENAME, MAX_DROP_ENTRIES
 pub use otp::extract_otp_code;
 pub use protocol::{
     decode_gamepad_datagram, decode_mic_datagram, encode_gamepad_datagram, encode_mic_datagram,
-    AetherCallState, AetherClipboardPayload, AetherContactEntry, AetherDeviceTelemetry,
+    AetherCallControlAction, AetherCallState, AetherClipboardPayload, AetherCompanionPacket,
+    AetherCompanionPayload, AetherContactEntry, AetherDeviceTelemetry, AetherDriveEntry,
     AetherDropKind, AetherDropMessage, AetherFileTransferAction, AetherFileTransferControl,
     AetherKvmAction, AetherKvmControl, AetherKvmEdge, AetherMediaControl,
     AetherMediaPlaybackState, AetherNetworkKind, AetherNotificationAction,
-    AetherNotificationBridge, AetherPhoneAction, AetherPhoneControl, AetherPhoneData,
-    AetherPhoneDataPayload, AetherPhotoItem, AetherRemoteCaptureMode, AetherRemoteInputControl,
-    AetherRemoteInputMode, AetherRezumeHandoff, AetherRezumeKind, AetherRingerMode,
-    AetherSmsMessage, AetherSmsThread, ChromaMode, CodecId, CursorShapeData, GamepadState,
-    AETHER_CONTROL_SCHEMA_VERSION, GAMEPAD_DATAGRAM_LEN, GAMEPAD_DATAGRAM_MAGIC,
+    AetherNotificationBridge, AetherPhoneAction, AetherPhoneAppEntry, AetherPhoneControl,
+    AetherPhoneData, AetherPhoneDataPayload, AetherPhotoItem, AetherRemoteCaptureMode,
+    AetherRemoteInputControl, AetherRemoteInputMode, AetherRezumeHandoff, AetherRezumeKind,
+    AetherRingerMode, AetherSmsMessage, AetherSmsThread, ChromaMode, CodecId, CursorShapeData,
+    GamepadState, AETHER_COMPANION_V3_SCHEMA_VERSION, AETHER_CONTROL_SCHEMA_VERSION,
+    GAMEPAD_DATAGRAM_LEN, GAMEPAD_DATAGRAM_MAGIC,
     MAX_AETHER_APP_NAME_BYTES, MAX_AETHER_ARTIST_BYTES, MAX_AETHER_CALLER_LABEL_BYTES,
     MAX_AETHER_CLIPBOARD_UTF8_BYTES, MAX_AETHER_CONTACTS_LIMIT, MAX_AETHER_CONTACTS_QUERY_BYTES,
     MAX_AETHER_CONTACT_NAME_BYTES, MAX_AETHER_DROP_FILE_NAME_BYTES, MAX_AETHER_DROP_TEXT_BYTES,
@@ -50,9 +53,11 @@ pub use protocol::{
     MAX_AETHER_PHOTO_THUMB_BYTES, MAX_AETHER_REPLY_TEXT_BYTES, MAX_AETHER_REZUME_PAYLOAD_BYTES,
     MAX_AETHER_ROOT_NAME_BYTES, MAX_AETHER_SEND_SMS_ADDRESS_BYTES, MAX_AETHER_SMS_ADDRESS_BYTES,
     MAX_AETHER_SMS_BODY_BYTES, MAX_AETHER_SMS_MESSAGES_PER_THREAD, MAX_AETHER_SMS_SNIPPET_BYTES,
-    MAX_AETHER_SMS_THREADS, MAX_AETHER_TITLE_BYTES, MAX_CONTROL_MESSAGE_BYTES,
-    MAX_CURSOR_RGBA_BYTES, MAX_CURSOR_SHAPE_DIM, MAX_GAMEPAD_CONTROLLERS, MAX_MIC_DATAGRAM_LEN,
-    MAX_MIC_OPUS_BYTES, MAX_PREAUTH_CONTROL_MESSAGE_BYTES, MIC_DATAGRAM_HEADER_LEN,
+    MAX_AETHER_SMS_THREADS, MAX_AETHER_TITLE_BYTES, MAX_APP_ICON_PNG_BYTES,
+    MAX_CONTROL_MESSAGE_BYTES, MAX_CURSOR_RGBA_BYTES, MAX_CURSOR_SHAPE_DIM,
+    MAX_DRIVE_MANIFEST_ENTRIES, MAX_DRIVE_REL_PATH_BYTES, MAX_GAMEPAD_CONTROLLERS,
+    MAX_MIC_DATAGRAM_LEN, MAX_MIC_OPUS_BYTES, MAX_PHONE_APPS_LIST,
+    MAX_PREAUTH_CONTROL_MESSAGE_BYTES, MAX_WEBCAM_JPEG_BYTES, MIC_DATAGRAM_HEADER_LEN,
     MIC_DATAGRAM_MAGIC,
 };
 pub use qr_share::{
@@ -68,14 +73,19 @@ pub use web_portal::{
     WEB_PORTAL_PAIR_LOCKOUT_SECS, WEB_PORTAL_PAIR_WINDOW_SECS, WEB_PORTAL_READ_TIMEOUT_SECS,
 };
 pub use settings::{
-    sanitize_muted_notification_app, UiAccentColor, UiStyleMode, UiThemeMode,
-    DEFAULT_KVM_ARRIVAL_GUARD_MS, DEFAULT_KVM_EDGE_RESISTANCE_MS, MAX_KVM_ARRIVAL_GUARD_MS,
-    MAX_KVM_EDGE_RESISTANCE_MS, MAX_MUTED_NOTIFICATION_APPS, MAX_MUTED_NOTIFICATION_APP_BYTES,
+    sanitize_muted_notification_app, AppSettings, ShareDisplayMode, UiAccentColor, UiStyleMode,
+    UiThemeMode, DEFAULT_KVM_ARRIVAL_GUARD_MS, DEFAULT_KVM_EDGE_RESISTANCE_MS,
+    MAX_KVM_ARRIVAL_GUARD_MS, MAX_KVM_EDGE_RESISTANCE_MS, MAX_MUTED_NOTIFICATION_APPS,
+    MAX_MUTED_NOTIFICATION_APP_BYTES,
+};
+pub use velox_drive::{
+    compute_drive_sync_plan, scan_drive_directory, validate_drive_rel_path, DriveSyncPlan,
+    MAX_DRIVE_SCAN_DEPTH, MAX_DRIVE_SINGLE_FILE_BYTES, MAX_DRIVE_TOTAL_BYTES,
 };
 pub use transport::{
     bind_dual_stack_udp, derive_relay_session_token, resolve_canonical_relay_token, AccessLevel,
-    ConnectedClientInfo, RelayUdpBridge, RELAY_HEADER_LEN, RELAY_MAGIC, RELAY_MAX_PACKET_BYTES,
-    RELAY_MAX_PAYLOAD_BYTES, RELAY_TOKEN_LEN,
+    ConnectedClientInfo, QuicClientHandle, RelayUdpBridge, RELAY_HEADER_LEN, RELAY_MAGIC,
+    RELAY_MAX_PACKET_BYTES, RELAY_MAX_PAYLOAD_BYTES, RELAY_TOKEN_LEN,
 };
 pub use wol::{compute_ipv4_subnet_broadcast, send_wake_on_lan_on_interfaces, WolLanInterface};
 

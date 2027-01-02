@@ -486,13 +486,14 @@ mod platform {
         ScannedBundle,
     };
     use velox_core::protocol::{
-        validate_safe_http_url, AetherCallState, AetherDropKind, AetherDropMessage,
-        AetherFileTransferAction, AetherFileTransferControl, AetherPhoneAction, AetherPhoneData,
-        AetherPhoneDataPayload, AetherRemoteCaptureMode, AetherRingerMode, AetherRezumeKind,
-        CodecId, ControlMessage, PlatformKind, RemoteMediaAction, AETHER_CONTROL_SCHEMA_VERSION,
+        validate_safe_http_url, AetherCallControlAction, AetherCallState, AetherDropKind,
+        AetherDropMessage, AetherFileTransferAction, AetherFileTransferControl, AetherPhoneAction,
+        AetherPhoneData, AetherPhoneDataPayload, AetherRemoteCaptureMode, AetherRingerMode,
+        AetherRezumeKind, CodecId, ControlMessage, PlatformKind, RemoteMediaAction,
+        AETHER_CONTROL_SCHEMA_VERSION,
     };
     use velox_core::qr_share::{QrSharePayload, QrShareSession};
-    use velox_core::settings::{UiStyleMode, UiThemeMode};
+    use velox_core::settings::{ShareDisplayMode, UiStyleMode, UiThemeMode};
     use velox_core::web_portal::WebPortalSession;
     use velox_core::PROTOCOL_VERSION;
 
@@ -514,33 +515,39 @@ mod platform {
         probe_unicast_velox_peers, DiscoveredNamePeer,
     };
     use crate::service::{
-        is_explorer_context_menu_installed, is_portable_mode, read_drop_inbox_ipc,
-        read_notifications_inbox_ipc, read_phone_data_state_ipc, read_phone_state_ipc,
-        read_rezume_inbox_ipc, take_explorer_action, take_otp_toast_ipc,
-        write_drop_history_protected, write_drop_push_request, write_notification_action_request,
-        write_phone_action_request, write_phone_data_request, write_rezume_push_request,
-        AetherPhoneStateIpc, ApprovalDecisionKind, ExplorerActionKind, HostFilePushRequest,
-        IpcBridgedNotification, IpcNotificationAction, IpcPhoneActionRequest, IpcPhoneDataRequest,
-        IpcRezumeItem, PendingApprovalDecision, PendingApprovalRequest, PhoneDataStateIpc,
-        CLIPBOARD_HISTORY_IPC_FILENAME, DROP_INBOX_FILENAME, NOTIFICATIONS_INBOX_FILENAME,
-        OTP_TOAST_FILENAME, PENDING_FRIEND_REQUESTS_FILENAME, PHONE_DATA_STATE_FILENAME,
-        PHONE_STATE_FILENAME, PHONE_THUMBS_DIRNAME, REZUME_INBOX_FILENAME,
+        create_local_auto_event, enqueue_companion_v3_command, is_explorer_context_menu_installed,
+        is_portable_mode, poll_companion_v3_state_event, read_companion_v3_state_ipc,
+        read_drop_inbox_ipc, read_notifications_inbox_ipc, read_phone_data_state_ipc,
+        read_phone_state_ipc, read_rezume_inbox_ipc, take_explorer_action, take_otp_toast_ipc,
+        try_open_webcam_frame_event_readonly, write_drop_history_protected,
+        write_drop_push_request, write_notification_action_request, write_phone_action_request,
+        write_phone_data_request, write_rezume_push_request, AdminEventHandle,
+        AetherPhoneStateIpc, ApprovalDecisionKind, CompanionV3StateIpc, ExplorerActionKind,
+        HostFilePushRequest, IpcBridgedNotification, IpcCompanionV3Command,
+        IpcNotificationAction, IpcPhoneActionRequest, IpcPhoneDataRequest, IpcRezumeItem,
+        PendingApprovalDecision, PendingApprovalRequest, PhoneDataStateIpc, WebcamShmSubscriber,
+        CLIPBOARD_HISTORY_IPC_FILENAME, COMPANION_V3_STATE_FILENAME, DROP_INBOX_FILENAME,
+        NOTIFICATIONS_INBOX_FILENAME, OTP_TOAST_FILENAME, PENDING_FRIEND_REQUESTS_FILENAME,
+        PHONE_DATA_STATE_FILENAME, PHONE_ICONS_DIRNAME, PHONE_STATE_FILENAME,
+        PHONE_THUMBS_DIRNAME, REZUME_INBOX_FILENAME,
     };
     use crate::telemetry::{classify_peer_network_kind, network_kind_badge_label};
     use crate::ui_d2d::{
         activity_search_box_rect, activity_search_edit_box_dip, compute_activity_max_scroll,
         compute_clipboard_tab_max_scroll, compute_drop_max_scroll, compute_home_max_scroll,
-        compute_notifications_max_scroll, compute_phone_contacts_max_scroll,
-        compute_phone_photos_max_scroll, compute_phone_sms_messages_max_scroll,
-        compute_phone_sms_threads_max_scroll, compute_settings_max_scroll,
-        compute_share_max_scroll, device_card_index_at_point, drop_input_bar_rect,
-        drop_input_edit_box_dip, hit_test, peer_name_matches_active, phone_sms_edit_box_dip,
-        phone_sms_panes, search_box_rect, search_edit_box_dip, window_controls_rect,
-        ActivityFilter, ActivityItemVm, BridgedNotificationVm, CardTransferVm, ClipboardEntryVm,
-        ClipboardSubTab, CloudSearchResultVm, D2dUiRenderer, DashboardHit, DashboardRenderVm,
-        DeviceCardVm, DeviceIconKind, DipRect, DropMessageVm, GuestInviteVm, HitRegion,
-        HomeScrollMetrics, ModalHit, ModalRenderVm, ModalVmKind, NavView, NowPlayingVm,
-        PendingApprovalVm, PendingCloudFriendVm, PhoneContactVm, PhonePhotoTileVm,
+        compute_notifications_max_scroll, compute_phone_apps_max_scroll,
+        compute_phone_contacts_max_scroll, compute_phone_photos_max_scroll,
+        compute_phone_sms_messages_max_scroll, compute_phone_sms_threads_max_scroll,
+        compute_settings_max_scroll, compute_share_max_scroll, device_card_index_at_point,
+        drop_input_bar_rect, drop_input_edit_box_dip, hit_test, peer_name_matches_active,
+        phone_apps_search_box_rect, phone_apps_search_edit_box_dip, phone_sms_edit_box_dip,
+        phone_sms_panes_with_call, search_box_rect, search_edit_box_dip,
+        sort_device_cards_favorites_first, window_controls_rect, ActivityFilter, ActivityItemVm,
+        BridgedNotificationVm, CardTransferVm, ClipboardEntryVm, ClipboardSubTab,
+        CloudSearchResultVm, D2dUiRenderer, DashboardHit, DashboardRenderVm, DeviceCardVm,
+        DeviceIconKind, DipRect, DropMessageVm, GuestInviteVm, HitRegion, HomeScrollMetrics,
+        ModalHit, ModalRenderVm, ModalVmKind, NavView, NowPlayingVm, PendingApprovalVm,
+        PendingCloudFriendVm, PhoneAppTileVm, PhoneContactVm, PhonePhotoTileVm,
         PhoneQuickStateVm, PhoneSmsMessageVm, PhoneSmsThreadVm, PhoneStageVm, PhoneSubTab,
         QrShareSessionVm, RezumeItemVm, ThemePalette, UiAnimState, UniversalConnectCtaVm,
         WebPortalSessionVm, DASHBOARD_H, DASHBOARD_MIN_H, DASHBOARD_MIN_W, DASHBOARD_W,
@@ -562,8 +569,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.25.0";
-    const WINDOW_TITLE: &str = "Velox v0.25.0";
+    const APP_VERSION_TAG: &str = "v0.26.0";
+    const WINDOW_TITLE: &str = "Velox v0.26.0";
     const VIRTUAL_DISPLAY_DRIVER_RELEASE_URL: &str =
         "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
@@ -589,6 +596,10 @@ mod platform {
     const WM_VELOX_QR_SHARE_READY: u32 = WM_APP + 18;
     const WM_VELOX_WEB_PORTAL_READY: u32 = WM_APP + 19;
     const WM_VELOX_NOTCHIE_ACTION: u32 = WM_APP + 20;
+    const WM_VELOX_PHONE_HUB_ACTION: u32 = WM_APP + 21;
+    const WM_VELOX_WEBCAM_FRAME: u32 = WM_APP + 22;
+    const WM_VELOX_PHONE_HUB_FILES_PICKED: u32 = WM_APP + 23;
+    const NIN_SELECT_MSG: u32 = 0x0400; // WM_USER + 0
     const HOTKEY_NOTCHIE_ID: i32 = 0x564E;
     const MAX_CARD_DROP_PATHS: usize = 64;
     const CARD_TRANSFER_BADGE_CLEAR_SECS: u64 = 4;
@@ -613,11 +624,12 @@ mod platform {
     const CMD_EXIT: usize = 1008;
     const CMD_INVITE_FRIEND: usize = 1010;
 
-    // Main window native EDIT control IDs (Home search, Activity filter, Drop composer, Phone SMS)
+    // Main window native EDIT control IDs (Home search, Activity filter, Drop composer, Phone SMS, Phone Apps)
     const ID_EDIT_SEARCH: usize = 2001;
     const ID_EDIT_ACTIVITY_SEARCH: usize = 2002;
     const ID_EDIT_DROP_INPUT: usize = 2003;
     const ID_EDIT_PHONE_SMS: usize = 2004;
+    const ID_EDIT_PHONE_APP_SEARCH: usize = 2005;
 
     // Modal native EDIT control IDs
     const ID_MODAL_EDIT_PRIMARY: usize = 3001;
@@ -1315,6 +1327,7 @@ mod platform {
                         icon,
                         online: *online,
                         saved: true,
+                        is_favorite: false,
                         can_wake,
                         latency_ms: telemetry.rtt_ms.map(u32::from),
                         rtt_ms: if *online { telemetry.rtt_ms } else { None },
@@ -1367,6 +1380,7 @@ mod platform {
                         icon,
                         online: peer.online,
                         saved: false,
+                        is_favorite: false,
                         can_wake: false,
                         latency_ms: peer.rtt_ms.map(u32::from),
                         rtt_ms: if peer.online { peer.rtt_ms } else { None },
@@ -1402,6 +1416,7 @@ mod platform {
                         icon,
                         online: peer.online,
                         saved: false,
+                        is_favorite: false,
                         can_wake: false,
                         latency_ms: None,
                         rtt_ms: None,
@@ -1416,6 +1431,66 @@ mod platform {
 
         // Surface Online devices first, then Saved ("I miei dispositivi") before discovered network peers.
         cards.sort_by_key(|c| (!c.online, !c.saved, c.index));
+        (cards, guests)
+    }
+
+    /// Derives a stable, bounded `<= 64`-char favorite key for any `ComboEntry` so both saved
+    /// friends (`velox_id`) and discovered LAN/Tailscale peers can be starred on Home.
+    fn combo_entry_favorite_key(item: &ComboEntry) -> Option<String> {
+        let raw = match item {
+            ComboEntry::RemoteFriend { entry, .. } | ComboEntry::LocalInvite { entry } => {
+                let id = entry.velox_id.trim();
+                if !id.is_empty() {
+                    id.to_ascii_uppercase()
+                } else {
+                    format!("SAVED-{}", normalize_device_key(&entry.name))
+                }
+            }
+            ComboEntry::DiscoveredPeer(peer) => {
+                if let Some(tag) = peer.user_tag.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    format!("TAG-{}", tag.to_ascii_uppercase())
+                } else {
+                    let nk = normalize_device_key(&peer.name);
+                    if nk.is_empty() {
+                        format!("IP-{}", peer.ip.trim())
+                    } else {
+                        format!("PEER-{}", nk.to_ascii_uppercase())
+                    }
+                }
+            }
+            ComboEntry::TailscalePeer(peer) => {
+                let nk = normalize_device_key(&peer.name);
+                if nk.is_empty() {
+                    format!("TS-{}", peer.ip.trim())
+                } else {
+                    format!("TS-{}", nk.to_ascii_uppercase())
+                }
+            }
+        };
+        let clean: String = raw
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let trimmed = clean.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    /// Builds Home device cards with `is_favorite` populated from `settings` and sorts starred
+    /// (`is_favorite == true`) devices FIRST while preserving online/saved ordering within each group.
+    fn build_home_cards_and_guests_vm_with_favorites(
+        items: &[ComboEntry],
+        search_query: &str,
+        settings: &VeloxSettings,
+    ) -> (Vec<DeviceCardVm>, Vec<GuestInviteVm>) {
+        let (mut cards, guests) = build_home_cards_and_guests_vm(items, search_query);
+        for card in &mut cards {
+            if let Some(key) = items.get(card.index).and_then(combo_entry_favorite_key) {
+                card.is_favorite = settings.is_device_favorite(&key);
+            }
+        }
+        sort_device_cards_favorites_first(&mut cards);
         (cards, guests)
     }
 
@@ -1817,6 +1892,7 @@ mod platform {
             .map(|c| c.index)
     }
 
+    #[cfg(test)]
     fn next_kvm_edge(edge: KvmEdge) -> KvmEdge {
         match edge {
             KvmEdge::Off => KvmEdge::Right,
@@ -1869,6 +1945,32 @@ mod platform {
         friends.first().map(|f| f.velox_id.clone())
     }
 
+    /// Prefers a favorited (`★`) saved device (preferring Windows PCs for KVM, then any favorited
+    /// friend) when `current` is `None` or no longer in `friends`.
+    fn resolve_valid_kvm_target_id_preferring_favorites(
+        current: Option<&str>,
+        friends: &[FriendEntry],
+        settings: &VeloxSettings,
+    ) -> Option<String> {
+        if let Some(cur) = current {
+            if friends.iter().any(|f| f.velox_id.eq_ignore_ascii_case(cur)) {
+                return Some(cur.to_owned());
+            }
+        }
+        if let Some(fav_pc) = friends.iter().find(|f| {
+            !f.os.eq_ignore_ascii_case("android") && settings.is_device_favorite(&f.velox_id)
+        }) {
+            return Some(fav_pc.velox_id.clone());
+        }
+        if let Some(fav_any) = friends
+            .iter()
+            .find(|f| settings.is_device_favorite(&f.velox_id))
+        {
+            return Some(fav_any.velox_id.clone());
+        }
+        resolve_valid_kvm_target_id(current, friends)
+    }
+
     fn overlay_client_settings(dst: &mut VeloxSettings, src: &VeloxSettings) {
         dst.client_graphics_engine = src.client_graphics_engine;
         dst.client_windowed_default = src.client_windowed_default;
@@ -1882,6 +1984,9 @@ mod platform {
         dst.client_target_fps = src.client_target_fps;
         dst.kvm_edge = src.kvm_edge;
         dst.kvm_target_velox_id = src.kvm_target_velox_id.clone();
+        dst.kvm_edge_resistance_ms = src.kvm_edge_resistance_ms;
+        dst.kvm_arrival_guard_ms = src.kvm_arrival_guard_ms;
+        dst.kvm_jump_hotkey_enabled = src.kvm_jump_hotkey_enabled;
     }
 
     fn overlay_user_local_settings(dst: &mut VeloxSettings, src: &VeloxSettings) {
@@ -1889,6 +1994,10 @@ mod platform {
         dst.start_minimized = src.start_minimized;
         dst.close_to_tray = src.close_to_tray;
         dst.ui_language = src.ui_language;
+        dst.ui_theme_mode = src.ui_theme_mode;
+        dst.notchie_enabled = src.notchie_enabled;
+        dst.near_lock_on_phone_disconnect = src.near_lock_on_phone_disconnect;
+        dst.favorite_device_ids = src.favorite_device_ids.clone();
     }
 
     fn overlay_host_settings(dst: &mut VeloxSettings, src: &VeloxSettings) {
@@ -1908,6 +2017,11 @@ mod platform {
         dst.cloud_signaling_url = src.cloud_signaling_url.clone();
         dst.start_minimized = src.start_minimized;
         dst.close_to_tray = src.close_to_tray;
+        dst.share_display_mode = src.share_display_mode;
+        dst.pc_to_phone_notifications = src.pc_to_phone_notifications;
+        dst.near_lock_on_phone_disconnect = src.near_lock_on_phone_disconnect;
+        dst.velox_drive_enabled = src.velox_drive_enabled;
+        dst.velox_drive_auto_sync = src.velox_drive_auto_sync;
     }
 
     pub(super) fn load_effective_settings_for_startup(config_dir: &Path) -> VeloxSettings {
@@ -2448,7 +2562,37 @@ mod platform {
     }
 
     /// Returns the display name of the first saved Android phone in `combo_items`, if any.
+    #[cfg(test)]
     fn find_paired_phone_name(combo_items: &[ComboEntry]) -> Option<String> {
+        combo_items.iter().find_map(|item| match item {
+            ComboEntry::RemoteFriend { entry, .. }
+                if entry.os.eq_ignore_ascii_case("android") =>
+            {
+                let name = entry.name.trim();
+                (!name.is_empty()).then(|| name.to_owned())
+            }
+            _ => None,
+        })
+    }
+
+    /// Returns the display name of the preferred saved Android phone in `combo_items`,
+    /// preferring any favorited (`★`) Android phone first.
+    fn find_paired_phone_name_preferring_favorites(
+        combo_items: &[ComboEntry],
+        settings: &VeloxSettings,
+    ) -> Option<String> {
+        if let Some(fav_name) = combo_items.iter().find_map(|item| match item {
+            ComboEntry::RemoteFriend { entry, .. }
+                if entry.os.eq_ignore_ascii_case("android")
+                    && settings.is_device_favorite(&entry.velox_id) =>
+            {
+                let name = entry.name.trim();
+                (!name.is_empty()).then(|| name.to_owned())
+            }
+            _ => None,
+        }) {
+            return Some(fav_name);
+        }
         combo_items.iter().find_map(|item| match item {
             ComboEntry::RemoteFriend { entry, .. }
                 if entry.os.eq_ignore_ascii_case("android") =>
@@ -3181,11 +3325,23 @@ mod platform {
         phone_sms_threads_scroll_y: f32,
         phone_sms_messages_scroll_y: f32,
         phone_contacts_scroll_y: f32,
+        phone_apps_scroll_y: f32,
+        phone_app_search_query: String,
+        phone_app_search_focused: bool,
+        suppress_phone_app_search_change: bool,
+        last_phone_app_search_layout: Option<(i32, i32, bool, bool)>,
+        last_phone_app_search_visible: Option<bool>,
         phone_feedback: String,
         phone_feedback_is_err: bool,
         phone_backup_queue: Vec<String>,
         phone_backup_active_id: Option<String>,
         phone_req_seq: u64,
+        companion_v3_state: CompanionV3StateIpc,
+        last_companion_v3_ipc_stamp: Option<(u64, std::time::SystemTime)>,
+        last_near_lock_seq: u64,
+        webcam_was_active_ipc: bool,
+        kvm_was_engaged: bool,
+        phone_hub_drop_feedback: Option<(String, bool, Instant)>,
         drag_hover_card_index: Option<usize>,
         pending_approval: Option<PendingApprovalRequest>,
         last_decided_approval_id: Option<String>,
@@ -3266,6 +3422,7 @@ mod platform {
         edit_activity_search: HWND,
         edit_drop_input: HWND,
         edit_phone_sms: HWND,
+        edit_phone_app_search: HWND,
         hwnd_slot: Arc<AtomicIsize>,
         connected_client: Arc<Mutex<Option<String>>>,
         connected_session: Arc<Mutex<Option<crate::session_badge::RemoteSessionBadgeInfo>>>,
@@ -3277,6 +3434,12 @@ mod platform {
         notchie_action_queue: Arc<Mutex<Vec<crate::notchie::NotchieAction>>>,
         last_notchie_snapshot: RefCell<Option<crate::notchie::NotchieSnapshot>>,
         notchie_hotkey_registered: Cell<bool>,
+        phone_hub: RefCell<Option<crate::phone_hub::PhoneHubController>>,
+        phone_hub_action_queue: Arc<Mutex<Vec<crate::phone_hub::PhoneHubAction>>>,
+        phone_hub_picker_result: Arc<Mutex<Option<Vec<PathBuf>>>>,
+        webcam_controller: Arc<crate::webcam_window::WebcamWindowController>,
+        webcam_shm_sub: RefCell<WebcamShmSubscriber>,
+        webcam_watch_wake_event: Option<Arc<AdminEventHandle>>,
         client_feedback: Arc<Mutex<ClientFeedbackState>>,
         update_ui: Arc<Mutex<UpdateUiState>>,
         peer_refresh_state: Arc<Mutex<PeerRefreshState>>,
@@ -3997,7 +4160,11 @@ mod platform {
             &st.discovered_velox_peers,
             &st.tailscale_peers,
         );
-        let (cards, guests) = build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+        let (cards, guests) = build_home_cards_and_guests_vm_with_favorites(
+            &st.combo_items,
+            &st.search_query,
+            &st.settings,
+        );
         let own_tag = st
             .live
             .user_tag
@@ -4928,6 +5095,90 @@ mod platform {
             clamp_dashboard_scrolls(ctx);
         }
         (dirty, otp_balloon)
+    }
+
+    fn send_companion_v3_cmd_from_ui(
+        ctx: &DashboardContext,
+        command: IpcCompanionV3Command,
+    ) -> Result<(), String> {
+        let target_cid = {
+            let st = ctx.state.borrow();
+            st.phone_state
+                .as_ref()
+                .map(|s| s.client_id)
+                .or_else(|| st.phone_data_state.as_ref().map(|s| s.client_id))
+        };
+        enqueue_companion_v3_command(&ctx.config.config_dir, target_cid, command)
+    }
+
+    /// Locks the interactive Windows workstation via `user32.dll!LockWorkStation` without extra
+    /// crate features. Invoked ONLY when `near_lock_trigger_seq` increments on an unexpected
+    /// authenticated phone disconnect while `near_lock_on_phone_disconnect` is enabled.
+    fn lock_local_workstation() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn LockWorkStation() -> i32;
+        }
+        // SAFETY: Zero-argument Win32 API available in every interactive desktop session.
+        let ok = unsafe { LockWorkStation() };
+        tracing::info!(ok, "Near-Lock triggered LockWorkStation on unexpected phone disconnect");
+    }
+
+    /// Quiet-When-Idle sync for `companion_v3_state.json` (event- or mtime-gated).
+    /// Evaluates Near-Lock sequence transitions and auto-opens `Velox Camera` when streaming starts.
+    fn sync_companion_v3_state_ipc(ctx: &DashboardContext, force: bool) -> bool {
+        let signaled = poll_companion_v3_state_event();
+        let state_path = ctx.config.config_dir.join(COMPANION_V3_STATE_FILENAME);
+        let stamp = file_mtime_stamp(&state_path);
+        let changed = {
+            let st = ctx.state.borrow();
+            force || signaled || stamp != st.last_companion_v3_ipc_stamp
+        };
+        if !changed {
+            return false;
+        }
+
+        let fresh = read_companion_v3_state_ipc(&ctx.config.config_dir).unwrap_or_else(|| {
+            let prev_seq = ctx.state.borrow().last_near_lock_seq;
+            CompanionV3StateIpc {
+                vigem_available: crate::input::gamepad::is_vigem_available(),
+                virtual_display_installed:
+                    crate::display_mgr::is_virtual_display_adapter_installed(),
+                near_lock_trigger_seq: prev_seq,
+                ..CompanionV3StateIpc::default()
+            }
+        });
+
+        let (dirty, should_lock, webcam_just_activated) = {
+            let mut st = ctx.state.borrow_mut();
+            st.last_companion_v3_ipc_stamp = stamp;
+            let seq_advanced = fresh.near_lock_trigger_seq > st.last_near_lock_seq;
+            if seq_advanced {
+                st.last_near_lock_seq = fresh.near_lock_trigger_seq;
+            }
+            let lock_now = seq_advanced && st.settings.near_lock_on_phone_disconnect;
+            let cam_activated = fresh.webcam_active && !st.webcam_was_active_ipc;
+            st.webcam_was_active_ipc = fresh.webcam_active;
+            let state_diff = st.companion_v3_state != fresh;
+            if state_diff {
+                st.companion_v3_state = fresh;
+            }
+            (state_diff, lock_now, cam_activated)
+        };
+
+        if webcam_just_activated {
+            if let Some(ref wake_ev) = ctx.webcam_watch_wake_event {
+                let _ = crate::service::signal_event_handle(wake_ev);
+            }
+            let _ = ctx.webcam_controller.show_window();
+        }
+        if should_lock {
+            lock_local_workstation();
+        }
+        if dirty {
+            clamp_dashboard_scrolls(ctx);
+        }
+        dirty
     }
 
     fn send_phone_data_req_from_ui(
@@ -6124,7 +6375,11 @@ mod platform {
                 && st.pending_approval.is_none()
                 && !ctx.modal_open.get()
             {
-                let (cards, _) = build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+                let (cards, _) = build_home_cards_and_guests_vm_with_favorites(
+                    &st.combo_items,
+                    &st.search_query,
+                    &st.settings,
+                );
                 let own_tag = st
                     .live
                     .user_tag
@@ -8605,6 +8860,21 @@ mod platform {
                 (title, n.body.clone())
             })
             .collect();
+        let recent_notification_pkgs = st
+            .bridged_notifications
+            .iter()
+            .take(3)
+            .map(|n| n.package_name.clone())
+            .collect();
+        let call_ringing = st
+            .phone_state
+            .as_ref()
+            .is_some_and(|p| p.call_state == AetherCallState::Ringing);
+        let caller_label = st
+            .phone_state
+            .as_ref()
+            .and_then(|p| p.caller_label.clone())
+            .filter(|s| !s.trim().is_empty());
         let (volume_pct, muted) = now_playing
             .as_ref()
             .map(|_| (st.phone_state.as_ref().map(|p| p.media_volume_pct).unwrap_or(50), false))
@@ -8629,6 +8899,10 @@ mod platform {
                 .unwrap_or(st.live.active_client_charging),
             unread_notifications: st.bridged_notifications.len(),
             recent_notifications,
+            recent_notification_pkgs,
+            icon_cache_dir: Some(ctx.config.config_dir.join(PHONE_ICONS_DIRNAME)),
+            call_ringing,
+            caller_label,
             now_playing_title: now_playing
                 .as_ref()
                 .map(|np| np.title.clone())
@@ -8732,6 +9006,31 @@ mod platform {
             NotchieAction::PhoneTorchToggle => {
                 handle_dashboard_hit(hwnd, ctx, DashboardHit::PhoneQuickTorch);
             }
+            NotchieAction::PhoneCallAnswer => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::PhoneCallAnswer);
+            }
+            NotchieAction::PhoneCallReject => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::PhoneCallReject);
+            }
+            NotchieAction::ShelfKvmFlick(paths) => {
+                let raw_paths: Vec<String> = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                if let Ok(valid) = validate_safe_drop_paths(&raw_paths) {
+                    if !valid.is_empty() {
+                        let queued = crate::kvm::queue_kvm_flick_files(valid);
+                        if queued > 0 {
+                            drain_kvm_flick_files_if_engaged(hwnd, ctx);
+                            show_tray_notification_balloon(
+                                hwnd,
+                                "Velox KVM",
+                                tr("File pronti per il lancio KVM sul bordo schermo"),
+                            );
+                        }
+                    }
+                }
+            }
             NotchieAction::ShelfSendFiles(paths) => {
                 let raw_paths: Vec<String> = paths
                     .iter()
@@ -8793,6 +9092,382 @@ mod platform {
             }
         }
         push_notchie_snapshot_if_changed(ctx);
+    }
+
+    fn build_phone_hub_snapshot(ctx: &DashboardContext) -> crate::phone_hub::PhoneHubSnapshot {
+        let active_name = current_active_client_name(ctx);
+        let now_playing = ctx
+            .last_published_now_playing
+            .lock()
+            .ok()
+            .and_then(|g| g.0.clone());
+        let drop_fb = {
+            let mut st = ctx.state.borrow_mut();
+            if st
+                .phone_hub_drop_feedback
+                .as_ref()
+                .is_some_and(|(_, _, until)| Instant::now() > *until)
+            {
+                st.phone_hub_drop_feedback = None;
+            }
+            st.phone_hub_drop_feedback
+                .as_ref()
+                .map(|(m, is_err, _)| (m.clone(), *is_err))
+        };
+        let st = ctx.state.borrow();
+        let theme = resolve_current_theme(&st.settings, st.system_is_light);
+        let phone_connected = has_active_phone_controls(&st, active_name.as_deref());
+        let phone_name = if phone_connected {
+            resolve_connected_phone_device_name(
+                st.phone_data_state.as_ref(),
+                st.phone_state.as_ref(),
+                active_name.as_deref(),
+            )
+        } else {
+            find_paired_phone_name_preferring_favorites(&st.combo_items, &st.settings)
+                .unwrap_or_else(|| tr("Nessun telefono collegato").to_owned())
+        };
+        let paired_iphone_name = if !phone_connected {
+            crate::ios_ancs::detect_paired_iphone_name()
+        } else {
+            None
+        };
+        let call_ringing = phone_connected
+            && st
+                .phone_state
+                .as_ref()
+                .is_some_and(|p| p.call_state == AetherCallState::Ringing);
+        let caller_label = st
+            .phone_state
+            .as_ref()
+            .and_then(|p| p.caller_label.clone())
+            .filter(|s| !s.trim().is_empty());
+        let notifications = st
+            .bridged_notifications
+            .iter()
+            .take(3)
+            .map(|n| crate::phone_hub::PhoneHubNotificationItem {
+                package_name: n.package_name.clone(),
+                app_name: sanitize_single_line_ui_text(&n.app_name, 36),
+                title: sanitize_single_line_ui_text(&n.title, 72),
+                body: sanitize_single_line_ui_text(&n.body, 140),
+            })
+            .collect();
+        let cv3 = &st.companion_v3_state;
+        crate::phone_hub::PhoneHubSnapshot {
+            is_light: theme.is_light,
+            accent_rgb: theme.accent_rgb_u32(),
+            is_english: crate::i18n::ui_language() == crate::i18n::UiLanguage::English,
+            config_dir: ctx.config.config_dir.clone(),
+            phone_connected,
+            phone_name,
+            battery_pct: st
+                .phone_state
+                .as_ref()
+                .and_then(|p| p.battery_pct)
+                .or(st.live.active_client_battery_pct),
+            charging: st
+                .phone_state
+                .as_ref()
+                .map(|p| p.charging)
+                .unwrap_or(st.live.active_client_charging),
+            network_label: st
+                .phone_state
+                .as_ref()
+                .and_then(|p| p.network_label.clone())
+                .or_else(|| st.live.active_client_network_kind.clone()),
+            call_ringing,
+            caller_label,
+            ringing_phone: st.phone_ringing_local,
+            dnd_enabled: st.phone_state.as_ref().is_some_and(|p| p.dnd_enabled),
+            torch_on: st.phone_state.as_ref().is_some_and(|p| p.torch_on),
+            ringer_mode: st
+                .phone_state
+                .as_ref()
+                .map(|p| p.ringer_mode)
+                .unwrap_or(AetherRingerMode::Normal),
+            vigem_available: cv3.vigem_available || crate::input::gamepad::is_vigem_available(),
+            vigem_installing: cv3.vigem_installing,
+            gamepad_active: cv3.gamepad_plugged || cv3.gamepad_mode_active,
+            webcam_active: cv3.webcam_active || ctx.webcam_controller.is_running(),
+            now_playing_title: now_playing
+                .as_ref()
+                .map(|np| sanitize_single_line_ui_text(&np.title, 72))
+                .filter(|s| !s.is_empty()),
+            now_playing_artist: now_playing
+                .as_ref()
+                .map(|np| sanitize_single_line_ui_text(&np.artist, 48))
+                .filter(|s| !s.is_empty()),
+            is_playing: now_playing.as_ref().is_some_and(|np| np.is_playing),
+            notifications,
+            paired_iphone_name,
+            drop_feedback: drop_fb,
+        }
+    }
+
+    fn push_phone_hub_snapshot_if_visible(ctx: &DashboardContext) {
+        let is_vis = ctx
+            .phone_hub
+            .borrow()
+            .as_ref()
+            .is_some_and(|h| h.is_visible());
+        if !is_vis {
+            return;
+        }
+        let snap = build_phone_hub_snapshot(ctx);
+        if let Some(ref hub) = *ctx.phone_hub.borrow() {
+            hub.update_snapshot(snap);
+        }
+    }
+
+    fn ensure_phone_hub_created(hwnd: HWND, ctx: &DashboardContext) {
+        if ctx.phone_hub.borrow().is_some() {
+            return;
+        }
+        let queue = Arc::clone(&ctx.phone_hub_action_queue);
+        let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+        let hwnd_raw = hwnd.0 as isize;
+        let created = crate::phone_hub::PhoneHubController::new(Arc::new(move |action| {
+            if let Ok(mut q) = queue.lock() {
+                if q.len() < 32 {
+                    q.push(action);
+                }
+            }
+            let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_PHONE_HUB_ACTION);
+        }));
+        *ctx.phone_hub.borrow_mut() = created;
+    }
+
+    fn hide_phone_hub_if_open(ctx: &DashboardContext) {
+        if let Some(ref hub) = *ctx.phone_hub.borrow() {
+            hub.hide();
+        }
+    }
+
+    /// Resolves the best target name or saved `ComboEntry` for sending files from `Phone Hub`,
+    /// preferring the actively connected phone, or a favorited (`★`) online Android phone.
+    fn resolve_preferred_phone_file_target(
+        ctx: &DashboardContext,
+    ) -> Result<Result<String, ComboEntry>, String> {
+        let active_name = current_active_client_name(ctx);
+        let st = ctx.state.borrow();
+        if has_active_phone_controls(&st, active_name.as_deref()) {
+            let name = resolve_connected_phone_device_name(
+                st.phone_data_state.as_ref(),
+                st.phone_state.as_ref(),
+                active_name.as_deref(),
+            );
+            return Ok(Ok(name));
+        }
+        if let Some(fav_phone) = st.combo_items.iter().find(|item| match item {
+            ComboEntry::RemoteFriend { entry, online, .. } => {
+                *online
+                    && entry.os.eq_ignore_ascii_case("android")
+                    && st.settings.is_device_favorite(&entry.velox_id)
+            }
+            _ => false,
+        }) {
+            return Ok(Err(fav_phone.clone()));
+        }
+        if let Some(any_phone) = st.combo_items.iter().find(|item| match item {
+            ComboEntry::RemoteFriend { entry, online, .. } => {
+                *online && entry.os.eq_ignore_ascii_case("android")
+            }
+            ComboEntry::DiscoveredPeer(p) => {
+                p.online && p.velox_ready && p.os.eq_ignore_ascii_case("android")
+            }
+            _ => false,
+        }) {
+            return Ok(Err(any_phone.clone()));
+        }
+        Err(tr("Nessun telefono collegato al momento.").to_owned())
+    }
+
+    unsafe fn dispatch_phone_hub_file_send(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        paths: Vec<PathBuf>,
+    ) {
+        let raw_paths: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let valid = match validate_safe_drop_paths(&raw_paths) {
+            Ok(v) if !v.is_empty() => v,
+            _ => {
+                ctx.state.borrow_mut().phone_hub_drop_feedback = Some((
+                    tr("File non valido o non accessibile.").to_owned(),
+                    true,
+                    Instant::now() + Duration::from_secs(4),
+                ));
+                push_phone_hub_snapshot_if_visible(ctx);
+                return;
+            }
+        };
+        let label = summarize_paths_label(&valid);
+        match resolve_preferred_phone_file_target(ctx) {
+            Ok(Ok(active_phone_name)) => {
+                let target_key = card_transfer_key_for_name(&active_phone_name);
+                start_ipc_host_file_push(hwnd, ctx, target_key, active_phone_name, valid);
+                ctx.state.borrow_mut().phone_hub_drop_feedback = Some((
+                    pick(
+                        format!("Invio di {label} avviato…"),
+                        format!("Sending {label}…"),
+                    ),
+                    false,
+                    Instant::now() + Duration::from_secs(4),
+                ));
+            }
+            Ok(Err(combo_entry)) => {
+                start_card_file_transfer(hwnd, ctx, combo_entry, valid);
+                ctx.state.borrow_mut().phone_hub_drop_feedback = Some((
+                    pick(
+                        format!("Invio di {label} avviato…"),
+                        format!("Sending {label}…"),
+                    ),
+                    false,
+                    Instant::now() + Duration::from_secs(4),
+                ));
+            }
+            Err(err) => {
+                ctx.state.borrow_mut().phone_hub_drop_feedback =
+                    Some((err, true, Instant::now() + Duration::from_secs(4)));
+            }
+        }
+        push_phone_hub_snapshot_if_visible(ctx);
+    }
+
+    unsafe fn handle_phone_hub_action(
+        hwnd: HWND,
+        ctx: &DashboardContext,
+        action: crate::phone_hub::PhoneHubAction,
+    ) {
+        use crate::phone_hub::PhoneHubAction;
+        match action {
+            PhoneHubAction::OpenDashboard => {
+                hide_phone_hub_if_open(ctx);
+                show_dashboard_window(hwnd);
+                trigger_refresh_if_window_restored(hwnd, ctx);
+            }
+            PhoneHubAction::OpenPhoneLinkView => {
+                hide_phone_hub_if_open(ctx);
+                show_dashboard_window(hwnd);
+                trigger_refresh_if_window_restored(hwnd, ctx);
+                set_active_view(hwnd, ctx, NavView::Phone);
+            }
+            PhoneHubAction::OpenVeloxWebView => {
+                hide_phone_hub_if_open(ctx);
+                show_dashboard_window(hwnd);
+                trigger_refresh_if_window_restored(hwnd, ctx);
+                set_active_view(hwnd, ctx, NavView::Share);
+            }
+            PhoneHubAction::OpenNotificationsView => {
+                hide_phone_hub_if_open(ctx);
+                show_dashboard_window(hwnd);
+                trigger_refresh_if_window_restored(hwnd, ctx);
+                ctx.state.borrow_mut().clipboard_sub_tab = ClipboardSubTab::Notifications;
+                set_active_view(hwnd, ctx, NavView::Clipboard);
+            }
+            PhoneHubAction::CallControl(act) => {
+                let hit = match act {
+                    AetherCallControlAction::Answer => DashboardHit::PhoneCallAnswer,
+                    AetherCallControlAction::Reject => DashboardHit::PhoneCallReject,
+                    AetherCallControlAction::SilenceRinger => DashboardHit::PhoneCallSilence,
+                };
+                handle_dashboard_hit(hwnd, ctx, hit);
+            }
+            PhoneHubAction::ToggleRing => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::PhoneQuickRing);
+            }
+            PhoneHubAction::ToggleDnd => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::PhoneQuickDnd);
+            }
+            PhoneHubAction::ToggleTorch => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::PhoneQuickTorch);
+            }
+            PhoneHubAction::CycleRinger => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::PhoneQuickRingerCycle);
+            }
+            PhoneHubAction::ToggleGamepad => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::PhoneToggleGamepad);
+            }
+            PhoneHubAction::ToggleWebcam => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::PhoneToggleWebcam);
+            }
+            PhoneHubAction::MediaPrev => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::MediaPrev);
+            }
+            PhoneHubAction::MediaPlayPause => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::MediaPlayPause);
+            }
+            PhoneHubAction::MediaNext => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::MediaNext);
+            }
+            PhoneHubAction::PickFilesToSend => {
+                if !ctx.file_picker_in_flight.swap(true, Ordering::AcqRel) {
+                    let picker_flag = Arc::clone(&ctx.file_picker_in_flight);
+                    let picker_slot = Arc::clone(&ctx.phone_hub_picker_result);
+                    let hwnd_slot = Arc::clone(&ctx.hwnd_slot);
+                    let hwnd_raw = hwnd.0 as isize;
+                    let spawned = std::thread::Builder::new()
+                        .name("velox-phone-hub-picker".to_owned())
+                        .spawn(move || {
+                            let picked =
+                                velox_client_windows::file_dialog::pick_files_to_send(HWND::default());
+                            if !picked.is_empty() {
+                                if let Ok(mut slot) = picker_slot.lock() {
+                                    *slot = Some(picked);
+                                }
+                                let _ = post_message_if_alive(
+                                    &hwnd_slot,
+                                    hwnd_raw,
+                                    WM_VELOX_PHONE_HUB_FILES_PICKED,
+                                );
+                            }
+                            picker_flag.store(false, Ordering::Release);
+                        });
+                    if spawned.is_err() {
+                        ctx.file_picker_in_flight.store(false, Ordering::Release);
+                    }
+                }
+            }
+            PhoneHubAction::SendDroppedFiles(paths) => {
+                dispatch_phone_hub_file_send(hwnd, ctx, paths);
+            }
+        }
+        push_phone_hub_snapshot_if_visible(ctx);
+    }
+
+    /// Drains any queued KVM flick files (`Notchie` File Shelf -> `Lancia via KVM`) as soon as
+    /// `EdgeKvmController` crosses the desktop edge into an engaged remote session.
+    unsafe fn drain_kvm_flick_files_if_engaged(hwnd: HWND, ctx: &DashboardContext) {
+        let engaged_friend = ctx
+            .kvm_controller
+            .borrow()
+            .as_ref()
+            .and_then(|ctrl| ctrl.is_engaged().then(|| ctrl.config().target_friend.clone()));
+        let is_engaged = engaged_friend.is_some();
+        ctx.state.borrow_mut().kvm_was_engaged = is_engaged;
+        let Some(friend) = engaged_friend else {
+            return;
+        };
+        if !crate::kvm::has_queued_kvm_flick_files() {
+            return;
+        }
+        let flick_paths = crate::kvm::take_kvm_flick_files();
+        if flick_paths.is_empty() {
+            return;
+        }
+        start_card_file_transfer(
+            hwnd,
+            ctx,
+            ComboEntry::RemoteFriend {
+                entry: friend,
+                online: true,
+                telemetry: Default::default(),
+            },
+            flick_paths,
+        );
     }
 
     unsafe fn send_drop_message_from_ui(
@@ -10417,11 +11092,30 @@ mod platform {
                 limit: 1024,
             },
         );
+        let edit_phone_app_search = create_dark_edit(
+            hwnd,
+            hinstance,
+            dpi,
+            dwm_backdrop_active,
+            DarkEditSpec {
+                box_dip: phone_apps_search_edit_box_dip(
+                    DASHBOARD_W as f32,
+                    DASHBOARD_H as f32,
+                    false,
+                    false,
+                ),
+                id: ID_EDIT_PHONE_APP_SEARCH,
+                text: "",
+                font: gdi.font_ui,
+                limit: 120,
+            },
+        );
         unsafe {
             let _ = ShowWindow(edit_search, SW_HIDE);
             let _ = ShowWindow(edit_activity_search, SW_HIDE);
             let _ = ShowWindow(edit_drop_input, SW_HIDE);
             let _ = ShowWindow(edit_phone_sms, SW_HIDE);
+            let _ = ShowWindow(edit_phone_app_search, SW_HIDE);
         }
 
         let system_is_light = read_windows_apps_use_light_theme();
@@ -10524,7 +11218,19 @@ mod platform {
         unsafe {
             apply_window_dark_mode_attribute(hwnd, initial_theme.is_light);
         }
+        let initial_companion_v3_stamp =
+            file_mtime_stamp(&config.config_dir.join(COMPANION_V3_STATE_FILENAME));
+        let initial_companion_v3_state =
+            read_companion_v3_state_ipc(&config.config_dir).unwrap_or_else(|| CompanionV3StateIpc {
+                vigem_available: crate::input::gamepad::is_vigem_available(),
+                virtual_display_installed:
+                    crate::display_mgr::is_virtual_display_adapter_installed(),
+                ..CompanionV3StateIpc::default()
+            });
+        let initial_near_lock_seq = initial_companion_v3_state.near_lock_trigger_seq;
+        let initial_webcam_was_active = initial_companion_v3_state.webcam_active;
         let initial_web_device_name = Arc::new(std::sync::RwLock::new(live.device_name.clone()));
+        let webcam_watch_wake_event = create_local_auto_event().map(Arc::new);
         let ctx_box = Box::new(DashboardContext {
             config,
             dpi: Cell::new(dpi),
@@ -10535,6 +11241,7 @@ mod platform {
             edit_activity_search,
             edit_drop_input,
             edit_phone_sms,
+            edit_phone_app_search,
             hwnd_slot: Arc::clone(&hwnd_slot),
             connected_client,
             connected_session,
@@ -10546,6 +11253,12 @@ mod platform {
             notchie_action_queue: Arc::new(Mutex::new(Vec::new())),
             last_notchie_snapshot: RefCell::new(None),
             notchie_hotkey_registered: Cell::new(false),
+            phone_hub: RefCell::new(None),
+            phone_hub_action_queue: Arc::new(Mutex::new(Vec::new())),
+            phone_hub_picker_result: Arc::new(Mutex::new(None)),
+            webcam_controller: Arc::new(crate::webcam_window::WebcamWindowController::new()),
+            webcam_shm_sub: RefCell::new(WebcamShmSubscriber::new()),
+            webcam_watch_wake_event: webcam_watch_wake_event.clone(),
             client_feedback,
             update_ui,
             peer_refresh_state,
@@ -10648,11 +11361,23 @@ mod platform {
                 phone_sms_threads_scroll_y: 0.0,
                 phone_sms_messages_scroll_y: 0.0,
                 phone_contacts_scroll_y: 0.0,
+                phone_apps_scroll_y: 0.0,
+                phone_app_search_query: String::new(),
+                phone_app_search_focused: false,
+                suppress_phone_app_search_change: false,
+                last_phone_app_search_layout: Some((DASHBOARD_W, DASHBOARD_H, false, false)),
+                last_phone_app_search_visible: Some(false),
                 phone_feedback: String::new(),
                 phone_feedback_is_err: false,
                 phone_backup_queue: Vec::new(),
                 phone_backup_active_id: None,
                 phone_req_seq: 0,
+                companion_v3_state: initial_companion_v3_state,
+                last_companion_v3_ipc_stamp: initial_companion_v3_stamp,
+                last_near_lock_seq: initial_near_lock_seq,
+                webcam_was_active_ipc: initial_webcam_was_active,
+                kvm_was_engaged: false,
+                phone_hub_drop_feedback: None,
                 drag_hover_card_index: None,
                 pending_approval: None,
                 last_decided_approval_id: None,
@@ -10771,6 +11496,87 @@ mod platform {
         unsafe {
             let _ = SetTimer(hwnd, TIMER_LIVE_STATUS_ID, LIVE_STATUS_POLL_MS, None);
         }
+
+        // Event-driven shared-memory webcam wake thread (`0%` CPU idle; blocks INFINITE on kernel
+        // event `Global\VeloxWebcamFrame` / `Local\VeloxWebcamFrame`, or on `webcam_watch_wake_event`
+        // until webcam activates when service has not started yet, with `< 1 ms` `stop_event` teardown).
+        let webcam_watch_stop_flag = Arc::new(AtomicBool::new(false));
+        let webcam_watch_stop_event = crate::service::create_local_manual_event().map(Arc::new);
+        let webcam_watch_thread = {
+            let stop_flag = Arc::clone(&webcam_watch_stop_flag);
+            let stop_ev = webcam_watch_stop_event.clone();
+            let wake_ev = webcam_watch_wake_event;
+            let global_shutdown = Arc::clone(&ctx_box.config.shutdown);
+            let watch_hwnd_slot = Arc::clone(&ctx_box.hwnd_slot);
+            let watch_hwnd_raw = hwnd.0 as isize;
+            std::thread::Builder::new()
+                .name("velox-webcam-ev".to_owned())
+                .spawn(move || {
+                    let mut frame_ev = try_open_webcam_frame_event_readonly();
+                    while !stop_flag.load(Ordering::Acquire)
+                        && !global_shutdown.load(Ordering::Acquire)
+                        && watch_hwnd_slot.load(Ordering::Acquire) == watch_hwnd_raw
+                    {
+                        if frame_ev.is_none() {
+                            frame_ev = try_open_webcam_frame_event_readonly();
+                        }
+                        if let (Some(ref fev), Some(ref sev)) = (&frame_ev, &stop_ev) {
+                            match crate::service::wait_two_events(fev, sev, u32::MAX) {
+                                Some(0) => {
+                                    if stop_flag.load(Ordering::Acquire)
+                                        || global_shutdown.load(Ordering::Acquire)
+                                        || watch_hwnd_slot.load(Ordering::Acquire)
+                                            != watch_hwnd_raw
+                                    {
+                                        break;
+                                    }
+                                    let _ = post_message_if_alive(
+                                        &watch_hwnd_slot,
+                                        watch_hwnd_raw,
+                                        WM_VELOX_WEBCAM_FRAME,
+                                    );
+                                }
+                                _ => break,
+                            }
+                        } else if let (Some(ref wev), Some(ref sev)) = (&wake_ev, &stop_ev) {
+                            // `VeloxWebcamFrame` does not exist yet: block INFINITE (`0` wakeups/sec!).
+                            match crate::service::wait_two_events(wev, sev, u32::MAX) {
+                                Some(0) => {
+                                    // Woken by explicit webcam activation: attach to `VeloxWebcamFrame`
+                                    // (allowing a brief bounded window if publisher creates it right after).
+                                    for _ in 0..12 {
+                                        if stop_flag.load(Ordering::Acquire)
+                                            || global_shutdown.load(Ordering::Acquire)
+                                            || watch_hwnd_slot.load(Ordering::Acquire)
+                                                != watch_hwnd_raw
+                                        {
+                                            return;
+                                        }
+                                        frame_ev = try_open_webcam_frame_event_readonly();
+                                        if frame_ev.is_some() {
+                                            let _ = post_message_if_alive(
+                                                &watch_hwnd_slot,
+                                                watch_hwnd_raw,
+                                                WM_VELOX_WEBCAM_FRAME,
+                                            );
+                                            break;
+                                        }
+                                        if crate::service::wait_two_events(wev, sev, 200)
+                                            == Some(1)
+                                        {
+                                            return;
+                                        }
+                                    }
+                                }
+                                _ => break,
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                })
+                .ok()
+        };
 
         // Lightweight background watcher for cross-process in-app connection approval requests.
         // Terminates instantaneously via local manual-reset event when the Dashboard closes.
@@ -10978,9 +11784,20 @@ mod platform {
             }
         }
 
-        // Deterministic teardown of approval watcher, QR share, Velox Web, Notchie & KVM hooks.
+        // Deterministic teardown of approval watcher, webcam listener, Phone Hub, QR share, Velox Web, Notchie & KVM hooks.
         stop_active_qr_share(&ctx_box);
         stop_active_web_portal(&ctx_box);
+        if let Some(mut hub) = ctx_box.phone_hub.borrow_mut().take() {
+            hub.destroy();
+        }
+        webcam_watch_stop_flag.store(true, Ordering::Release);
+        if let Some(ref ev) = webcam_watch_stop_event {
+            let _ = crate::service::signal_event_handle(ev);
+        }
+        if let Some(handle) = webcam_watch_thread {
+            let _ = handle.join();
+        }
+        ctx_box.webcam_controller.stop();
         if let Some(ctrl) = ctx_box.notchie_controller.borrow_mut().take() {
             ctrl.set_visible(false);
             ctrl.shutdown();
@@ -11033,18 +11850,27 @@ mod platform {
             has_drop_text,
             sms_focused,
             has_sms_text,
+            app_search_focused,
+            has_app_search,
+            call_ringing,
             canvas_w,
             canvas_h,
             search_layout_changed,
             act_layout_changed,
             drop_layout_changed,
             sms_layout_changed,
+            app_search_layout_changed,
         ) = {
             let mut st = ctx.state.borrow_mut();
             let hq = !st.search_query.is_empty();
             let haq = !st.activity_query.is_empty();
             let hdt = !st.drop_input_text.is_empty();
             let hst = !st.phone_sms_input_text.is_empty();
+            let haps = !st.phone_app_search_query.is_empty();
+            let ringing = st
+                .phone_state
+                .as_ref()
+                .is_some_and(|p| p.call_state == AetherCallState::Ringing);
             let has_thread = st
                 .phone_data_state
                 .as_ref()
@@ -11074,6 +11900,11 @@ mod platform {
             if p_ch {
                 st.last_phone_sms_layout = Some(d_key);
             }
+            let app_key = (cw.round() as i32, ch.round() as i32, ringing, haps);
+            let app_ch = st.last_phone_app_search_layout != Some(app_key);
+            if app_ch {
+                st.last_phone_app_search_layout = Some(app_key);
+            }
             (
                 st.active_view,
                 st.phone_sub_tab,
@@ -11088,12 +11919,16 @@ mod platform {
                 hdt,
                 st.phone_sms_input_focused,
                 hst,
+                st.phone_app_search_focused,
+                haps,
+                ringing,
                 cw,
                 ch,
                 s_ch,
                 a_ch,
                 d_ch,
                 p_ch,
+                app_ch,
             )
         };
 
@@ -11143,6 +11978,18 @@ mod platform {
                 true,
             );
         }
+        if app_search_layout_changed {
+            let (x, y, w, h) =
+                phone_apps_search_edit_box_dip(canvas_w, canvas_h, call_ringing, has_app_search);
+            let _ = MoveWindow(
+                ctx.edit_phone_app_search,
+                s(x),
+                s(y + (h - 22) / 2),
+                s(w),
+                s(22),
+                true,
+            );
+        }
 
         let blocked = has_pending_approval || ctx.modal_open.get();
         let show_search =
@@ -11158,8 +12005,13 @@ mod platform {
             && !sms_perm_missing
             && !blocked
             && (sms_focused || has_sms_text);
+        let show_app_search = active_view == NavView::Phone
+            && phone_sub_tab == PhoneSubTab::Apps
+            && phone_connected
+            && !blocked
+            && (app_search_focused || has_app_search);
 
-        let (s_vis_ch, a_vis_ch, d_vis_ch, p_vis_ch) = {
+        let (s_vis_ch, a_vis_ch, d_vis_ch, p_vis_ch, app_vis_ch) = {
             let mut st = ctx.state.borrow_mut();
             let sv = st.last_search_visible != Some(show_search);
             if sv {
@@ -11177,7 +12029,11 @@ mod platform {
             if pv {
                 st.last_phone_sms_visible = Some(show_sms);
             }
-            (sv, av, dv, pv)
+            let apv = st.last_phone_app_search_visible != Some(show_app_search);
+            if apv {
+                st.last_phone_app_search_visible = Some(show_app_search);
+            }
+            (sv, av, dv, pv, apv)
         };
         if s_vis_ch {
             let _ = ShowWindow(ctx.edit_search, if show_search { SW_SHOW } else { SW_HIDE });
@@ -11200,11 +12056,18 @@ mod platform {
                 if show_sms { SW_SHOW } else { SW_HIDE },
             );
         }
+        if app_vis_ch {
+            let _ = ShowWindow(
+                ctx.edit_phone_app_search,
+                if show_app_search { SW_SHOW } else { SW_HIDE },
+            );
+        }
 
         if (!show_search && search_focused)
             || (!show_act && act_focused)
             || (!show_drop && drop_focused)
             || (!show_sms && sms_focused)
+            || (!show_app_search && app_search_focused)
         {
             let mut st = ctx.state.borrow_mut();
             if !show_search {
@@ -11218,6 +12081,9 @@ mod platform {
             }
             if !show_sms {
                 st.phone_sms_input_focused = false;
+            }
+            if !show_app_search {
+                st.phone_app_search_focused = false;
             }
             drop(st);
             let _ = SetFocus(hwnd);
@@ -11245,6 +12111,13 @@ mod platform {
         let _ = InvalidateRect(hwnd, None, false);
     }
 
+    unsafe fn focus_phone_app_search_edit(hwnd: HWND, ctx: &DashboardContext) {
+        ctx.state.borrow_mut().phone_app_search_focused = true;
+        sync_dashboard_edit_visibility(hwnd, ctx);
+        let _ = SetFocus(ctx.edit_phone_app_search);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+
     unsafe fn is_window_visible_and_active(hwnd: HWND) -> bool {
         IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
     }
@@ -11265,6 +12138,7 @@ mod platform {
             | Some(DashboardHit::CardWake(i))
             | Some(DashboardHit::CardMenu(i))
             | Some(DashboardHit::CardRemove(i))
+            | Some(DashboardHit::CardToggleFavorite(i))
             | Some(DashboardHit::CancelCardTransfer(i)) => Some(i),
             _ => None,
         }
@@ -11341,12 +12215,15 @@ mod platform {
         }
 
         let target_friend = ctx.config.friends_store.read().ok().and_then(|store| {
-            let id = target_id.as_deref()?;
-            store
-                .entries
-                .iter()
-                .find(|e| !is_local_invite_entry(e) && e.velox_id.eq_ignore_ascii_case(id))
-                .cloned()
+            let friends = saved_remote_friends_sorted(&store);
+            let resolved_id = resolve_valid_kvm_target_id_preferring_favorites(
+                target_id.as_deref(),
+                &friends,
+                &ctx.state.borrow().settings,
+            )?;
+            friends
+                .into_iter()
+                .find(|e| e.velox_id.eq_ignore_ascii_case(&resolved_id))
         });
 
         let Some(friend) = target_friend else {
@@ -11468,7 +12345,11 @@ mod platform {
             QuickCommandAction::ConnectDeviceByPrefix(prefix) => {
                 let top_idx = {
                     let st = ctx.state.borrow();
-                    let (cards, _) = build_home_cards_and_guests_vm(&st.combo_items, &prefix);
+                    let (cards, _) = build_home_cards_and_guests_vm_with_favorites(
+                        &st.combo_items,
+                        &prefix,
+                        &st.settings,
+                    );
                     select_top_search_card_index(&cards)
                 };
                 handle_dashboard_hit(hwnd, ctx, DashboardHit::ClearSearch);
@@ -11526,10 +12407,12 @@ mod platform {
                     s.kvm_edge = next_edge;
                     if next_edge != KvmEdge::Off {
                         if let Some(ref friends) = saved_friends {
-                            s.kvm_target_velox_id = resolve_valid_kvm_target_id(
-                                s.kvm_target_velox_id.as_deref(),
-                                friends,
-                            );
+                            s.kvm_target_velox_id =
+                                resolve_valid_kvm_target_id_preferring_favorites(
+                                    s.kvm_target_velox_id.as_deref(),
+                                    friends,
+                                    s,
+                                );
                         }
                     }
                 });
@@ -11607,7 +12490,11 @@ mod platform {
                 }
                 let (top_idx, has_cloud_results, cloud_enabled) = {
                     let st = ctx.state.borrow();
-                    let (cards, _) = build_home_cards_and_guests_vm(&st.combo_items, &query);
+                    let (cards, _) = build_home_cards_and_guests_vm_with_favorites(
+                        &st.combo_items,
+                        &query,
+                        &st.settings,
+                    );
                     (
                         select_top_search_card_index(&cards),
                         !st.cloud_search_results.is_empty(),
@@ -11650,7 +12537,11 @@ mod platform {
                 .ok()
                 .is_some_and(|g| g.0.is_some());
         let mut st = ctx.state.borrow_mut();
-        let (cards, guests) = build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+        let (cards, guests) = build_home_cards_and_guests_vm_with_favorites(
+            &st.combo_items,
+            &st.search_query,
+            &st.settings,
+        );
         let own_tag = st
             .live
             .user_tag
@@ -11753,20 +12644,47 @@ mod platform {
         } else {
             (0, 0, 0, 0)
         };
-        st.phone_photos_scroll_y = st
-            .phone_photos_scroll_y
-            .clamp(0.0, compute_phone_photos_max_scroll(photo_cnt, st.canvas_w, st.canvas_h));
+        let call_ringing = st
+            .phone_state
+            .as_ref()
+            .is_some_and(|p| p.call_state == AetherCallState::Ringing);
+        st.phone_photos_scroll_y = st.phone_photos_scroll_y.clamp(
+            0.0,
+            compute_phone_photos_max_scroll(photo_cnt, call_ringing, st.canvas_w, st.canvas_h),
+        );
         st.phone_contacts_scroll_y = st.phone_contacts_scroll_y.clamp(
             0.0,
-            compute_phone_contacts_max_scroll(contact_cnt, st.canvas_w, st.canvas_h),
+            compute_phone_contacts_max_scroll(contact_cnt, call_ringing, st.canvas_w, st.canvas_h),
         );
         st.phone_sms_threads_scroll_y = st.phone_sms_threads_scroll_y.clamp(
             0.0,
-            compute_phone_sms_threads_max_scroll(thread_cnt, st.canvas_w, st.canvas_h),
+            compute_phone_sms_threads_max_scroll(
+                thread_cnt,
+                call_ringing,
+                st.canvas_w,
+                st.canvas_h,
+            ),
         );
         st.phone_sms_messages_scroll_y = st.phone_sms_messages_scroll_y.clamp(
             0.0,
-            compute_phone_sms_messages_max_scroll(msg_cnt, st.canvas_w, st.canvas_h),
+            compute_phone_sms_messages_max_scroll(msg_cnt, call_ringing, st.canvas_w, st.canvas_h),
+        );
+        let q_lower = st.phone_app_search_query.trim().to_ascii_lowercase();
+        let filtered_apps_cnt = if q_lower.is_empty() {
+            st.companion_v3_state.phone_apps.len()
+        } else {
+            st.companion_v3_state
+                .phone_apps
+                .iter()
+                .filter(|a| {
+                    a.label.to_ascii_lowercase().contains(&q_lower)
+                        || a.package_name.to_ascii_lowercase().contains(&q_lower)
+                })
+                .count()
+        };
+        st.phone_apps_scroll_y = st.phone_apps_scroll_y.clamp(
+            0.0,
+            compute_phone_apps_max_scroll(filtered_apps_cnt, call_ringing, st.canvas_w, st.canvas_h),
         );
     }
 
@@ -11919,6 +12837,17 @@ mod platform {
                 if let Some(payload) = initial_req {
                     let _ = send_phone_data_req_from_ui(ctx, payload);
                 }
+                let need_apps = {
+                    let st = ctx.state.borrow();
+                    st.phone_sub_tab == PhoneSubTab::Apps
+                        && st.companion_v3_state.phone_apps.is_empty()
+                };
+                if need_apps {
+                    let _ = send_companion_v3_cmd_from_ui(
+                        ctx,
+                        IpcCompanionV3Command::RequestPhoneApps,
+                    );
+                }
             }
             clamp_dashboard_scrolls(ctx);
         } else if view == NavView::Activity {
@@ -12054,8 +12983,11 @@ mod platform {
                 tr("Attiva Admin + UAC").to_owned()
             };
 
-            let (mut cards, guest_invites) =
-                build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+            let (mut cards, guest_invites) = build_home_cards_and_guests_vm_with_favorites(
+                &st.combo_items,
+                &st.search_query,
+                &st.settings,
+            );
             apply_active_client_telemetry_to_cards(
                 &mut cards,
                 active_client_name.as_deref(),
@@ -12298,6 +13230,7 @@ mod platform {
                     BridgedNotificationVm {
                         index: idx,
                         notification_id: notif.notification_id.clone(),
+                        package_name: notif.package_name.clone(),
                         app_name: app_name.clone(),
                         source_device,
                         title,
@@ -12469,12 +13402,40 @@ mod platform {
             } else {
                 tr("Telefono").to_owned()
             };
-            let paired_phone_name = find_paired_phone_name(&st.combo_items);
+            let paired_phone_name =
+                find_paired_phone_name_preferring_favorites(&st.combo_items, &st.settings);
             let link_access_code = if is_valid_live_pairing_code(&live.pairing_code) {
                 qr_access_code.clone()
             } else {
                 String::new()
             };
+            let cv3 = &st.companion_v3_state;
+            let phone_call_ringing = phone_connected
+                && st
+                    .phone_state
+                    .as_ref()
+                    .is_some_and(|p| p.call_state == AetherCallState::Ringing);
+            let phone_caller_label = st
+                .phone_state
+                .as_ref()
+                .and_then(|p| p.caller_label.clone())
+                .filter(|s| !s.trim().is_empty());
+            let phone_vigem_avail =
+                cv3.vigem_available || crate::input::gamepad::is_vigem_available();
+            let phone_gamepad_active = cv3.gamepad_plugged || cv3.gamepad_mode_active;
+            let phone_webcam_active = cv3.webcam_active || ctx.webcam_controller.is_running();
+            let phone_apps_vm: Vec<PhoneAppTileVm> = cv3
+                .phone_apps
+                .iter()
+                .map(|app| PhoneAppTileVm {
+                    package_name: app.package_name.clone(),
+                    label: if app.label.trim().is_empty() {
+                        app.package_name.clone()
+                    } else {
+                        app.label.clone()
+                    },
+                })
+                .collect();
             let phone = if let Some(ref pd) = st.phone_data_state {
                 let photos = pd
                     .photos
@@ -12552,6 +13513,12 @@ mod platform {
                     connected: phone_connected,
                     device_name: phone_device_name,
                     sub_tab: st.phone_sub_tab,
+                    call_ringing: phone_call_ringing,
+                    caller_label: phone_caller_label,
+                    vigem_available: phone_vigem_avail,
+                    vigem_installing: cv3.vigem_installing,
+                    gamepad_active: phone_gamepad_active,
+                    webcam_active: phone_webcam_active,
                     link_qr_code: st.phone_link_qr_code.clone(),
                     link_qr_error: st.phone_link_qr_error.clone(),
                     link_access_code,
@@ -12568,10 +13535,14 @@ mod platform {
                     sms_composer_focused: st.phone_sms_input_focused,
                     contacts,
                     contacts_permission_missing: pd.contacts_permission_missing,
+                    apps: phone_apps_vm,
+                    app_search_query: st.phone_app_search_query.clone(),
+                    app_search_focused: st.phone_app_search_focused,
                     photos_scroll_y: st.phone_photos_scroll_y,
                     sms_threads_scroll_y: st.phone_sms_threads_scroll_y,
                     sms_messages_scroll_y: st.phone_sms_messages_scroll_y,
                     contacts_scroll_y: st.phone_contacts_scroll_y,
+                    apps_scroll_y: st.phone_apps_scroll_y,
                     feedback: st.phone_feedback.clone(),
                     feedback_is_err: st.phone_feedback_is_err,
                 }
@@ -12580,16 +13551,63 @@ mod platform {
                     connected: phone_connected,
                     device_name: phone_device_name,
                     sub_tab: st.phone_sub_tab,
+                    call_ringing: phone_call_ringing,
+                    caller_label: phone_caller_label,
+                    vigem_available: phone_vigem_avail,
+                    vigem_installing: cv3.vigem_installing,
+                    gamepad_active: phone_gamepad_active,
+                    webcam_active: phone_webcam_active,
                     link_qr_code: st.phone_link_qr_code.clone(),
                     link_qr_error: st.phone_link_qr_error.clone(),
                     link_access_code,
                     paired_phone_name,
                     sms_composer_text: st.phone_sms_input_text.clone(),
                     sms_composer_focused: st.phone_sms_input_focused,
+                    apps: phone_apps_vm,
+                    app_search_query: st.phone_app_search_query.clone(),
+                    app_search_focused: st.phone_app_search_focused,
+                    apps_scroll_y: st.phone_apps_scroll_y,
                     feedback: st.phone_feedback.clone(),
                     feedback_is_err: st.phone_feedback_is_err,
                     ..PhoneStageVm::default()
                 }
+            };
+
+            let vdd_installed = cv3.virtual_display_installed
+                || crate::display_mgr::is_virtual_display_adapter_installed();
+            let vdd_active = cv3.virtual_display_active;
+            let velox_drive_status = cv3
+                .drive_status
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if !st.settings.velox_drive_enabled {
+                        tr("Sincronizzazione cartella disattivata").to_owned()
+                    } else if let Some(ts) = cv3.drive_last_sync_unix {
+                        let rel = format_relative_clipboard_time(ts, now_unix);
+                        pick(
+                            format!("{} file sincronizzati · {rel}", cv3.drive_synced_files),
+                            format!("{} files synced · {rel}", cv3.drive_synced_files),
+                        )
+                    } else {
+                        tr("Cartella Documents\\Velox Drive pronta").to_owned()
+                    }
+                });
+            let (biometric_status_label, biometric_verified) = match cv3.biometric_status.as_deref()
+            {
+                Some(raw) if raw.starts_with("verified") => {
+                    (tr("Identità verificata dal telefono").to_owned(), true)
+                }
+                Some(raw) if raw.starts_with("pending") => {
+                    (tr("In attesa di impronta sul telefono…").to_owned(), false)
+                }
+                Some(raw) if raw.starts_with("rejected") => {
+                    (tr("Verifica biometrica rifiutata").to_owned(), false)
+                }
+                _ => (
+                    tr("Richiedi conferma impronta sul telefono collegato").to_owned(),
+                    false,
+                ),
             };
 
             DashboardRenderVm {
@@ -12699,6 +13717,12 @@ mod platform {
                     }),
                 has_relay_server: st.settings.relay_server.is_some(),
                 optional_drivers_status: st.optional_drivers_status.clone(),
+                config_dir: ctx.config.config_dir.clone(),
+                virtual_display_installed: vdd_installed,
+                virtual_display_active: vdd_active,
+                velox_drive_status,
+                biometric_status_label,
+                biometric_verified,
                 hovered: st.hovered,
                 pressed: st.pressed,
                 anim: st.anim.snapshot(),
@@ -14264,6 +15288,7 @@ mod platform {
             ctx.edit_activity_search,
             ctx.edit_drop_input,
             ctx.edit_phone_sms,
+            ctx.edit_phone_app_search,
         ] {
             if !edit.0.is_null() && IsWindowVisible(edit).as_bool() {
                 let _ = InvalidateRect(edit, None, true);
@@ -15227,6 +16252,7 @@ mod platform {
                                 query: String::new(),
                                 limit: 50,
                             }),
+                        PhoneSubTab::Apps => None,
                     }
                 };
                 let phone_connected = {
@@ -15237,6 +16263,14 @@ mod platform {
                 if phone_connected {
                     if let Some(payload) = need_fetch {
                         let _ = send_phone_data_req_from_ui(ctx, payload);
+                    }
+                    if tab == PhoneSubTab::Apps
+                        && ctx.state.borrow().companion_v3_state.phone_apps.is_empty()
+                    {
+                        let _ = send_companion_v3_cmd_from_ui(
+                            ctx,
+                            IpcCompanionV3Command::RequestPhoneApps,
+                        );
                     }
                 }
                 clamp_dashboard_scrolls(ctx);
@@ -15266,12 +16300,27 @@ mod platform {
                     return;
                 }
                 let tab = ctx.state.borrow().phone_sub_tab;
-                if tab == PhoneSubTab::Photos {
+                if matches!(tab, PhoneSubTab::Photos | PhoneSubTab::Apps) {
                     if let Ok(mut d2d) = ctx.d2d.try_borrow_mut() {
                         if let Some(ref mut renderer) = *d2d {
                             renderer.clear_photo_bitmap_cache();
                         }
                     }
+                }
+                if tab == PhoneSubTab::Apps {
+                    match send_companion_v3_cmd_from_ui(
+                        ctx,
+                        IpcCompanionV3Command::RequestPhoneApps,
+                    ) {
+                        Ok(()) => set_active_view_feedback(
+                            ctx,
+                            tr("Aggiornamento dati telefono richiesto…").to_owned(),
+                            false,
+                        ),
+                        Err(err) => set_active_view_feedback(ctx, err, true),
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return;
                 }
                 let payload = match tab {
                     PhoneSubTab::Photos => AetherPhoneDataPayload::RequestPhotoList {
@@ -15280,10 +16329,12 @@ mod platform {
                         limit: 24,
                     },
                     PhoneSubTab::Messages => AetherPhoneDataPayload::RequestSmsThreads { limit: 20 },
-                    PhoneSubTab::Contacts => AetherPhoneDataPayload::RequestContacts {
-                        query: String::new(),
-                        limit: 50,
-                    },
+                    PhoneSubTab::Contacts | PhoneSubTab::Apps => {
+                        AetherPhoneDataPayload::RequestContacts {
+                            query: String::new(),
+                            limit: 50,
+                        }
+                    }
                 };
                 match send_phone_data_req_from_ui(ctx, payload) {
                     Ok(()) => set_active_view_feedback(
@@ -15507,6 +16558,217 @@ mod platform {
                         Ok(()) => set_active_view_feedback(
                             ctx,
                             tr("Chiamata avviata sul telefono").to_owned(),
+                            false,
+                        ),
+                        Err(err) => set_active_view_feedback(ctx, err, true),
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            DashboardHit::PhoneCallAnswer => {
+                match send_companion_v3_cmd_from_ui(
+                    ctx,
+                    IpcCompanionV3Command::CallControl {
+                        action: AetherCallControlAction::Answer,
+                    },
+                ) {
+                    Ok(()) => set_active_view_feedback(
+                        ctx,
+                        tr("Risposta chiamata inviata al telefono…").to_owned(),
+                        false,
+                    ),
+                    Err(err) => set_active_view_feedback(ctx, err, true),
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::PhoneCallReject => {
+                match send_companion_v3_cmd_from_ui(
+                    ctx,
+                    IpcCompanionV3Command::CallControl {
+                        action: AetherCallControlAction::Reject,
+                    },
+                ) {
+                    Ok(()) => {
+                        if let Some(ref mut ps) = ctx.state.borrow_mut().phone_state {
+                            ps.call_state = AetherCallState::Idle;
+                        }
+                        set_active_view_feedback(
+                            ctx,
+                            tr("Chiamata rifiutata sul telefono").to_owned(),
+                            false,
+                        );
+                    }
+                    Err(err) => set_active_view_feedback(ctx, err, true),
+                }
+                push_notchie_snapshot_if_changed(ctx);
+                push_phone_hub_snapshot_if_visible(ctx);
+                sync_dashboard_edit_visibility(hwnd, ctx);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::PhoneCallSilence => {
+                match send_companion_v3_cmd_from_ui(
+                    ctx,
+                    IpcCompanionV3Command::CallControl {
+                        action: AetherCallControlAction::SilenceRinger,
+                    },
+                ) {
+                    Ok(()) => set_active_view_feedback(
+                        ctx,
+                        tr("Suoneria chiamata silenziata").to_owned(),
+                        false,
+                    ),
+                    Err(err) => set_active_view_feedback(ctx, err, true),
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::PhoneToggleGamepad => {
+                let (vigem_avail, vigem_installing, currently_active) = {
+                    let st = ctx.state.borrow();
+                    let cv3 = &st.companion_v3_state;
+                    (
+                        cv3.vigem_available || crate::input::gamepad::is_vigem_available(),
+                        cv3.vigem_installing,
+                        cv3.gamepad_plugged || cv3.gamepad_mode_active,
+                    )
+                };
+                if vigem_installing {
+                    set_active_view_feedback(
+                        ctx,
+                        tr("Installazione driver Xbox ViGEm in corso…").to_owned(),
+                        false,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return;
+                }
+                if !vigem_avail {
+                    ctx.state.borrow_mut().companion_v3_state.vigem_installing = true;
+                    match send_companion_v3_cmd_from_ui(
+                        ctx,
+                        IpcCompanionV3Command::InstallVigemDriver,
+                    ) {
+                        Ok(()) => set_active_view_feedback(
+                            ctx,
+                            tr("Installazione driver Xbox ViGEm avviata…").to_owned(),
+                            false,
+                        ),
+                        Err(err) => set_active_view_feedback(ctx, err, true),
+                    }
+                } else {
+                    let next_en = !currently_active;
+                    {
+                        let mut st = ctx.state.borrow_mut();
+                        st.companion_v3_state.gamepad_mode_active = next_en;
+                        st.companion_v3_state.gamepad_plugged = next_en;
+                    }
+                    match send_companion_v3_cmd_from_ui(
+                        ctx,
+                        IpcCompanionV3Command::SetGamepadMode { enabled: next_en },
+                    ) {
+                        Ok(()) => set_active_view_feedback(
+                            ctx,
+                            if next_en {
+                                tr("Controller Xbox 360 attivo").to_owned()
+                            } else {
+                                tr("Controller Xbox 360 scollegato").to_owned()
+                            },
+                            false,
+                        ),
+                        Err(err) => set_active_view_feedback(ctx, err, true),
+                    }
+                }
+                push_phone_hub_snapshot_if_visible(ctx);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::PhoneToggleWebcam => {
+                let next_en = {
+                    let mut st = ctx.state.borrow_mut();
+                    let cur = st.companion_v3_state.webcam_active
+                        || ctx.webcam_controller.is_running();
+                    let next = !cur;
+                    st.companion_v3_state.webcam_active = next;
+                    st.webcam_was_active_ipc = next;
+                    next
+                };
+                if next_en {
+                    if let Some(ref wake_ev) = ctx.webcam_watch_wake_event {
+                        let _ = crate::service::signal_event_handle(wake_ev);
+                    }
+                    let _ = send_companion_v3_cmd_from_ui(
+                        ctx,
+                        IpcCompanionV3Command::SetWebcamMode {
+                            enabled: true,
+                            front_camera: false,
+                        },
+                    );
+                    match ctx.webcam_controller.show_window() {
+                        Ok(mjpeg_url) => {
+                            ctx.state.borrow_mut().last_self_copied_clip =
+                                Some((mjpeg_url.clone(), Instant::now() + Duration::from_secs(2)));
+                            let _ = write_local_clipboard_text_safe(&mjpeg_url);
+                            let msg = tr("Velox Camera attiva · URL MJPEG copiato").to_owned();
+                            set_active_view_feedback(ctx, msg.clone(), false);
+                            show_tray_notification_balloon(hwnd, "Velox Camera", &msg);
+                        }
+                        Err(err) => set_active_view_feedback(ctx, err, true),
+                    }
+                } else {
+                    let _ = send_companion_v3_cmd_from_ui(
+                        ctx,
+                        IpcCompanionV3Command::SetWebcamMode {
+                            enabled: false,
+                            front_camera: false,
+                        },
+                    );
+                    ctx.webcam_controller.stop();
+                    set_active_view_feedback(
+                        ctx,
+                        tr("Velox Camera disattivata").to_owned(),
+                        false,
+                    );
+                }
+                push_phone_hub_snapshot_if_visible(ctx);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::PhoneAppsFocusSearch => {
+                focus_phone_app_search_edit(hwnd, ctx);
+            }
+            DashboardHit::PhoneAppsClearSearch => {
+                {
+                    let mut st = ctx.state.borrow_mut();
+                    st.suppress_phone_app_search_change = true;
+                    st.phone_app_search_query.clear();
+                    st.phone_apps_scroll_y = 0.0;
+                }
+                set_window_text(ctx.edit_phone_app_search, "");
+                ctx.state.borrow_mut().suppress_phone_app_search_change = false;
+                clamp_dashboard_scrolls(ctx);
+                sync_dashboard_edit_visibility(hwnd, ctx);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::PhoneLaunchApp(orig_idx) => {
+                let target_app = ctx
+                    .state
+                    .borrow()
+                    .companion_v3_state
+                    .phone_apps
+                    .get(orig_idx)
+                    .map(|a| (a.package_name.clone(), a.label.clone()));
+                if let Some((package_name, label)) = target_app {
+                    let app_disp = if label.trim().is_empty() {
+                        package_name.clone()
+                    } else {
+                        label
+                    };
+                    match send_companion_v3_cmd_from_ui(
+                        ctx,
+                        IpcCompanionV3Command::LaunchPhoneApp { package_name },
+                    ) {
+                        Ok(()) => set_active_view_feedback(
+                            ctx,
+                            pick(
+                                format!("Avvio di {app_disp} richiesto sul telefono…"),
+                                format!("Launching {app_disp} on phone…"),
+                            ),
                             false,
                         ),
                         Err(err) => set_active_view_feedback(ctx, err, true),
@@ -16124,8 +17386,11 @@ mod platform {
             DashboardHit::CardDisconnect(idx) => {
                 let target_info = {
                     let st = ctx.state.borrow();
-                    let (cards, _) =
-                        build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+                    let (cards, _) = build_home_cards_and_guests_vm_with_favorites(
+                        &st.combo_items,
+                        &st.search_query,
+                        &st.settings,
+                    );
                     cards
                         .into_iter()
                         .find(|c| c.index == idx)
@@ -16160,6 +17425,34 @@ mod platform {
                 };
                 if let Some(entry) = target_friend {
                     remove_friend_entry(hwnd, ctx, entry);
+                }
+            }
+            DashboardHit::CardToggleFavorite(idx) => {
+                let fav_info = {
+                    let st = ctx.state.borrow();
+                    st.combo_items
+                        .get(idx)
+                        .and_then(combo_entry_favorite_key)
+                };
+                if let Some(fav_key) = fav_info {
+                    let mut became_fav = false;
+                    let saved = apply_and_save_setting(hwnd, ctx, false, |s| {
+                        became_fav = s.toggle_favorite_device(&fav_key);
+                    });
+                    if saved {
+                        set_home_feedback(
+                            ctx,
+                            if became_fav {
+                                tr("Aggiunto ai Preferiti ★").to_owned()
+                            } else {
+                                tr("Rimosso dai Preferiti").to_owned()
+                            },
+                            false,
+                        );
+                    }
+                    clamp_dashboard_scrolls(ctx);
+                    push_phone_hub_snapshot_if_visible(ctx);
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
             }
             DashboardHit::CheckOrApplyUpdate => {
@@ -17000,8 +18293,7 @@ mod platform {
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }
-            DashboardHit::CycleKvmEdge => {
-                let next_edge = next_kvm_edge(ctx.state.borrow().settings.kvm_edge);
+            DashboardHit::SettingKvmEdgeSelect(next_edge) => {
                 let saved_friends = if next_edge != KvmEdge::Off {
                     ctx.config
                         .friends_store
@@ -17014,18 +18306,170 @@ mod platform {
                 if next_edge != KvmEdge::Off {
                     ctx.state.borrow_mut().last_non_off_kvm_edge = next_edge;
                 }
-                let _ = apply_and_save_setting(hwnd, ctx, false, |s| {
+                let saved = apply_and_save_setting(hwnd, ctx, false, |s| {
                     s.kvm_edge = next_edge;
                     if next_edge != KvmEdge::Off {
                         if let Some(ref friends) = saved_friends {
-                            s.kvm_target_velox_id = resolve_valid_kvm_target_id(
-                                s.kvm_target_velox_id.as_deref(),
-                                friends,
-                            );
+                            s.kvm_target_velox_id =
+                                resolve_valid_kvm_target_id_preferring_favorites(
+                                    s.kvm_target_velox_id.as_deref(),
+                                    friends,
+                                    s,
+                                );
                         }
                     }
                 });
                 sync_kvm_controller(hwnd, ctx);
+                if saved {
+                    set_active_view_feedback(
+                        ctx,
+                        tr("Impostazioni KVM aggiornate.").to_owned(),
+                        false,
+                    );
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::ShareDisplayModeSelect(mode) => {
+                let saved = apply_and_save_setting(hwnd, ctx, true, |s| {
+                    s.share_display_mode = mode;
+                });
+                if saved {
+                    let msg = match mode {
+                        ShareDisplayMode::Mirror => {
+                            tr("Modalità schermo impostata su Specchia").to_owned()
+                        }
+                        ShareDisplayMode::Extend => {
+                            if crate::display_mgr::is_virtual_display_adapter_installed() {
+                                tr("Modalità Estendi attiva (2° monitor automatico alla connessione)")
+                                    .to_owned()
+                            } else {
+                                tr("Modalità Estendi selezionata · Installa Virtual Display nelle Impostazioni")
+                                    .to_owned()
+                            }
+                        }
+                    };
+                    set_active_view_feedback(ctx, msg, false);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::SettingPcToPhoneNotifications(enabled) => {
+                let saved = apply_and_save_setting(hwnd, ctx, true, |s| {
+                    s.pc_to_phone_notifications = enabled;
+                });
+                if saved {
+                    set_active_view_feedback(
+                        ctx,
+                        if enabled {
+                            tr("Notifiche PC → Telefono attivate").to_owned()
+                        } else {
+                            tr("Notifiche PC → Telefono disattivate").to_owned()
+                        },
+                        false,
+                    );
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::SettingNearLock(enabled) => {
+                {
+                    let fresh_seq = read_companion_v3_state_ipc(&ctx.config.config_dir)
+                        .map_or_else(|| ctx.state.borrow().last_near_lock_seq, |s| s.near_lock_trigger_seq);
+                    ctx.state.borrow_mut().last_near_lock_seq = fresh_seq;
+                }
+                let saved = apply_and_save_setting(hwnd, ctx, true, |s| {
+                    s.near_lock_on_phone_disconnect = enabled;
+                });
+                if saved {
+                    set_active_view_feedback(
+                        ctx,
+                        if enabled {
+                            tr("Near-Lock attivo: il PC si bloccherà se il telefono si disconnette")
+                                .to_owned()
+                        } else {
+                            tr("Near-Lock disattivato").to_owned()
+                        },
+                        false,
+                    );
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::SettingVeloxDriveEnabled(enabled) => {
+                let saved = apply_and_save_setting(hwnd, ctx, true, |s| {
+                    s.velox_drive_enabled = enabled;
+                });
+                if saved {
+                    if enabled {
+                        let _ = send_companion_v3_cmd_from_ui(
+                            ctx,
+                            IpcCompanionV3Command::TriggerVeloxDriveSync,
+                        );
+                    }
+                    set_active_view_feedback(
+                        ctx,
+                        if enabled {
+                            tr("Velox Drive attivato").to_owned()
+                        } else {
+                            tr("Velox Drive disattivato").to_owned()
+                        },
+                        false,
+                    );
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::VeloxDriveSyncNow => {
+                match send_companion_v3_cmd_from_ui(
+                    ctx,
+                    IpcCompanionV3Command::TriggerVeloxDriveSync,
+                ) {
+                    Ok(()) => set_active_view_feedback(
+                        ctx,
+                        tr("Sincronizzazione Velox Drive avviata…").to_owned(),
+                        false,
+                    ),
+                    Err(err) => set_active_view_feedback(ctx, err, true),
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::VeloxDriveOpenFolder => {
+                match open_velox_drive_folder_safe() {
+                    Ok(_) => set_active_view_feedback(
+                        ctx,
+                        tr("Cartella Velox Drive aperta in Esplora file").to_owned(),
+                        false,
+                    ),
+                    Err(err) => set_active_view_feedback(ctx, err, true),
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            DashboardHit::RequestPhoneBiometricVerify => {
+                let phone_connected = {
+                    let active_name = current_active_client_name(ctx);
+                    let st = ctx.state.borrow();
+                    has_active_phone_controls(&st, active_name.as_deref())
+                };
+                if !phone_connected {
+                    set_active_view_feedback(
+                        ctx,
+                        tr("Nessun telefono collegato al momento.").to_owned(),
+                        true,
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return;
+                }
+                ctx.state.borrow_mut().companion_v3_state.biometric_status =
+                    Some("pending".to_owned());
+                match send_companion_v3_cmd_from_ui(
+                    ctx,
+                    IpcCompanionV3Command::RequestBiometricVerify {
+                        reason: "Velox PC".to_owned(),
+                    },
+                ) {
+                    Ok(()) => set_active_view_feedback(
+                        ctx,
+                        tr("Richiesta verifica impronta inviata al telefono…").to_owned(),
+                        false,
+                    ),
+                    Err(err) => set_active_view_feedback(ctx, err, true),
+                }
                 let _ = InvalidateRect(hwnd, None, false);
             }
             DashboardHit::CycleKvmTarget => {
@@ -17179,6 +18623,31 @@ mod platform {
                 let _ = DestroyWindow(hwnd);
             }
         }
+    }
+
+    fn open_velox_drive_folder_safe() -> Result<PathBuf, String> {
+        let drive_dir = crate::file_sync_host::resolve_velox_drive_dir()
+            .ok_or_else(|| tr("Impossibile aprire la cartella Velox Drive.").to_owned())?;
+        {
+            let _imp = crate::service::impersonate_active_console_user()
+                .map_err(|_| tr("Impossibile aprire la cartella Velox Drive.").to_owned())?;
+            if let Some(parent) = drive_dir.parent() {
+                velox_core::file_sync::ensure_no_reparse_in_path_chain(parent)
+                    .map_err(|_| tr("Impossibile aprire la cartella Velox Drive.").to_owned())?;
+            }
+            if !drive_dir.exists() {
+                std::fs::create_dir_all(&drive_dir)
+                    .map_err(|_| tr("Impossibile aprire la cartella Velox Drive.").to_owned())?;
+            }
+            velox_core::file_sync::ensure_no_reparse_or_symlink(&drive_dir)
+                .map_err(|_| tr("Impossibile aprire la cartella Velox Drive.").to_owned())?;
+            if !drive_dir.is_dir() {
+                return Err(tr("Impossibile aprire la cartella Velox Drive.").to_owned());
+            }
+        }
+        crate::service::open_local_folder_medium_integrity(&drive_dir)
+            .map_err(|_| tr("Impossibile aprire la cartella Velox Drive.").to_owned())?;
+        Ok(drive_dir)
     }
 
     unsafe fn show_dashboard_window(hwnd: HWND) {
@@ -17545,7 +19014,11 @@ mod platform {
         let (_, active_names) = current_active_clients(ctx);
         let entry_info = {
             let st = ctx.state.borrow();
-            let (cards, _) = build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+            let (cards, _) = build_home_cards_and_guests_vm_with_favorites(
+                &st.combo_items,
+                &st.search_query,
+                &st.settings,
+            );
             let card = cards.into_iter().find(|c| c.index == idx);
             let combo_snapshot = st.combo_items.get(idx).cloned();
             let saved_friend = match combo_snapshot.as_ref() {
@@ -17575,6 +19048,7 @@ mod platform {
         const CMD_CARD_RENAME: usize = 3;
         const CMD_CARD_REMOVE: usize = 4;
         const CMD_CARD_SEND_FILES: usize = 5;
+        const CMD_CARD_TOGGLE_FAVORITE: usize = 6;
 
         let chosen_cmd = {
             let Some(_modal_guard) =
@@ -17620,6 +19094,18 @@ mod platform {
                     PCWSTR::from_raw(lbl_wake.as_ptr()),
                 );
             }
+
+            let lbl_fav = encode_wide_null(if card.is_favorite {
+                tr("Rimuovi dai Preferiti")
+            } else {
+                tr("Aggiungi ai Preferiti")
+            });
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_CARD_TOGGLE_FAVORITE,
+                PCWSTR::from_raw(lbl_fav.as_ptr()),
+            );
 
             if let Some((_, can_rename)) = saved_friend.as_ref() {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -17770,6 +19256,9 @@ mod platform {
                 if let Some((entry, _)) = saved_friend {
                     remove_friend_entry(hwnd, ctx, entry);
                 }
+            }
+            CMD_CARD_TOGGLE_FAVORITE => {
+                handle_dashboard_hit(hwnd, ctx, DashboardHit::CardToggleFavorite(card.index));
             }
             _ => {}
         }
@@ -17975,13 +19464,31 @@ mod platform {
                 if !ptr.is_null() && (&*ptr).modal_open.get() {
                     return LRESULT(0);
                 }
-                let event = lparam.0 as u32;
-                if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+                let event = (lparam.0 as u32) & 0xFFFF;
+                if event == WM_LBUTTONDBLCLK {
+                    if !ptr.is_null() {
+                        hide_phone_hub_if_open(&*ptr);
+                    }
                     show_dashboard_window(hwnd);
                     if !ptr.is_null() {
                         trigger_refresh_if_window_restored(hwnd, &*ptr);
                     }
+                } else if (event == WM_LBUTTONUP || event == NIN_SELECT_MSG) && !ptr.is_null() {
+                    let ctx = &*ptr;
+                    sync_live_status_from_sources(ctx);
+                    let (active_count, _) = current_active_clients(ctx);
+                    let _ = sync_phone_state_and_otp_ipc(ctx, active_count, false);
+                    let _ = sync_companion_v3_state_ipc(ctx, false);
+                    ensure_phone_hub_created(hwnd, ctx);
+                    let snap = build_phone_hub_snapshot(ctx);
+                    if let Some(ref hub) = *ctx.phone_hub.borrow() {
+                        hub.toggle_at_cursor(snap);
+                    } else {
+                        show_dashboard_window(hwnd);
+                        trigger_refresh_if_window_restored(hwnd, ctx);
+                    }
                 } else if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU) && !ptr.is_null() {
+                    hide_phone_hub_if_open(&*ptr);
                     show_context_menu(hwnd, &*ptr);
                 }
                 LRESULT(0)
@@ -17989,6 +19496,9 @@ mod platform {
             WM_VELOX_SHOW_DASHBOARD => {
                 if !ptr.is_null() && (&*ptr).modal_open.get() {
                     return LRESULT(0);
+                }
+                if !ptr.is_null() {
+                    hide_phone_hub_if_open(&*ptr);
                 }
                 show_dashboard_window(hwnd);
                 if !ptr.is_null() {
@@ -18002,6 +19512,11 @@ mod platform {
                     if wparam.0 == 0 {
                         ctx.state.borrow_mut().window_was_visible_active = false;
                         stop_ui_anim_timer(hwnd, ctx);
+                        if let Ok(mut d2d) = ctx.d2d.try_borrow_mut() {
+                            if let Some(ref mut renderer) = *d2d {
+                                renderer.clear_photo_bitmap_cache();
+                            }
+                        }
                     } else {
                         trigger_refresh_if_window_restored(hwnd, ctx);
                     }
@@ -18045,8 +19560,11 @@ mod platform {
                 if !ptr.is_null() {
                     let ctx = &*ptr;
                     sync_live_status_from_sources(ctx);
+                    let _ = sync_companion_v3_state_ipc(ctx, false);
+                    drain_kvm_flick_files_if_engaged(hwnd, ctx);
                     sync_pending_approval_from_disk(hwnd, ctx, true);
                     sync_pending_cloud_requests_and_toasts(hwnd, ctx, true);
+                    push_phone_hub_snapshot_if_visible(ctx);
                     if is_window_visible_and_active(hwnd) {
                         sync_dashboard_edit_visibility(hwnd, ctx);
                         ensure_ui_anim_timer(hwnd, ctx);
@@ -18441,6 +19959,54 @@ mod platform {
                 }
                 LRESULT(0)
             }
+            WM_VELOX_PHONE_HUB_ACTION => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    let actions: Vec<crate::phone_hub::PhoneHubAction> = ctx
+                        .phone_hub_action_queue
+                        .lock()
+                        .ok()
+                        .map(|mut q| std::mem::take(&mut *q))
+                        .unwrap_or_default();
+                    for action in actions {
+                        handle_phone_hub_action(hwnd, ctx, action);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_VELOX_PHONE_HUB_FILES_PICKED => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    if let Some(paths) = ctx
+                        .phone_hub_picker_result
+                        .lock()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        dispatch_phone_hub_file_send(hwnd, ctx, paths);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_VELOX_WEBCAM_FRAME => {
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    if let Ok(mut sub) = ctx.webcam_shm_sub.try_borrow_mut() {
+                        if let Some(frame) = sub.read_latest_frame() {
+                            if !ctx.webcam_controller.is_running() {
+                                let _ = ctx.webcam_controller.show_window();
+                            }
+                            let mirror = frame.mirror_hint();
+                            let _ = ctx.webcam_controller.push_jpeg_frame_oriented(
+                                frame.jpeg_bytes,
+                                frame.rotation_deg,
+                                mirror,
+                            );
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
             WM_HOTKEY => {
                 if !ptr.is_null() && (wparam.0 as i32) == HOTKEY_NOTCHIE_ID {
                     let ctx = &*ptr;
@@ -18478,6 +20044,7 @@ mod platform {
                         apply_window_dark_mode_attribute(hwnd, theme.is_light);
                         invalidate_visible_dashboard_edits(ctx);
                         push_notchie_snapshot_if_changed(ctx);
+                        push_phone_hub_snapshot_if_visible(ctx);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
@@ -18615,8 +20182,11 @@ mod platform {
                             }
                         }
                         let _ = sync_phone_data_ipc(ctx, active_client_count, false);
+                        let _ = sync_companion_v3_state_ipc(ctx, false);
+                        drain_kvm_flick_files_if_engaged(hwnd, ctx);
                         let _ = tick_card_transfers_and_ipc_status(ctx);
                         push_notchie_snapshot_if_changed(ctx);
+                        push_phone_hub_snapshot_if_visible(ctx);
                     } else {
                         let (just_restored, due_periodic) = {
                             let mut st = ctx.state.borrow_mut();
@@ -18655,6 +20225,8 @@ mod platform {
                         let (phone_dirty, otp_balloon) =
                             sync_phone_state_and_otp_ipc(ctx, active_client_count, false);
                         let phone_data_dirty = sync_phone_data_ipc(ctx, active_client_count, false);
+                        let cv3_dirty = sync_companion_v3_state_ipc(ctx, false);
+                        drain_kvm_flick_files_if_engaged(hwnd, ctx);
                         if let Some((b_title, b_body)) = otp_balloon {
                             show_tray_notification_balloon(hwnd, &b_title, &b_body);
                         }
@@ -18713,6 +20285,7 @@ mod platform {
                         }
                         let tx_dirty = tick_card_transfers_and_ipc_status(ctx);
                         push_notchie_snapshot_if_changed(ctx);
+                        push_phone_hub_snapshot_if_visible(ctx);
                         sync_dashboard_edit_visibility(hwnd, ctx);
                         ensure_ui_anim_timer(hwnd, ctx);
                         let has_approval_countdown = ctx.state.borrow().pending_approval.is_some();
@@ -18722,6 +20295,7 @@ mod platform {
                             || aether_inbox_dirty
                             || phone_dirty
                             || phone_data_dirty
+                            || cv3_dirty
                             || drop_dirty
                             || qr_share_dirty
                             || tx_dirty
@@ -18830,8 +20404,11 @@ mod platform {
                     if manual {
                         let visible_online = {
                             let st = ctx.state.borrow();
-                            let (cards, _) =
-                                build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+                            let (cards, _) = build_home_cards_and_guests_vm_with_favorites(
+                                &st.combo_items,
+                                &st.search_query,
+                                &st.settings,
+                            );
                             cards.iter().filter(|c| c.online).count()
                         };
                         let msg = if visible_online == 0 {
@@ -18863,6 +20440,10 @@ mod platform {
                     let ctx = &*ptr;
                     stop_active_qr_share(ctx);
                     stop_active_web_portal(ctx);
+                    if let Some(mut hub) = ctx.phone_hub.borrow_mut().take() {
+                        hub.destroy();
+                    }
+                    ctx.webcam_controller.stop();
                     if let Some(ctrl) = ctx.notchie_controller.borrow_mut().take() {
                         ctrl.set_visible(false);
                         ctrl.shutdown();
@@ -18918,6 +20499,7 @@ mod platform {
                             ctx.edit_activity_search,
                             ctx.edit_drop_input,
                             ctx.edit_phone_sms,
+                            ctx.edit_phone_app_search,
                         ] {
                             SendMessageW(
                                 edit,
@@ -18950,6 +20532,7 @@ mod platform {
                         st.last_activity_search_layout = None;
                         st.last_drop_input_layout = None;
                         st.last_phone_sms_layout = None;
+                        st.last_phone_app_search_layout = None;
                     }
                     clamp_dashboard_scrolls(ctx);
                     sync_dashboard_edit_visibility(hwnd, ctx);
@@ -19055,6 +20638,7 @@ mod platform {
                             | Some(DashboardHit::FocusSearch)
                             | Some(DashboardHit::ActivityFocusSearch)
                             | Some(DashboardHit::DropFocusInput)
+                            | Some(DashboardHit::PhoneAppsFocusSearch)
                             | Some(DashboardHit::WindowMinimize)
                             | Some(DashboardHit::WindowMaximizeRestore)
                             | Some(DashboardHit::WindowClose)
@@ -19072,7 +20656,12 @@ mod platform {
                     let ctx = &*ptr;
                     let (dx, dy) = lparam_to_dip(lparam, ctx.dpi.get());
                     let hit = hit_test(&ctx.hits.borrow(), dx, dy);
-                    let (clicked_search_box, clicked_act_search, clicked_drop_input) = {
+                    let (
+                        clicked_search_box,
+                        clicked_act_search,
+                        clicked_drop_input,
+                        clicked_app_search,
+                    ) = {
                         let st = ctx.state.borrow();
                         let s_box = st.active_view == NavView::Home
                             && st.pending_approval.is_none()
@@ -19086,7 +20675,17 @@ mod platform {
                             && st.pending_approval.is_none()
                             && hit == Some(DashboardHit::DropFocusInput)
                             && drop_input_bar_rect(st.canvas_w, st.canvas_h).contains(dx, dy);
-                        (s_box, a_box, d_box)
+                        let call_ringing = st
+                            .phone_state
+                            .as_ref()
+                            .is_some_and(|p| p.call_state == AetherCallState::Ringing);
+                        let app_box = st.active_view == NavView::Phone
+                            && st.phone_sub_tab == PhoneSubTab::Apps
+                            && st.pending_approval.is_none()
+                            && hit == Some(DashboardHit::PhoneAppsFocusSearch)
+                            && phone_apps_search_box_rect(st.canvas_w, st.canvas_h, call_ringing)
+                                .contains(dx, dy);
+                        (s_box, a_box, d_box, app_box)
                     };
                     let had_any_edit_focus = {
                         let mut st = ctx.state.borrow_mut();
@@ -19094,7 +20693,10 @@ mod platform {
                         if hit.is_some() {
                             st.anim.trigger_press(true, Instant::now());
                         }
-                        st.search_focused || st.activity_search_focused || st.drop_input_focused
+                        st.search_focused
+                            || st.activity_search_focused
+                            || st.drop_input_focused
+                            || st.phone_app_search_focused
                     };
                     if clicked_search_box {
                         focus_search_edit(hwnd, ctx);
@@ -19102,12 +20704,15 @@ mod platform {
                         focus_activity_search_edit(hwnd, ctx);
                     } else if clicked_drop_input {
                         focus_drop_input_edit(hwnd, ctx);
+                    } else if clicked_app_search {
+                        focus_phone_app_search_edit(hwnd, ctx);
                     } else if had_any_edit_focus {
                         {
                             let mut st = ctx.state.borrow_mut();
                             st.search_focused = false;
                             st.activity_search_focused = false;
                             st.drop_input_focused = false;
+                            st.phone_app_search_focused = false;
                         }
                         let _ = SetFocus(hwnd);
                         sync_dashboard_edit_visibility(hwnd, ctx);
@@ -19157,8 +20762,11 @@ mod platform {
                         if st.pending_approval.is_some() {
                             false
                         } else if st.active_view == NavView::Home {
-                            let (cards, _) =
-                                build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+                            let (cards, _) = build_home_cards_and_guests_vm_with_favorites(
+                                &st.combo_items,
+                                &st.search_query,
+                                &st.settings,
+                            );
                             let own_tag = st
                                 .live
                                 .user_tag
@@ -19284,6 +20892,10 @@ mod platform {
                                 false
                             }
                         } else if st.active_view == NavView::Phone {
+                            let call_ringing = st
+                                .phone_state
+                                .as_ref()
+                                .is_some_and(|p| p.call_state == AetherCallState::Ringing);
                             match st.phone_sub_tab {
                                 PhoneSubTab::Photos => {
                                     let count = st
@@ -19293,6 +20905,7 @@ mod platform {
                                         .unwrap_or(0);
                                     let max_scroll = compute_phone_photos_max_scroll(
                                         count,
+                                        call_ringing,
                                         st.canvas_w,
                                         st.canvas_h,
                                     );
@@ -19316,7 +20929,11 @@ mod platform {
                                     let _ = ScreenToClient(hwnd, &mut pt);
                                     let dpi_scale = 96.0 / (ctx.dpi.get().max(96) as f32);
                                     let dx = (pt.x as f32) * dpi_scale;
-                                    let (left_pane, _) = phone_sms_panes(st.canvas_w, st.canvas_h);
+                                    let (left_pane, _) = phone_sms_panes_with_call(
+                                        st.canvas_w,
+                                        st.canvas_h,
+                                        call_ringing,
+                                    );
                                     let in_left = dx <= left_pane.x + left_pane.w;
                                     if in_left {
                                         let count = st
@@ -19326,6 +20943,7 @@ mod platform {
                                             .unwrap_or(0);
                                         let max_scroll = compute_phone_sms_threads_max_scroll(
                                             count,
+                                            call_ringing,
                                             st.canvas_w,
                                             st.canvas_h,
                                         );
@@ -19362,6 +20980,7 @@ mod platform {
                                             .unwrap_or(0);
                                         let max_scroll = compute_phone_sms_messages_max_scroll(
                                             count,
+                                            call_ringing,
                                             st.canvas_w,
                                             st.canvas_h,
                                         );
@@ -19390,6 +21009,7 @@ mod platform {
                                         .unwrap_or(0);
                                     let max_scroll = compute_phone_contacts_max_scroll(
                                         count,
+                                        call_ringing,
                                         st.canvas_w,
                                         st.canvas_h,
                                     );
@@ -19402,6 +21022,47 @@ mod platform {
                                         ch
                                     } else if st.phone_contacts_scroll_y > 0.0 {
                                         st.phone_contacts_scroll_y = 0.0;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                PhoneSubTab::Apps => {
+                                    let call_ringing = st
+                                        .phone_state
+                                        .as_ref()
+                                        .is_some_and(|p| p.call_state == AetherCallState::Ringing);
+                                    let q_lower =
+                                        st.phone_app_search_query.trim().to_ascii_lowercase();
+                                    let count = if q_lower.is_empty() {
+                                        st.companion_v3_state.phone_apps.len()
+                                    } else {
+                                        st.companion_v3_state
+                                            .phone_apps
+                                            .iter()
+                                            .filter(|a| {
+                                                a.label.to_ascii_lowercase().contains(&q_lower)
+                                                    || a.package_name
+                                                        .to_ascii_lowercase()
+                                                        .contains(&q_lower)
+                                            })
+                                            .count()
+                                    };
+                                    let max_scroll = compute_phone_apps_max_scroll(
+                                        count,
+                                        call_ringing,
+                                        st.canvas_w,
+                                        st.canvas_h,
+                                    );
+                                    if max_scroll > 0.0 {
+                                        let base = st.phone_apps_scroll_y.min(max_scroll);
+                                        let next = (base - (delta as f32 / 120.0) * 44.0)
+                                            .clamp(0.0, max_scroll);
+                                        let ch = (next - st.phone_apps_scroll_y).abs() > 0.5;
+                                        st.phone_apps_scroll_y = next;
+                                        ch
+                                    } else if st.phone_apps_scroll_y > 0.0 {
+                                        st.phone_apps_scroll_y = 0.0;
                                         true
                                     } else {
                                         false
@@ -19453,8 +21114,11 @@ mod platform {
                                 }
                             }
                         } else if st.active_view == NavView::Settings {
-                            let (_, guests) =
-                                build_home_cards_and_guests_vm(&st.combo_items, &st.search_query);
+                            let (_, guests) = build_home_cards_and_guests_vm_with_favorites(
+                                &st.combo_items,
+                                &st.search_query,
+                                &st.settings,
+                            );
                             let max_scroll = compute_settings_max_scroll(
                                 st.show_advanced_settings,
                                 guests.len(),
@@ -19617,6 +21281,35 @@ mod platform {
                             return LRESULT(0);
                         }
                     }
+                    if cmd == ID_EDIT_PHONE_APP_SEARCH {
+                        if notif == EN_SETFOCUS {
+                            ctx.state.borrow_mut().phone_app_search_focused = true;
+                            sync_dashboard_edit_visibility(hwnd, ctx);
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return LRESULT(0);
+                        }
+                        if notif == EN_KILLFOCUS {
+                            ctx.state.borrow_mut().phone_app_search_focused = false;
+                            sync_dashboard_edit_visibility(hwnd, ctx);
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return LRESULT(0);
+                        }
+                        if notif == EN_CHANGE {
+                            let suppressed = ctx.state.borrow().suppress_phone_app_search_change;
+                            if !suppressed {
+                                let new_t = read_window_text(ctx.edit_phone_app_search);
+                                {
+                                    let mut st = ctx.state.borrow_mut();
+                                    st.phone_app_search_query = new_t;
+                                    st.phone_apps_scroll_y = 0.0;
+                                }
+                                clamp_dashboard_scrolls(ctx);
+                                sync_dashboard_edit_visibility(hwnd, ctx);
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            return LRESULT(0);
+                        }
+                    }
                     match cmd {
                         CMD_OPEN_DASHBOARD => {
                             show_dashboard_window(hwnd);
@@ -19734,6 +21427,10 @@ mod platform {
                     }
                     stop_active_qr_share(ctx);
                     stop_active_web_portal(ctx);
+                    if let Some(mut hub) = ctx.phone_hub.borrow_mut().take() {
+                        hub.destroy();
+                    }
+                    ctx.webcam_controller.stop();
                     if let Some(ctrl) = ctx.notchie_controller.borrow_mut().take() {
                         ctrl.set_visible(false);
                         ctrl.shutdown();
@@ -20315,10 +22012,10 @@ mod platform {
             assert!(summarize_client_failure("handshake timed out").contains("raggiungibile"));
             assert!(summarize_client_failure("connection rejected by host").contains("rifiutata"));
 
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 25, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 26, 0));
             assert!(
                 parse_velox_window_version(WINDOW_TITLE)
-                    > parse_velox_window_version("Velox v0.24.0")
+                    > parse_velox_window_version("Velox v0.25.0")
             );
 
             // Verify canonical relay token parity across --fp (mixed case), --pair velox://..., and env passphrase/hex.
@@ -21352,6 +23049,7 @@ mod platform {
                     icon: super::DeviceIconKind::WindowsPc,
                     online: false,
                     saved: true,
+                    is_favorite: false,
                     can_wake: false,
                     latency_ms: None,
                     rtt_ms: None,
@@ -21366,6 +23064,7 @@ mod platform {
                     icon: super::DeviceIconKind::WindowsPc,
                     online: true,
                     saved: true,
+                    is_favorite: false,
                     can_wake: false,
                     latency_ms: Some(4),
                     rtt_ms: Some(4),
@@ -21989,6 +23688,68 @@ mod platform {
                 Some(&dnd_off)
             ));
             assert!(!super::should_suppress_balloon_for_phone_dnd(true, None));
+        }
+
+        #[test]
+        fn favorites_sort_cards_first_and_prefer_favorited_kvm_and_phone_targets() {
+            let mk_friend = |id: &str, name: &str, os: &str| velox_core::friends::FriendEntry {
+                velox_id: id.to_owned(),
+                user_tag: None,
+                name: name.to_owned(),
+                cert_sha256: "A".repeat(64),
+                friend_secret: "AAAA-BBBB-CCCC-DDDD".to_owned(),
+                access: velox_core::friends::FriendAccess::Unattended,
+                os: os.to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.20".to_owned()),
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+                mac_address: None,
+                inbox_pubkey: None,
+            };
+            let pc_alpha = mk_friend("VLX-AAAA-1111", "Alpha-PC", "windows");
+            let pc_beta = mk_friend("VLX-BBBB-2222", "Beta-PC", "windows");
+            let phone_1 = mk_friend("VLX-PHON-1111", "Pixel-Work", "android");
+            let phone_2 = mk_friend("VLX-PHON-2222", "Pixel-Personal", "android");
+
+            let mut online_ids = HashSet::new();
+            online_ids.insert("VLX-AAAA-1111".to_owned());
+            let friends = vec![
+                pc_alpha.clone(),
+                pc_beta.clone(),
+                phone_1.clone(),
+                phone_2.clone(),
+            ];
+            let combo = super::build_unified_combo_entries(&friends, &online_ids, &[], &[]);
+
+            let mut settings = velox_core::settings::VeloxSettings::default();
+            assert!(settings.toggle_favorite_device("VLX-BBBB-2222"));
+            assert!(settings.toggle_favorite_device("VLX-PHON-2222"));
+
+            let (cards, _) =
+                super::build_home_cards_and_guests_vm_with_favorites(&combo, "", &settings);
+            assert_eq!(cards.len(), 4);
+            // Favorited cards come first (preserving internal ordering), followed by non-favorites
+            // (where online Alpha-PC stays ahead of offline Pixel-Work).
+            assert!(cards[0].is_favorite);
+            assert!(cards[1].is_favorite);
+            assert!(!cards[2].is_favorite);
+            assert!(!cards[3].is_favorite);
+            assert_eq!(cards[2].title, "Alpha-PC");
+            assert_eq!(cards[3].title, "Pixel-Work");
+
+            // Default KVM target prefers the favorited Windows PC (`Beta-PC`).
+            assert_eq!(
+                super::resolve_valid_kvm_target_id_preferring_favorites(None, &friends, &settings)
+                    .as_deref(),
+                Some("VLX-BBBB-2222")
+            );
+            // Paired phone helper prefers the favorited Android phone (`Pixel-Personal`).
+            assert_eq!(
+                super::find_paired_phone_name_preferring_favorites(&combo, &settings).as_deref(),
+                Some("Pixel-Personal")
+            );
         }
     }
 }

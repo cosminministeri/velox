@@ -11,9 +11,11 @@
 //! 3. Press `Esc` 3 times within 1 second (Emergency Escape) or on remote disconnect.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use velox_core::file_sync::is_forbidden_sensitive_transfer_path;
 use velox_core::friends::{ordered_connect_candidates, FriendEntry};
 use velox_core::protocol::{
     AetherKvmEdge, InputEvent, MouseButton, MAX_AETHER_KVM_MONITORS,
@@ -43,6 +45,151 @@ pub const LOCAL_REENTRY_INSET_PX: i32 = 12;
 /// Ignore synthetic/pre-anchor jumps during the brief window while `SetCursorPos(anchor)` settles.
 const ANCHOR_SETTLE_WINDOW: Duration = Duration::from_millis(25);
 const ANCHOR_SETTLE_MAX_DELTA_PX: i32 = 240;
+
+/// Maximum number of files staged or probed in a single KVM Edge File Flick (`16`).
+pub const MAX_KVM_FLICK_FILES: usize = 16;
+
+/// Freshness TTL (`30s`) for explicitly staged KVM Edge File Flick items (e.g. dragged from
+/// `Notchie` File Shelf) so stale staged entries never fire unexpectedly later.
+pub const KVM_STAGED_FLICK_TTL: Duration = Duration::from_secs(30);
+
+struct StagedKvmFlickQueue {
+    paths: Vec<PathBuf>,
+    staged_at: Option<Instant>,
+}
+
+static STAGED_KVM_FLICK: OnceLock<Mutex<StagedKvmFlickQueue>> = OnceLock::new();
+
+fn staged_kvm_flick_mutex() -> &'static Mutex<StagedKvmFlickQueue> {
+    STAGED_KVM_FLICK.get_or_init(|| {
+        Mutex::new(StagedKvmFlickQueue {
+            paths: Vec::new(),
+            staged_at: None,
+        })
+    })
+}
+
+fn sanitize_kvm_flick_paths(raw_paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(raw_paths.len().min(MAX_KVM_FLICK_FILES));
+    let mut seen_lower = HashSet::with_capacity(raw_paths.len().min(MAX_KVM_FLICK_FILES));
+
+    for path in raw_paths {
+        if out.len() >= MAX_KVM_FLICK_FILES {
+            break;
+        }
+        let lossy = path.to_string_lossy();
+        let trimmed = lossy.trim();
+        if trimmed.is_empty() || trimmed.len() > 4_096 || trimmed.contains('\0') {
+            continue;
+        }
+        // Reject UNC/device namespaces (`\\`), traversal (`..`), and NTFS ADS (`:` past drive letter).
+        if trimmed.starts_with(r"\\")
+            || trimmed.starts_with("//")
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || trimmed
+                .as_bytes()
+                .get(2..)
+                .is_some_and(|tail| tail.contains(&b':'))
+        {
+            continue;
+        }
+        if is_forbidden_sensitive_transfer_path(&path) {
+            continue;
+        }
+        // Reject symlinks / NTFS junctions whenever the path exists on disk.
+        if std::fs::symlink_metadata(&path).is_ok()
+            && velox_core::file_sync::ensure_no_reparse_in_path_chain(&path).is_err()
+        {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen_lower.insert(key) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn queue_kvm_flick_files_at(paths: Vec<PathBuf>, now: Instant) -> usize {
+    let sanitized = sanitize_kvm_flick_paths(paths);
+    let count = sanitized.len();
+    if let Ok(mut guard) = staged_kvm_flick_mutex().lock() {
+        guard.paths = sanitized;
+        guard.staged_at = if count > 0 { Some(now) } else { None };
+    }
+    count
+}
+
+fn take_kvm_flick_files_at(now: Instant) -> Vec<PathBuf> {
+    let Ok(mut guard) = staged_kvm_flick_mutex().lock() else {
+        return Vec::new();
+    };
+    if guard.paths.is_empty() {
+        guard.staged_at = None;
+        return Vec::new();
+    }
+    let expired = guard
+        .staged_at
+        .is_none_or(|t| now.saturating_duration_since(t) > KVM_STAGED_FLICK_TTL);
+    guard.staged_at = None;
+    let taken = std::mem::take(&mut guard.paths);
+    if expired {
+        Vec::new()
+    } else {
+        taken
+    }
+}
+
+/// Stages validated local files (e.g. from `Notchie` File Shelf drag) to be flicked across the
+/// KVM outer screen edge on the next active left-drag crossing within [`KVM_STAGED_FLICK_TTL`].
+/// Returns the number of accepted files (`0..=MAX_KVM_FLICK_FILES`).
+pub fn queue_kvm_flick_files(paths: Vec<PathBuf>) -> usize {
+    queue_kvm_flick_files_at(paths, Instant::now())
+}
+
+/// Atomically drains and returns any unexpired staged KVM flick files.
+pub fn take_kvm_flick_files() -> Vec<PathBuf> {
+    take_kvm_flick_files_at(Instant::now())
+}
+
+/// Clears any staged KVM flick files immediately.
+pub fn clear_kvm_flick_files() {
+    if let Ok(mut guard) = staged_kvm_flick_mutex().lock() {
+        guard.paths.clear();
+        guard.staged_at = None;
+    }
+}
+
+/// Returns `true` iff at least one unexpired file is currently staged in the KVM flick queue.
+pub fn has_queued_kvm_flick_files() -> bool {
+    let now = Instant::now();
+    let Ok(guard) = staged_kvm_flick_mutex().lock() else {
+        return false;
+    };
+    !guard.paths.is_empty()
+        && guard
+            .staged_at
+            .is_some_and(|t| now.saturating_duration_since(t) <= KVM_STAGED_FLICK_TTL)
+}
+
+/// Captures files being dragged or copied for an active KVM Edge File Flick:
+/// 1. Checks if `VK_LBUTTON` is currently physically held down during an active mouse drag across
+///    the KVM edge (returns empty immediately when not dragging).
+/// 2. Checks the staged flick queue ([`take_kvm_flick_files`], e.g. from `Notchie` File Shelf).
+/// 3. Otherwise safely probes the Windows clipboard for `CF_HDROP` using a bounded non-blocking
+///    read-only retry (never mutating the clipboard and honoring sensitive-clipboard exclusions).
+pub fn capture_dragged_or_clipboard_files_for_flick() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        platform::capture_flick_files_for_edge_cross(platform::is_vk_lbutton_held_now()).0
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
 
 /// Configuration for [`EdgeKvmController`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1071,6 +1218,10 @@ mod platform {
     use tokio::sync::{mpsc as tokio_mpsc, Notify};
     use velox_core::abr::QualityProfile;
     use velox_core::audio::clipboard_hash;
+    use velox_core::file_sync::{
+        generate_transfer_id, scan_paths_for_transfer_with_filter, send_push_stream,
+        send_push_stream_legacy, FileSyncError,
+    };
     use velox_core::protocol::{
         AetherKvmAction, AetherKvmControl, ClipboardPayload, CodecId, ControlMessage, InputEvent,
         MouseButton, PlatformKind, AETHER_CONTROL_SCHEMA_VERSION, MAX_AETHER_KVM_MONITORS,
@@ -1083,10 +1234,15 @@ mod platform {
     use windows::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
     };
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
+    use windows::Win32::System::Ole::CF_HDROP;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_RCONTROL, VK_RMENU,
+        GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_RCONTROL, VK_RMENU,
     };
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, GetSystemMetrics, PeekMessageW,
         PostQuitMessage, PostThreadMessageW, SetCursorPos, SetWindowsHookExW, TranslateMessage,
@@ -1121,6 +1277,7 @@ mod platform {
             norm_pos: u16,
             local_monitor_count: u8,
             manual: bool,
+            drag_lbutton_held: bool,
         },
         Input(InputEvent),
         Disengage {
@@ -1130,6 +1287,90 @@ mod platform {
             norm_pos: u16,
             local_monitor_count: u8,
         },
+    }
+
+    pub(super) fn is_vk_lbutton_held_now() -> bool {
+        // SAFETY: `GetAsyncKeyState` is a lock-free user32 key-state query safe in any context.
+        (unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } as u16 & 0x8000) != 0
+    }
+
+    /// Read-only bounded non-blocking `CF_HDROP` clipboard probe (at most 3 tries × 4ms = 8ms,
+    /// NEVER mutates clipboard contents, and honors password-manager/sensitive exclusions).
+    fn probe_clipboard_hdrop_files_nonblocking() -> Vec< std::path::PathBuf > {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let fmt = u32::from(CF_HDROP.0);
+        if unsafe { IsClipboardFormatAvailable(fmt) }.is_err() {
+            return Vec::new();
+        }
+        if crate::clipboard::is_local_clipboard_sensitive_now() {
+            return Vec::new();
+        }
+
+        struct ClipboardReadGuard;
+        impl Drop for ClipboardReadGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseClipboard();
+                }
+            }
+        }
+
+        let mut opened = false;
+        for attempt in 0..3 {
+            if unsafe { OpenClipboard(HWND::default()) }.is_ok() {
+                opened = true;
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+        if !opened {
+            return Vec::new();
+        }
+        let _guard = ClipboardReadGuard;
+
+        let Ok(handle) = (unsafe { GetClipboardData(fmt) }) else {
+            return Vec::new();
+        };
+        let hdrop = HDROP(handle.0);
+        let count = unsafe { DragQueryFileW(hdrop, 0xFFFF_FFFF, None) };
+        if count == 0 {
+            return Vec::new();
+        }
+        let capped = (count as usize).min(super::MAX_KVM_FLICK_FILES);
+        let mut raw_paths = Vec::with_capacity(capped);
+        for idx in 0..capped {
+            let char_len = unsafe { DragQueryFileW(hdrop, idx as u32, None) } as usize;
+            if char_len == 0 || char_len > 32_768 {
+                continue;
+            }
+            let mut buf = vec![0u16; char_len + 1];
+            let copied = unsafe { DragQueryFileW(hdrop, idx as u32, Some(&mut buf)) } as usize;
+            if copied > 0 && copied <= char_len {
+                let path = std::path::PathBuf::from(OsString::from_wide(&buf[..copied]));
+                if !path.as_os_str().is_empty() {
+                    raw_paths.push(path);
+                }
+            }
+        }
+        super::sanitize_kvm_flick_paths(raw_paths)
+    }
+
+    /// Returns `(validated_paths, came_from_staged_queue)` when `lbutton_held` is `true`.
+    pub(super) fn capture_flick_files_for_edge_cross(
+        lbutton_held: bool,
+    ) -> (Vec<std::path::PathBuf>, bool) {
+        if !lbutton_held {
+            return (Vec::new(), false);
+        }
+        let staged = super::take_kvm_flick_files();
+        if !staged.is_empty() {
+            return (staged, true);
+        }
+        (probe_clipboard_hdrop_files_nonblocking(), false)
     }
 
     /// Lock-free coalescing slot for high-frequency absolute mouse moves (1000Hz–8000Hz).
@@ -1385,6 +1626,7 @@ mod platform {
                             let display_index = rt.state.active_display_index();
                             let norm_pos = rt.state.last_edge_norm_pos();
                             let local_monitor_count = local_monitor_count_u8(&rt.monitors);
+                            let drag_lbutton_held = is_vk_lbutton_held_now();
                             rt.engaged_flag.store(true, Ordering::Release);
                             rt.mouse_slot.clear();
                             let _ = rt.net_tx.send(KvmNetCmd::EngageAndSyncClipboard {
@@ -1393,6 +1635,7 @@ mod platform {
                                 norm_pos,
                                 local_monitor_count,
                                 manual: false,
+                                drag_lbutton_held,
                             });
                             true
                         }
@@ -1564,6 +1807,7 @@ mod platform {
                                     norm_pos: rt.state.last_edge_norm_pos(),
                                     local_monitor_count,
                                     manual: true,
+                                    drag_lbutton_held: false,
                                 });
                             }
                         }
@@ -1604,6 +1848,7 @@ mod platform {
                                 norm_pos: rt.state.last_edge_norm_pos(),
                                 local_monitor_count,
                                 manual: true,
+                                drag_lbutton_held: false,
                             });
                             return true;
                         }
@@ -1769,10 +2014,11 @@ mod platform {
         };
 
         rt.block_on(async move {
-            let mut session: Option<QuicClientSession> = None;
+            let mut session: Option<Arc<QuicClientSession>> = None;
             let mut event_rx: Option<tokio_mpsc::Receiver<ClientEvent>> = None;
             let mut last_sent_clip_hash: Option<u64> = None;
             let mut last_remote_clip_hash: Option<u64> = None;
+            let mut last_flicked_clip_hash: Option<u64> = None;
             let mut remote_monitor_count: u8 = 0;
             let mut last_engaged_display: Option<u8> = None;
 
@@ -1796,6 +2042,7 @@ mod platform {
                                 norm_pos,
                                 local_monitor_count,
                                 manual,
+                                drag_lbutton_held,
                             } => {
                                 if session.is_none() {
                                     remote_monitor_count = 0;
@@ -1832,7 +2079,7 @@ mod platform {
                                                     monitor_count: sync_mc,
                                                 })
                                                 .await;
-                                            session = Some(new_sess);
+                                            session = Some(Arc::new(new_sess));
                                             event_rx = Some(new_ev_rx);
                                             status_cb(
                                                 crate::i18n::pick(
@@ -1944,6 +2191,115 @@ mod platform {
                                                 .is_ok()
                                         {
                                             last_sent_clip_hash = Some(hash);
+                                        }
+                                    }
+
+                                    // KVM Edge File Flick: if user crossed the edge while holding
+                                    // `VK_LBUTTON`, probe staged Notchie File Shelf items or
+                                    // clipboard `CF_HDROP` and push asynchronously (`0ms` mouse stall).
+                                    if drag_lbutton_held {
+                                        let (flick_paths, from_staged) =
+                                            capture_flick_files_for_edge_cross(true);
+                                        if !flick_paths.is_empty() {
+                                            let flick_hash =
+                                                crate::clipboard::hash_clipboard_file_paths(
+                                                    &flick_paths,
+                                                );
+                                            let should_flick = from_staged
+                                                || last_flicked_clip_hash != Some(flick_hash);
+                                            if should_flick {
+                                                if !from_staged {
+                                                    last_flicked_clip_hash = Some(flick_hash);
+                                                }
+                                                let sess_for_flick = Arc::clone(sess);
+                                                let status_for_flick = Arc::clone(&status_cb);
+                                                let peer_name = config.target_friend.name.clone();
+                                                tokio::spawn(async move {
+                                                    let scan_res = tokio::task::spawn_blocking(
+                                                        move || {
+                                                            scan_paths_for_transfer_with_filter(
+                                                                &flick_paths,
+                                                                true,
+                                                                None,
+                                                            )
+                                                        },
+                                                    )
+                                                    .await;
+                                                    let Ok(Ok(bundle)) = scan_res else {
+                                                        return;
+                                                    };
+                                                    const MAX_KVM_FLICK_AUTO_PUSH_BYTES: u64 =
+                                                        256 * 1024 * 1024;
+                                                    if bundle.files.is_empty()
+                                                        || bundle.total_bytes
+                                                            > MAX_KVM_FLICK_AUTO_PUSH_BYTES
+                                                        || bundle.files.len()
+                                                            > super::MAX_KVM_FLICK_FILES
+                                                    {
+                                                        return;
+                                                    }
+                                                    let Ok((send, recv)) = sess_for_flick
+                                                        .open_file_transfer_stream()
+                                                        .await
+                                                    else {
+                                                        return;
+                                                    };
+                                                    let tid = generate_transfer_id();
+                                                    let push_res = match send_push_stream(
+                                                        send,
+                                                        recv,
+                                                        tid,
+                                                        &bundle,
+                                                        true,
+                                                        true,
+                                                        None,
+                                                        None,
+                                                    )
+                                                    .await
+                                                    {
+                                                        Err(
+                                                            FileSyncError::ResumeHandshakeUnsupported,
+                                                        ) => {
+                                                            let Ok((s2, r2)) = sess_for_flick
+                                                                .open_file_transfer_stream()
+                                                                .await
+                                                            else {
+                                                                return;
+                                                            };
+                                                            send_push_stream_legacy(
+                                                                s2,
+                                                                r2,
+                                                                tid,
+                                                                &bundle,
+                                                                true,
+                                                                true,
+                                                                None,
+                                                                None,
+                                                                None,
+                                                            )
+                                                            .await
+                                                        }
+                                                        other => other,
+                                                    };
+                                                    if let Ok(ack) = push_res {
+                                                        if ack.ok {
+                                                            status_for_flick(
+                                                                crate::i18n::pick(
+                                                                    format!(
+                                                                        "KVM File Flick: {} inviato a {} (pronto per Ctrl+V)",
+                                                                        bundle.root_name, peer_name
+                                                                    ),
+                                                                    format!(
+                                                                        "KVM File Flick: {} sent to {} (ready for Ctrl+V)",
+                                                                        bundle.root_name, peer_name
+                                                                    ),
+                                                                ),
+                                                                false,
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                            }
                                         }
                                     }
                                 }
@@ -3523,5 +3879,70 @@ mod tests {
         assert!((bx - 2880).abs() <= 2);
         assert_eq!(by, 1479 - LOCAL_REENTRY_INSET_PX);
         assert!(right_mon.contains_point(bx, by));
+    }
+
+    #[test]
+    fn staged_kvm_flick_queue_enforces_dedup_caps_ttl_security_and_drain_lifecycle() {
+        clear_kvm_flick_files();
+        assert!(!has_queued_kvm_flick_files());
+        assert!(take_kvm_flick_files().is_empty());
+
+        // 1. Forbidden sensitive files (.aws/credentials, .ssh/id_rsa, ProgramData/Velox),
+        //    UNC/ADS/traversal paths, and NUL/empty paths are filtered out; duplicates collapse.
+        let t0 = Instant::now();
+        let accepted = queue_kvm_flick_files_at(
+            vec![
+                PathBuf::from(r"C:\Users\Alice\Documents\Report.pdf"),
+                PathBuf::from(r"c:\users\alice\documents\report.pdf"), // duplicate (case-insensitive)
+                PathBuf::from(r"C:\Users\Alice\.aws\credentials"),     // forbidden sensitive
+                PathBuf::from(r"C:\Users\Alice\.ssh\id_rsa"),          // forbidden sensitive
+                PathBuf::from(r"C:\ProgramData\Velox\settings.json"),  // forbidden sensitive
+                PathBuf::from(r"\\evil-smb\share\leak.txt"),           // UNC blocked
+                PathBuf::from(r"C:\Users\Alice\file.txt:ads"),         // NTFS ADS blocked
+                PathBuf::from(r"C:\Users\Alice\..\Bob\secret.txt"),    // ParentDir traversal blocked
+                PathBuf::from(""),                                     // empty
+                PathBuf::from("C:\\bad\0path.txt"),                    // NUL byte
+                PathBuf::from(r"C:\Users\Alice\Pictures\Slide.png"),
+            ],
+            t0,
+        );
+        assert_eq!(accepted, 2);
+        assert!(has_queued_kvm_flick_files());
+
+        // 2. Taking within TTL drains once and empties the queue.
+        let taken = take_kvm_flick_files_at(t0 + Duration::from_secs(5));
+        assert_eq!(
+            taken,
+            vec![
+                PathBuf::from(r"C:\Users\Alice\Documents\Report.pdf"),
+                PathBuf::from(r"C:\Users\Alice\Pictures\Slide.png"),
+            ]
+        );
+        assert!(take_kvm_flick_files_at(t0 + Duration::from_secs(5)).is_empty());
+
+        // 3. Cap enforcement (`MAX_KVM_FLICK_FILES == 16`) and TTL expiration (`> 30s`).
+        let many: Vec<PathBuf> = (0..24)
+            .map(|i| PathBuf::from(format!(r"C:\Users\Alice\Drop\item_{i}.zip")))
+            .collect();
+        assert_eq!(queue_kvm_flick_files_at(many, t0), MAX_KVM_FLICK_FILES);
+        let expired = take_kvm_flick_files_at(t0 + KVM_STAGED_FLICK_TTL + Duration::from_millis(1));
+        assert!(expired.is_empty(), "expired staged flick queue must return empty");
+
+        // 4. `capture_dragged_or_clipboard_files_for_flick` never drains or panics when idle.
+        #[cfg(windows)]
+        {
+            let _ = queue_kvm_flick_files_at(
+                vec![PathBuf::from(r"C:\Users\Alice\Desktop\demo.txt")],
+                Instant::now(),
+            );
+            let (no_drag, from_staged) = platform::capture_flick_files_for_edge_cross(false);
+            assert!(no_drag.is_empty());
+            assert!(!from_staged);
+            // Queue remains intact because `lbutton_held == false`, and drains when `true`!
+            let (dragged, from_staged_drag) = platform::capture_flick_files_for_edge_cross(true);
+            assert_eq!(dragged, vec![PathBuf::from(r"C:\Users\Alice\Desktop\demo.txt")]);
+            assert!(from_staged_drag);
+        }
+        clear_kvm_flick_files();
     }
 }

@@ -152,12 +152,20 @@ class VeloxPhoneLinkService : Service() {
 
         const val ACTION_START = "com.velox.remote.action.PHONE_LINK_START"
         const val ACTION_DISCONNECT = "com.velox.remote.action.PHONE_LINK_DISCONNECT"
+        const val ACTION_OPEN_GAMEPAD = "com.velox.remote.action.PHONE_LINK_OPEN_GAMEPAD"
 
         private const val REQUEST_CODE_OPEN_APP = 47_991
         private const val REQUEST_CODE_DISCONNECT = 47_992
+        private const val REQUEST_CODE_OPEN_GAMEPAD = 47_993
 
         private val serviceRunning = AtomicBoolean(false)
         private val fgsStartPending = AtomicBoolean(false)
+        private val pcGamepadQuickOpenActive = AtomicBoolean(false)
+
+        fun setPcGamepadQuickOpenRequested(context: Context, enabled: Boolean) {
+            pcGamepadQuickOpenActive.set(enabled)
+            refreshNotification(context)
+        }
 
         /**
          * Starts [VeloxPhoneLinkService] as a foreground service if not already running, or
@@ -214,6 +222,7 @@ class VeloxPhoneLinkService : Service() {
         fun stop(context: Context) {
             val appCtx = context.applicationContext ?: context
             serviceRunning.set(false)
+            pcGamepadQuickOpenActive.set(false)
             if (!fgsStartPending.get()) {
                 try {
                     val stopIntent = Intent(appCtx, VeloxPhoneLinkService::class.java)
@@ -291,11 +300,17 @@ class VeloxPhoneLinkService : Service() {
 
             val (title, body) = when (linkState) {
                 is CompanionLinkState.Connected -> {
+                    if (linkState.promotedToUi) {
+                        pcGamepadQuickOpenActive.set(false)
+                    }
                     val host = linkState.hostName.ifBlank { "PC" }
-                    trf("Collegato a %s", host) to if (linkState.promotedToUi) {
-                        tr("Sessione attiva · Foto, SMS, Notifiche, Drop")
-                    } else {
-                        tr("Companion attivo (0% video) · Foto, SMS, Notifiche, Drop")
+                    trf("Collegato a %s", host) to when {
+                        linkState.promotedToUi ->
+                            tr("Sessione attiva · Foto, SMS, Notifiche, Drop")
+                        pcGamepadQuickOpenActive.get() ->
+                            tr("Gamepad Xbox 360 attivo sul PC · Tocca per aprire i controlli")
+                        else ->
+                            tr("Companion attivo (0% video) · Foto, SMS, Notifiche, Drop")
                     }
                 }
 
@@ -318,7 +333,25 @@ class VeloxPhoneLinkService : Service() {
                 }
             }
 
-            return NotificationCompat.Builder(context, NOTIFICATION_CHANNEL_ID)
+            val showGamepadAction = linkState is CompanionLinkState.Connected &&
+                !linkState.promotedToUi &&
+                pcGamepadQuickOpenActive.get()
+            val gamepadPendingIntent = if (showGamepadAction) {
+                val gamepadIntent = Intent(context, MainActivity::class.java).apply {
+                    action = ACTION_OPEN_GAMEPAD
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                PendingIntent.getActivity(
+                    context,
+                    REQUEST_CODE_OPEN_GAMEPAD,
+                    gamepadIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+            } else {
+                null
+            }
+
+            val builder = NotificationCompat.Builder(context, NOTIFICATION_CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_velox)
                 .setContentTitle(title)
                 .setContentText(body)
@@ -328,10 +361,15 @@ class VeloxPhoneLinkService : Service() {
                 .setSilent(true)
                 .setCategory(NotificationCompat.CATEGORY_SERVICE)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
-                .setContentIntent(openPendingIntent)
-                .addAction(0, tr("Apri"), openPendingIntent)
-                .addAction(0, tr("Disconnetti"), disconnectPendingIntent)
-                .build()
+                .setContentIntent(gamepadPendingIntent ?: openPendingIntent)
+
+            if (gamepadPendingIntent != null) {
+                builder.addAction(0, tr("Apri Gamepad"), gamepadPendingIntent)
+            } else {
+                builder.addAction(0, tr("Apri"), openPendingIntent)
+            }
+            builder.addAction(0, tr("Disconnetti"), disconnectPendingIntent)
+            return builder.build()
         }
     }
 }

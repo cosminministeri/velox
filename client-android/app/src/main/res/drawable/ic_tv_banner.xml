@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180"
+    tools:ignore="VectorRaster">
+
+    <!-- Aether Glass Obsidian base canvas -->
+    <path
+        android:fillColor="#151518"
+        android:pathData="M0,0h320v180h-320z" />
+
+    <!-- Elevated Aether Glass rounded card -->
+    <path
+        android:fillColor="#1C1E26"
+        android:pathData="M28,12L292,12A16,16 0,0 1,308 28L308,152A16,16 0,0 1,292 168L28,168A16,16 0,0 1,12 152L12,28A16,16 0,0 1,28 12z"
+        android:strokeColor="#3D6EB5FF"
+        android:strokeWidth="1.5" />
+
+    <!-- Top specular glass highlight -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M30,13.5L290,13.5"
+        android:strokeColor="#22FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1" />
+
+    <!-- Emblem glass tile -->
+    <path
+        android:fillColor="#232733"
+        android:pathData="M52,46L104,46A16,16 0,0 1,120 62L120,118A16,16 0,0 1,104 134L52,134A16,16 0,0 1,36 118L36,62A16,16 0,0 1,52 46z"
+        android:strokeColor="#526EB5FF"
+        android:strokeWidth="1.25" />
+
+    <!-- Velox V emblem chevron (#6EB5FF accent) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M58,72L78,112L98,72"
+        android:strokeColor="#6EB5FF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="8" />
+
+    <!-- Velox emblem telemetry pulse dot -->
+    <path
+        android:fillColor="#34D399"
+        android:pathData="M78,63m-4.5,0a4.5,4.5 0,1 1,9 0a4.5,4.5 0,1 1,-9 0" />
+
+    <!-- Geometric VELOX wordmark: V -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M142,68L154,100L166,68"
+        android:strokeColor="#F3F5FA"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="6" />
+
+    <!-- Geometric VELOX wordmark: E -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M178,68L178,100M178,68L196,68M178,84L192,84M178,100L196,100"
+        android:strokeColor="#F3F5FA"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="6" />
+
+    <!-- Geometric VELOX wordmark: L -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M208,68L208,100L225,100"
+        android:strokeColor="#F3F5FA"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="6" />
+
+    <!-- Geometric VELOX wordmark: O -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M236,78A10,10 0,0 1,256 78L256,90A10,10 0,0 1,236 90z"
+        android:strokeColor="#F3F5FA"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="6" />
+
+    <!-- Geometric VELOX wordmark: X -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M267,68L285,100M285,68L267,100"
+        android:strokeColor="#F3F5FA"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="6" />
+
+    <!-- Sleek geometric Aether accent bars beneath wordmark -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M144,116L194,116"
+        android:strokeColor="#6EB5FF"
+        android:strokeLineCap="round"
+        android:strokeWidth="5" />
+
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M206,116L268,116"
+        android:strokeColor="#4DF3F5FA"
+        android:strokeLineCap="round"
+        android:strokeWidth="5" />
+</vector>

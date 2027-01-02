@@ -144,6 +144,39 @@ object CompanionSessionManager {
         synchronized(stateLock) { ownedReconnectFactory }
 
     /**
+     * Resolves the preferred saved PC for Companion Auto-Link, prioritizing `★ Preferiti`
+     * (`isFavorite == true`) entries first (preferring [autoHostId] among favorites when set),
+     * then falling back to [autoHostId].
+     */
+    fun resolvePreferredAutoLinkFriend(
+        friends: List<SavedFriend>,
+        autoHostId: String?,
+        onlineVeloxIdsLower: Set<String>? = null,
+    ): SavedFriend? {
+        val pcs = friends.filter { friend ->
+            val isPc = !friend.os.equals("android", ignoreCase = true) &&
+                !friend.os.equals("ios", ignoreCase = true)
+            val isOnlineOk = onlineVeloxIdsLower == null ||
+                friend.veloxId.trim().lowercase(Locale.US) in onlineVeloxIdsLower
+            isPc && isOnlineOk
+        }
+        if (pcs.isEmpty()) return null
+        val cleanAutoId = autoHostId?.trim()?.takeIf { it.isNotEmpty() }
+        val favorites = pcs.filter { it.isFavorite }
+        if (favorites.isNotEmpty()) {
+            if (cleanAutoId != null) {
+                favorites.firstOrNull { it.veloxId.equals(cleanAutoId, ignoreCase = true) }
+                    ?.let { return it }
+            }
+            return favorites.first()
+        }
+        if (cleanAutoId != null) {
+            return pcs.firstOrNull { it.veloxId.equals(cleanAutoId, ignoreCase = true) }
+        }
+        return null
+    }
+
+    /**
      * Transitions state to [CompanionLinkState.Connecting] while an initial Companion link
      * handshake is in progress, returning a generation token to pass to
      * [clearConnectingIfGeneration] on failure/cancellation.

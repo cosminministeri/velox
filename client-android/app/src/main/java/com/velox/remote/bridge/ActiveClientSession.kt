@@ -1,5 +1,6 @@
 package com.velox.remote.bridge
 
+import android.Manifest
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
@@ -9,6 +10,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -23,15 +25,18 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
 import com.velox.remote.audio.AudioPlayer
 import com.velox.remote.audio.MicCapture
 import com.velox.remote.ffi.ClientSessionCallback
 import com.velox.remote.ffi.ClipboardV2Callback
+import com.velox.remote.ffi.CompanionV3Callback
 import com.velox.remote.ffi.CursorShapeCallback
 import com.velox.remote.ffi.DropV2Callback
 import com.velox.remote.ffi.FfiAetherClipboard
+import com.velox.remote.ffi.FfiAetherCompanionPacket
 import com.velox.remote.ffi.FfiAetherDeviceTelemetry
 import com.velox.remote.ffi.FfiAetherDropKind
 import com.velox.remote.ffi.FfiAetherDropMessage
@@ -90,9 +95,14 @@ import com.velox.remote.host.PhoneDataBridge
 import com.velox.remote.host.PhoneQuickActionsBridge
 import com.velox.remote.host.VeloxNotificationBridgeBus
 import com.velox.remote.host.VeloxNotificationListenerService
+import com.velox.remote.host.VeloxPhoneLinkService
 import com.velox.remote.i18n.tr
 import com.velox.remote.i18n.trf
+import com.velox.remote.network.PhoneCompanionV3Bridge
+import com.velox.remote.network.WebcamForegroundRequest
+import com.velox.remote.network.WebcamPermissionRequest
 import com.velox.remote.tile.VeloxTileBridge
+import java.lang.ref.WeakReference
 import com.velox.remote.video.HardwareDecoder
 import java.io.File
 import java.io.IOException
@@ -691,8 +701,13 @@ class ActiveClientSession private constructor(
     @Volatile
     private var phoneDataBridge: PhoneDataBridge? = null
     @Volatile
+    private var phoneCompanionV3Bridge: PhoneCompanionV3Bridge? = null
+    @Volatile
     private var pendingHostWolMac: String? = null
     private val initialPhoneStateSent = AtomicBoolean(false)
+    private val initialPhoneLinkAutoSyncStarted = AtomicBoolean(false)
+    private val phoneLinkSyncInFlight = AtomicBoolean(false)
+    private val phoneLinkSyncAgain = AtomicBoolean(false)
     private val sinkLock = Any()
     private val micLock = Any()
     private val ptsLock = Any()
@@ -700,6 +715,9 @@ class ActiveClientSession private constructor(
     private val hostVolumeLock = Any()
     private val stageLock = Any()
     private val laserPingLock = Any()
+    private val veloxDriveUploadLock = Any()
+    private val pendingVeloxDriveUploads = LinkedHashMap<String, FfiUploadEntry>()
+    private var veloxDriveUploadRunning: Boolean = false
     private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val controlMutex = Mutex()
     private val phoneControlMutex = Mutex()
@@ -785,6 +803,9 @@ class ActiveClientSession private constructor(
 
     private val _remoteInputMode = MutableStateFlow(FfiAetherRemoteInputMode.FULL_STREAM)
     val remoteInputMode: StateFlow<FfiAetherRemoteInputMode> = _remoteInputMode.asStateFlow()
+
+    private val _pcRequestedGamepadMode = MutableStateFlow<Boolean?>(null)
+    val pcRequestedGamepadMode: StateFlow<Boolean?> = _pcRequestedGamepadMode.asStateFlow()
 
     private val _currentRttMs = MutableStateFlow(0)
     val currentRttMs: StateFlow<Int> = _currentRttMs.asStateFlow()
@@ -906,6 +927,23 @@ class ActiveClientSession private constructor(
 
         override fun onFileReceived(rootName: String, savedPath: String, filesCount: UInt) {
             if (closed.get()) return
+            val isVeloxDriveSync = rootName == PhoneCompanionV3Bridge.VELOX_DRIVE_DIR_NAME ||
+                rootName.startsWith(PhoneCompanionV3Bridge.VELOX_DRIVE_SYNC_PREFIX)
+            if (isVeloxDriveSync) {
+                val ctx = appContext ?: defaultAppContext
+                if (savedPath.isNotBlank()) {
+                    sessionScope.launch(Dispatchers.IO) {
+                        val stagedDir = File(savedPath)
+                        if (ctx == null || !VeloxPrefs.isVeloxDriveEnabled(ctx)) {
+                            PhoneCompanionV3Bridge.deleteStagedTreeSafe(stagedDir)
+                        } else {
+                            PhoneCompanionV3Bridge.commitIncomingVeloxDriveBundle(ctx, stagedDir)
+                        }
+                    }
+                }
+                return
+            }
+
             val count = filesCount.toInt().coerceAtLeast(1)
             val label = rootName.ifBlank { tr("file") }
             val countLabel = if (count == 1) tr("1 file") else trf("%d file", count)
@@ -984,10 +1022,15 @@ class ActiveClientSession private constructor(
         appContext = appCtx
         defaultAppContext = appCtx
         if (closed.get()) return
+        currentSessionRef = WeakReference(this)
         syncNotificationBridgeRegistration()
         ensurePhoneQuickActionsBridge(appCtx)
         ensurePhoneDataBridge(appCtx)
+        ensurePhoneCompanionV3Bridge(appCtx)
         sendInitialPhoneStateIfReady()
+        if (initialPhoneLinkAutoSyncStarted.compareAndSet(false, true)) {
+            triggerImmediatePhoneLinkSync()
+        }
         pendingHostWolMac?.let { pendingMac ->
             persistLearnedHostWolInfo(pendingMac, null)
         }
@@ -2413,6 +2456,8 @@ class ActiveClientSession private constructor(
                 }
                 if (latestVideoEnabled) {
                     requestKeyframeSafe(force = true)
+                } else if (latestMode == FfiAetherRemoteInputMode.GAMEPAD_ONLY) {
+                    sendNeutralGamepadState(0)
                 }
             }
         }
@@ -2538,6 +2583,29 @@ class ActiveClientSession private constructor(
         } catch (_: IllegalStateException) {
             // Handle already destroyed.
         }
+    }
+
+    /**
+     * Immediately transmits a neutral Xbox 360 state (`0, 0, 0, 0, 0, 0, 0, 0`) so Windows
+     * `ViGEmBus` plugs `Controller (Xbox 360 For Windows)` into `joy.cpl` and XInput at `t = 0 ms`.
+     */
+    fun sendNeutralGamepadState(controllerIdx: Int = 0) {
+        sendGamepadState(
+            FfiGamepadState(
+                controllerIdx = controllerIdx.coerceIn(0, MAX_GAMEPAD_SLOTS - 1).toUByte(),
+                buttons = 0u,
+                leftTrigger = 0u,
+                rightTrigger = 0u,
+                thumbLx = 0,
+                thumbLy = 0,
+                thumbRx = 0,
+                thumbRy = 0,
+            ),
+        )
+    }
+
+    fun clearPcRequestedGamepadMode() {
+        _pcRequestedGamepadMode.value = null
     }
 
     /**
@@ -2784,6 +2852,21 @@ class ActiveClientSession private constructor(
         } catch (_: LinkageError) {
             // Native library mismatch.
         }
+        try {
+            clientHandle.setCompanionV3Callback(
+                object : CompanionV3Callback {
+                    override fun onCompanionV3(packet: FfiAetherCompanionPacket) {
+                        if (closed.get()) return
+                        hostSupportsAetherV2 = true
+                        handleIncomingCompanionV3(packet)
+                    }
+                },
+            )
+        } catch (_: IllegalStateException) {
+            // Handle already destroyed.
+        } catch (_: LinkageError) {
+            // Native library mismatch.
+        }
     }
 
     private fun persistLearnedHostWolInfo(macAddress: String, @Suppress("UNUSED_PARAMETER") lanIp: String?) {
@@ -2930,6 +3013,384 @@ class ActiveClientSession private constructor(
             false
         }
     }
+
+    private fun ensurePhoneCompanionV3Bridge(context: Context?): PhoneCompanionV3Bridge? {
+        if (closed.get()) return null
+        if (::welcome.isInitialized && welcome.hostPlatform == FfiPlatform.ANDROID) return null
+        val ctx = (context ?: appContext ?: defaultAppContext)?.applicationContext ?: return null
+        synchronized(sinkLock) {
+            if (closed.get()) return null
+            phoneCompanionV3Bridge?.let { return it }
+            val created = PhoneCompanionV3Bridge(
+                context = ctx,
+                sessionId = sessionId,
+                sendPacket = { packet -> sendCompanionV3Safe(packet) },
+                sendDriveFiles = { entries -> sendVeloxDriveEntries(entries) },
+                onGamepadModeRequest = { enabled, controllerIdx ->
+                    handleIncomingGamepadModeRequest(enabled, controllerIdx)
+                },
+            )
+            phoneCompanionV3Bridge = created
+            return created
+        }
+    }
+
+    private fun handleIncomingCompanionV3(packet: FfiAetherCompanionPacket) {
+        if (closed.get()) return
+        val bridge = ensurePhoneCompanionV3Bridge(appContext ?: defaultAppContext) ?: return
+        bridge.handleIncomingPacket(packet)
+    }
+
+    fun sendCompanionV3Safe(packet: FfiAetherCompanionPacket): Boolean {
+        if (closed.get() || !::handle.isInitialized) return false
+        return try {
+            handle.sendCompanionV3(packet)
+            true
+        } catch (_: FfiException) {
+            false
+        } catch (_: IllegalStateException) {
+            false
+        } catch (_: LinkageError) {
+            false
+        }
+    }
+
+    private fun handleIncomingGamepadModeRequest(enabled: Boolean, controllerIdx: Int) {
+        if (closed.get()) return
+        _pcRequestedGamepadMode.value = enabled
+        sendNeutralGamepadState(controllerIdx)
+        val ctx = appContext ?: defaultAppContext
+        val companionConn = CompanionSessionManager.state.value as? CompanionLinkState.Connected
+        val isBackgroundCompanion = companionConn != null &&
+            (companionConn.session === this || companionConn.session.sessionId == sessionId) &&
+            !companionConn.promotedToUi
+
+        if (enabled) {
+            if (_remoteInputMode.value != FfiAetherRemoteInputMode.FULL_STREAM) {
+                setRemoteInputMode(FfiAetherRemoteInputMode.GAMEPAD_ONLY)
+            }
+            if (isBackgroundCompanion && ctx != null) {
+                VeloxPhoneLinkService.setPcGamepadQuickOpenRequested(ctx, true)
+            }
+        } else {
+            if (ctx != null) {
+                VeloxPhoneLinkService.setPcGamepadQuickOpenRequested(ctx, false)
+            }
+            if (isBackgroundCompanion && _remoteInputMode.value == FfiAetherRemoteInputMode.GAMEPAD_ONLY) {
+                setRemoteInputMode(FfiAetherRemoteInputMode.REMOTE_MEDIA)
+            }
+        }
+    }
+
+    fun respondBiometricUnlock(challengeNonce: ByteArray, approved: Boolean): Boolean {
+        val bridge = ensurePhoneCompanionV3Bridge(appContext ?: defaultAppContext) ?: return false
+        return bridge.sendBiometricUnlockResponse(challengeNonce, approved)
+    }
+
+    fun resumeWebcamAfterPermissionGrant(request: WebcamPermissionRequest) {
+        val bridge = ensurePhoneCompanionV3Bridge(appContext ?: defaultAppContext) ?: return
+        bridge.resumeWebcamAfterPermissionGrant(request)
+    }
+
+    fun resumeWebcamFromForeground(request: WebcamForegroundRequest) {
+        val bridge = ensurePhoneCompanionV3Bridge(appContext ?: defaultAppContext) ?: return
+        bridge.resumeWebcamFromForeground(request)
+    }
+
+    fun triggerVeloxDriveSyncNow() {
+        if (closed.get()) return
+        val bridge = ensurePhoneCompanionV3Bridge(appContext ?: defaultAppContext) ?: return
+        sessionScope.launch {
+            if (!closed.get()) {
+                bridge.triggerDriveSyncCheck()
+            }
+        }
+    }
+
+    private fun sendVeloxDriveEntries(entries: List<FfiUploadEntry>): Boolean {
+        if (closed.get() || entries.isEmpty() || !::handle.isInitialized) return false
+        val startDrain: Boolean
+        synchronized(veloxDriveUploadLock) {
+            for (entry in entries) {
+                val cleanRel = PhoneCompanionV3Bridge.validateDriveRelPathSafe(entry.relPath) ?: continue
+                pendingVeloxDriveUploads[cleanRel] = FfiUploadEntry(
+                    localPath = entry.localPath,
+                    relPath = cleanRel,
+                )
+            }
+            if (pendingVeloxDriveUploads.isEmpty()) return false
+            if (veloxDriveUploadRunning) {
+                startDrain = false
+            } else {
+                veloxDriveUploadRunning = true
+                startDrain = true
+            }
+        }
+        if (startDrain) {
+            sessionScope.launch(Dispatchers.IO) {
+                drainPendingVeloxDriveUploads()
+            }
+        }
+        return true
+    }
+
+    private suspend fun drainPendingVeloxDriveUploads() {
+        var releasedOwnership = false
+        var timedOutWaitingForTransferSlot = false
+        try {
+            // Brief 25 ms coalescing window so bursts of incoming DRIVE_PULL_FILE requests
+            // merge into a single multi-entry `VeloxDrive` project transfer preserving subfolders.
+            delay(25L)
+            while (true) {
+                val hasWork = synchronized(veloxDriveUploadLock) {
+                    if (closed.get()) {
+                        pendingVeloxDriveUploads.clear()
+                        veloxDriveUploadRunning = false
+                        releasedOwnership = true
+                        false
+                    } else if (pendingVeloxDriveUploads.isEmpty()) {
+                        veloxDriveUploadRunning = false
+                        releasedOwnership = true
+                        false
+                    } else {
+                        true
+                    }
+                }
+                if (!hasWork) return
+
+                var waitedMs = 0L
+                while (!closed.get() && !transferOpActive.compareAndSet(false, true)) {
+                    if (waitedMs >= 60_000L) {
+                        timedOutWaitingForTransferSlot = true
+                        return
+                    }
+                    delay(150L)
+                    waitedMs += 150L
+                }
+                if (closed.get()) {
+                    transferOpActive.set(false)
+                    return
+                }
+
+                val batch: List<FfiUploadEntry> = synchronized(veloxDriveUploadLock) {
+                    val snapshot = pendingVeloxDriveUploads.values.toList()
+                    pendingVeloxDriveUploads.clear()
+                    snapshot
+                }
+                if (batch.isEmpty()) {
+                    transferOpActive.set(false)
+                    continue
+                }
+
+                try {
+                    val transferId = handle.sendStagedEntries(
+                        rootName = PhoneCompanionV3Bridge.VELOX_DRIVE_DIR_NAME,
+                        isProject = true,
+                        smartExclude = false,
+                        excludedDirsCount = 0u,
+                        entries = batch,
+                    )
+                    pollTransferUntilDone(transferId)
+                } catch (_: FfiException) {
+                    // Best-effort Drive background push.
+                } catch (_: IllegalStateException) {
+                    // Handle closed during push.
+                } catch (_: LinkageError) {
+                    // Native library mismatch.
+                } finally {
+                    transferOpActive.set(false)
+                }
+            }
+        } finally {
+            if (!releasedOwnership) {
+                var relaunch = false
+                synchronized(veloxDriveUploadLock) {
+                    if (closed.get()) {
+                        pendingVeloxDriveUploads.clear()
+                        veloxDriveUploadRunning = false
+                    } else if (pendingVeloxDriveUploads.isEmpty()) {
+                        veloxDriveUploadRunning = false
+                    } else {
+                        relaunch = true
+                    }
+                }
+                if (relaunch) {
+                    val launched = runCatching {
+                        sessionScope.launch(Dispatchers.IO) {
+                            if (timedOutWaitingForTransferSlot) {
+                                delay(1_000L)
+                            }
+                            drainPendingVeloxDriveUploads()
+                        }
+                    }.isSuccess
+                    if (!launched) {
+                        synchronized(veloxDriveUploadLock) {
+                            veloxDriveUploadRunning = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Asynchronously pushes the full `t = 0 ms` Phone Link snapshot to the connected PC
+     * on `Dispatchers.IO`, coalescing concurrent triggers cleanly:
+     * 1. Live `PhoneQuickActionsBridge` `StateReport` (battery, network, DND, ringer, torch, storage, call)
+     * 2. Existing active unread notifications (`NotificationV2`) + `36x36` PNG `AppIconReport`s
+     * 3. Initial `PhoneDataV2` snapshot (recent Gallery photos + top 10 thumbnails, SMS threads, Contacts)
+     * 4. Installed launchable Android apps (`PhoneAppsReport` + throttled `AppIconReport`s)
+     * 5. `VeloxDrive` `DriveManifestReport` / delta sync check (when enabled)
+     */
+    fun triggerImmediatePhoneLinkSync() {
+        if (closed.get() || !::handle.isInitialized || !::welcome.isInitialized) return
+        if (welcome.hostPlatform == FfiPlatform.ANDROID) return
+        val ctx = (appContext ?: defaultAppContext)?.applicationContext ?: return
+        syncNotificationBridgeRegistration()
+
+        if (!phoneLinkSyncInFlight.compareAndSet(false, true)) {
+            phoneLinkSyncAgain.set(true)
+            return
+        }
+
+        sessionScope.launch {
+            try {
+                do {
+                    phoneLinkSyncAgain.set(false)
+                    if (closed.get()) break
+                    runImmediatePhoneLinkSyncPass(ctx)
+                } while (!closed.get() && phoneLinkSyncAgain.compareAndSet(true, false))
+            } finally {
+                phoneLinkSyncInFlight.set(false)
+            }
+        }
+    }
+
+    private suspend fun runImmediatePhoneLinkSyncPass(ctx: Context) {
+        if (closed.get()) return
+        val quickBridge = ensurePhoneQuickActionsBridge(ctx)
+        val dataBridge = ensurePhoneDataBridge(ctx)
+        val companionBridge = ensurePhoneCompanionV3Bridge(ctx)
+
+        // 1. Live StateReport (battery, charging, network, DND, ringer, torch, storage, call state)
+        if (quickBridge != null && !closed.get()) {
+            initialPhoneStateSent.set(true)
+            phoneControlMutex.withLock {
+                if (!closed.get()) {
+                    quickBridge.sendCurrentState()
+                }
+            }
+        }
+
+        // 2. Active unread notifications snapshot + their 36x36 PNG app icons
+        if (!closed.get() &&
+            VeloxPrefs.isNotificationBridgeEnabled(ctx) &&
+            VeloxNotificationListenerService.isNotificationAccessEnabled(ctx)
+        ) {
+            val activeNotifs = VeloxNotificationListenerService.snapshotActiveNotifications(maxCount = 15)
+            val notifPackages = LinkedHashSet<String>(activeNotifs.size)
+            for (notif in activeNotifs) {
+                if (closed.get()) return
+                sendNotificationV2(notif)
+                if (notif.packageName.isNotBlank()) {
+                    notifPackages.add(notif.packageName)
+                }
+            }
+            if (notifPackages.isNotEmpty() && companionBridge != null && !closed.get()) {
+                companionBridge.pushIconsForPackages(notifPackages)
+            }
+        }
+
+        // 3. Initial PhoneDataV2 snapshot (Gallery photos + top 10 thumbs, SMS threads, Contacts)
+        if (dataBridge != null && !closed.get()) {
+            if (PhoneDataBridge.hasPhotosPermission(ctx)) {
+                phoneDataMutex.withLock {
+                    if (!closed.get()) {
+                        dataBridge.handleIncomingCommand(
+                            syntheticPhoneDataRequest(
+                                requestId = "sync0_photos",
+                                kind = FfiAetherPhoneDataKind.REQUEST_PHOTO_LIST,
+                                limit = 10u,
+                            ),
+                        )
+                    }
+                }
+            }
+            val hasReadSms = ContextCompat.checkSelfPermission(
+                ctx,
+                Manifest.permission.READ_SMS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasReadSms && !closed.get()) {
+                phoneDataMutex.withLock {
+                    if (!closed.get()) {
+                        dataBridge.handleIncomingCommand(
+                            syntheticPhoneDataRequest(
+                                requestId = "sync0_sms",
+                                kind = FfiAetherPhoneDataKind.REQUEST_SMS_THREADS,
+                                limit = 25u,
+                            ),
+                        )
+                    }
+                }
+            }
+            if (PhoneDataBridge.hasContactsPermission(ctx) && !closed.get()) {
+                phoneDataMutex.withLock {
+                    if (!closed.get()) {
+                        dataBridge.handleIncomingCommand(
+                            syntheticPhoneDataRequest(
+                                requestId = "sync0_contacts",
+                                kind = FfiAetherPhoneDataKind.REQUEST_CONTACTS,
+                                limit = 120u,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+
+        // 4. Installed launchable Android apps (PhoneAppsReport + throttled AppIconReports)
+        if (companionBridge != null && !closed.get()) {
+            companionBridge.pushInstalledAppsSnapshot()
+        }
+
+        // 5. VeloxDrive manifest / delta sync check (if enabled)
+        if (companionBridge != null && !closed.get() && VeloxPrefs.isVeloxDriveEnabled(ctx)) {
+            companionBridge.triggerDriveSyncCheck()
+        }
+    }
+
+    private fun syntheticPhoneDataRequest(
+        requestId: String,
+        kind: FfiAetherPhoneDataKind,
+        limit: UByte,
+    ): FfiAetherPhoneData = FfiAetherPhoneData(
+        schemaVersion = AETHER_SCHEMA_VERSION_V1,
+        requestId = requestId,
+        kind = kind,
+        limit = limit,
+        offset = 0u,
+        totalCount = 0u,
+        ok = true,
+        permissionMissing = false,
+        detail = "",
+        address = "",
+        body = "",
+        album = null,
+        photoId = "",
+        fileName = "",
+        totalSize = 0uL,
+        chunkOffset = 0uL,
+        chunkData = ByteArray(0),
+        eof = true,
+        sha256Hex = null,
+        query = "",
+        phoneNumber = "",
+        captureMode = FfiAetherRemoteCaptureMode.PHOTO,
+        threads = emptyList(),
+        items = emptyList(),
+        contacts = emptyList(),
+        timestampUnix = 0uL,
+    )
 
     fun streamCapturedRemotePhoto(
         requestId: String,
@@ -3992,6 +4453,13 @@ class ActiveClientSession private constructor(
                 // Native library mismatch.
             }
             try {
+                handle.setCompanionV3Callback(null)
+            } catch (_: IllegalStateException) {
+                // Already closed.
+            } catch (_: LinkageError) {
+                // Native library mismatch.
+            }
+            try {
                 handle.setGamepadRumbleCallback(null)
             } catch (_: IllegalStateException) {
                 // Already closed.
@@ -4017,14 +4485,21 @@ class ActiveClientSession private constructor(
     private fun clearSessionRuntimeState() {
         val phoneActionsToDispose: PhoneQuickActionsBridge?
         val phoneDataToDispose: PhoneDataBridge?
+        val companionV3ToDispose: PhoneCompanionV3Bridge?
         synchronized(sinkLock) {
             phoneActionsToDispose = phoneQuickActionsBridge
             phoneQuickActionsBridge = null
             phoneDataToDispose = phoneDataBridge
             phoneDataBridge = null
+            companionV3ToDispose = phoneCompanionV3Bridge
+            phoneCompanionV3Bridge = null
         }
         phoneActionsToDispose?.dispose()
         phoneDataToDispose?.dispose()
+        companionV3ToDispose?.shutdown()
+        if (currentSessionRef?.get() === this) {
+            currentSessionRef = null
+        }
         PendingRemoteCaptureBridge.clearIfOwner(sessionId)
         val ctx = appContext ?: defaultAppContext
         val clearedTile = VeloxTileBridge.clearActiveSessionIfOwner(
@@ -4129,6 +4604,17 @@ class ActiveClientSession private constructor(
 
         @Volatile
         private var defaultAppContext: Context? = null
+
+        @Volatile
+        private var currentSessionRef: WeakReference<ActiveClientSession>? = null
+
+        /**
+         * Returns the live interactive or background Companion [ActiveClientSession] if open.
+         */
+        val currentOrCompanion: ActiveClientSession?
+            get() = currentSessionRef?.get()
+                ?.takeUnless { it.isClosed || it.disconnectReason.value != null }
+                ?: CompanionSessionManager.currentSession()
 
         /**
          * Safely validates a candidate `http://` / `https://` URL using the core Rust validator.

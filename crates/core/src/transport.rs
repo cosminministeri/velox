@@ -26,7 +26,8 @@ use crate::protocol::{
     decode_gamepad_datagram, decode_message, decode_message_with_limit, decode_mic_datagram,
     decode_mouse_move_datagram, encode_gamepad_datagram, encode_message,
     encode_message_with_limit, encode_mic_datagram, encode_mouse_move_datagram,
-    validate_safe_http_url, AetherClipboardPayload, AetherDeviceTelemetry, AetherDropMessage,
+    validate_safe_http_url, AetherClipboardPayload, AetherCompanionPacket,
+    AetherCompanionPayload, AetherDeviceTelemetry, AetherDropMessage,
     AetherFileTransferAction, AetherFileTransferControl, AetherKvmControl, AetherMediaControl,
     AetherNotificationBridge, AetherPhoneControl, AetherPhoneData, AetherPhoneDataPayload,
     AetherRemoteInputControl, AetherRezumeHandoff,
@@ -85,61 +86,136 @@ const FRIEND_REQUEST_LIMIT_WINDOW: Duration = Duration::from_secs(600);
 const MAX_FRIEND_REQUEST_LIMITER_IPS: usize = 256;
 const KEYFRAME_REQ_COOLDOWN: Duration = Duration::from_millis(750);
 const LASER_PING_MIN_INTERVAL: Duration = Duration::from_millis(300);
+const NOTIFICATION_V2_RPC_MIN_INTERVAL: Duration = Duration::from_millis(150);
+const NOTIFICATION_V2_RPC_COST_NS: u64 = NOTIFICATION_V2_RPC_MIN_INTERVAL.as_nanos() as u64;
+const NOTIFICATION_V2_RPC_BURST: u64 = 24;
+
 const PHONE_DATA_V2_RPC_MIN_INTERVAL: Duration = Duration::from_millis(100);
+const PHONE_DATA_V2_RPC_COST_NS: u64 = PHONE_DATA_V2_RPC_MIN_INTERVAL.as_nanos() as u64;
+const PHONE_DATA_V2_RPC_BURST: u64 = 32;
 const PHONE_DATA_V2_CHUNK_RATE_PER_SEC: u64 = 200;
 const PHONE_DATA_V2_CHUNK_COST_NS: u64 = 1_000_000_000 / PHONE_DATA_V2_CHUNK_RATE_PER_SEC;
-const PHONE_DATA_V2_CHUNK_BUCKET_MAX_NS: u64 =
-    PHONE_DATA_V2_CHUNK_RATE_PER_SEC * PHONE_DATA_V2_CHUNK_COST_NS;
+
+const COMPANION_V3_RPC_MIN_INTERVAL: Duration = Duration::from_millis(80);
+const COMPANION_V3_RPC_COST_NS: u64 = COMPANION_V3_RPC_MIN_INTERVAL.as_nanos() as u64;
+const COMPANION_V3_RPC_BURST: u64 = 64;
+const COMPANION_V3_WEBCAM_RATE_PER_SEC: u64 = 35;
+const COMPANION_V3_WEBCAM_COST_NS: u64 = 1_000_000_000 / COMPANION_V3_WEBCAM_RATE_PER_SEC;
+const COMPANION_V3_ICON_RATE_PER_SEC: u64 = 60;
+const COMPANION_V3_ICON_COST_NS: u64 = 1_000_000_000 / COMPANION_V3_ICON_RATE_PER_SEC;
+const COMPANION_V3_ICON_BURST: u64 = 140;
+const COMPANION_V3_SEND_BACKPRESSURE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Nanosecond-precision token bucket supporting an initial `t = 0 ms` sync burst
+/// followed by a strict steady-state refill interval (`cost_ns` per token).
+struct NanoTokenBucket {
+    tokens_ns: u64,
+    max_ns: u64,
+    cost_ns: u64,
+    last_refill: Instant,
+}
+
+impl NanoTokenBucket {
+    fn new(burst: u64, cost_ns: u64, now: Instant) -> Self {
+        let max_ns = burst.saturating_mul(cost_ns).max(cost_ns);
+        Self {
+            tokens_ns: max_ns,
+            max_ns,
+            cost_ns,
+            last_refill: now,
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        let elapsed_ns = now
+            .saturating_duration_since(self.last_refill)
+            .as_nanos()
+            .min(u128::from(self.max_ns)) as u64;
+        if elapsed_ns > 0 {
+            self.tokens_ns = self.tokens_ns.saturating_add(elapsed_ns).min(self.max_ns);
+            self.last_refill = now;
+        }
+        if self.tokens_ns >= self.cost_ns {
+            self.tokens_ns -= self.cost_ns;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// Dual-lane rate limiter for inbound `ControlMessage::PhoneDataV2`:
-/// - `PhotoFullChunk`: token bucket up to 200 chunks/sec (nanosecond precision, burst 200)
-/// - All other RPC payloads: strict >= 100ms minimum interval (independent of chunk streaming)
+/// - `PhotoFullChunk`: token bucket up to 200 chunks/sec (burst 200)
+/// - All other RPC & thumbnail payloads: token bucket burst 32 (`t = 0 ms` initial sync of
+///   photos + thumbs + SMS + contacts), steady refill 1 token / 100ms (10/sec)
 struct PhoneDataRateLimiter {
-    last_rpc_at: Option<Instant>,
-    chunk_tokens_ns: u64,
-    chunk_last_refill: Instant,
+    rpc_bucket: NanoTokenBucket,
+    chunk_bucket: NanoTokenBucket,
 }
 
 impl PhoneDataRateLimiter {
     fn new(now: Instant) -> Self {
         Self {
-            last_rpc_at: None,
-            chunk_tokens_ns: PHONE_DATA_V2_CHUNK_BUCKET_MAX_NS,
-            chunk_last_refill: now,
+            rpc_bucket: NanoTokenBucket::new(
+                PHONE_DATA_V2_RPC_BURST,
+                PHONE_DATA_V2_RPC_COST_NS,
+                now,
+            ),
+            chunk_bucket: NanoTokenBucket::new(
+                PHONE_DATA_V2_CHUNK_RATE_PER_SEC,
+                PHONE_DATA_V2_CHUNK_COST_NS,
+                now,
+            ),
         }
     }
 
     fn allow(&mut self, payload: &AetherPhoneDataPayload, now: Instant) -> bool {
         match payload {
-            AetherPhoneDataPayload::PhotoFullChunk { .. } => {
-                let elapsed_ns = now
-                    .saturating_duration_since(self.chunk_last_refill)
-                    .as_nanos()
-                    .min(u128::from(PHONE_DATA_V2_CHUNK_BUCKET_MAX_NS))
-                    as u64;
-                if elapsed_ns > 0 {
-                    self.chunk_tokens_ns = self
-                        .chunk_tokens_ns
-                        .saturating_add(elapsed_ns)
-                        .min(PHONE_DATA_V2_CHUNK_BUCKET_MAX_NS);
-                    self.chunk_last_refill = now;
-                }
-                if self.chunk_tokens_ns >= PHONE_DATA_V2_CHUNK_COST_NS {
-                    self.chunk_tokens_ns -= PHONE_DATA_V2_CHUNK_COST_NS;
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => {
-                let ok = self.last_rpc_at.is_none_or(|prev| {
-                    now.saturating_duration_since(prev) >= PHONE_DATA_V2_RPC_MIN_INTERVAL
-                });
-                if ok {
-                    self.last_rpc_at = Some(now);
-                }
-                ok
-            }
+            AetherPhoneDataPayload::PhotoFullChunk { .. } => self.chunk_bucket.allow(now),
+            _ => self.rpc_bucket.allow(now),
+        }
+    }
+}
+
+/// Multi-lane rate limiter for inbound `ControlMessage::CompanionV3`:
+/// - `WebcamJpegFrame`: token bucket up to 35 frames/sec (burst 35)
+/// - `AppIconReport` / `RequestAppIcon`: token bucket burst 140 (all 120 launcher icons +
+///   15 notification icons at `t = 0 ms`), steady refill 60 msgs/sec
+/// - All other control variants: token bucket burst 64 (`PhoneAppsReport` + `VeloxDrive`
+///   manifest/pull batch), steady refill 1 token / 80ms (12.5/sec)
+struct CompanionV3RateLimiter {
+    rpc_bucket: NanoTokenBucket,
+    webcam_bucket: NanoTokenBucket,
+    icon_bucket: NanoTokenBucket,
+}
+
+impl CompanionV3RateLimiter {
+    fn new(now: Instant) -> Self {
+        Self {
+            rpc_bucket: NanoTokenBucket::new(
+                COMPANION_V3_RPC_BURST,
+                COMPANION_V3_RPC_COST_NS,
+                now,
+            ),
+            webcam_bucket: NanoTokenBucket::new(
+                COMPANION_V3_WEBCAM_RATE_PER_SEC,
+                COMPANION_V3_WEBCAM_COST_NS,
+                now,
+            ),
+            icon_bucket: NanoTokenBucket::new(
+                COMPANION_V3_ICON_BURST,
+                COMPANION_V3_ICON_COST_NS,
+                now,
+            ),
+        }
+    }
+
+    fn allow(&mut self, payload: &AetherCompanionPayload, now: Instant) -> bool {
+        match payload {
+            AetherCompanionPayload::WebcamJpegFrame { .. } => self.webcam_bucket.allow(now),
+            AetherCompanionPayload::AppIconReport { .. }
+            | AetherCompanionPayload::RequestAppIcon { .. } => self.icon_bucket.allow(now),
+            _ => self.rpc_bucket.allow(now),
         }
     }
 }
@@ -2274,6 +2350,11 @@ pub enum HostEvent {
         device_name: String,
         data: AetherPhoneData,
     },
+    CompanionV3 {
+        client_id: u64,
+        device_name: String,
+        packet: AetherCompanionPacket,
+    },
 }
 
 /// Bounded receiver for raw signaling / UDP hole-punching datagrams demultiplexed off the QUIC host socket.
@@ -4207,6 +4288,49 @@ impl QuicHostServer {
         Ok(sent)
     }
 
+    /// Sends or broadcasts a validated Aether Companion v3 packet (`CompanionV3`, tag `37`)
+    /// to `FullControl` client(s) (`ViewOnly` clients are strictly excluded), using bounded
+    /// `250ms` backpressure so bursts of app icon requests or notifications do not drop silently.
+    pub async fn send_companion_v3(
+        &self,
+        packet: AetherCompanionPacket,
+        target_client_id: Option<u64>,
+    ) -> Result<usize, TransportError> {
+        packet.validate()?;
+        let msg = ControlMessage::CompanionV3(packet);
+        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+            let guard = self.active_clients.read().await;
+            guard
+                .iter()
+                .filter(|c| {
+                    c.input_allowed()
+                        && target_client_id.is_none_or(|target_id| c.client_id == target_id)
+                })
+                .map(|c| c.control_tx.clone())
+                .collect()
+        };
+        let mut sent = 0usize;
+        for tx in txs {
+            if tx
+                .send_timeout(msg.clone(), COMPANION_V3_SEND_BACKPRESSURE_TIMEOUT)
+                .await
+                .is_ok()
+            {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Convenience wrapper targeting a single `FullControl` client by `client_id`.
+    pub async fn send_companion_v3_to(
+        &self,
+        client_id: u64,
+        packet: AetherCompanionPacket,
+    ) -> Result<usize, TransportError> {
+        self.send_companion_v3(packet, Some(client_id)).await
+    }
+
     /// Sends the host's LAN MAC address and optional private/link-local IPv4 (`HostWolInfo`, tag `36`)
     /// to a single authenticated client (`FullControl` or `ViewOnly`) identified by `client_id` so the
     /// peer can persist Wake-on-LAN metadata even when paired over Tailscale, Cloud, or manual IP.
@@ -5562,13 +5686,19 @@ async fn handle_host_connection(
     let allow_host_control = input_allowed;
     let mut sd_ctrl = shutdown_rx.clone();
     let ctrl_task = tokio::spawn(async move {
+        let now_init = Instant::now();
         let mut last_laser_ping_at: Option<Instant> = None;
         let mut last_telemetry_v2_at: Option<Instant> = None;
         let mut last_rezume_v2_at: Option<Instant> = None;
-        let mut last_notification_v2_at: Option<Instant> = None;
+        let mut notification_v2_limiter = NanoTokenBucket::new(
+            NOTIFICATION_V2_RPC_BURST,
+            NOTIFICATION_V2_RPC_COST_NS,
+            now_init,
+        );
         let mut last_drop_v2_at: Option<Instant> = None;
         let mut last_phone_control_v2_at: Option<Instant> = None;
-        let mut phone_data_limiter = PhoneDataRateLimiter::new(Instant::now());
+        let mut phone_data_limiter = PhoneDataRateLimiter::new(now_init);
+        let mut companion_v3_limiter = CompanionV3RateLimiter::new(now_init);
         loop {
             let frame = tokio::select! {
                 _ = wait_for_shutdown(&mut sd_ctrl) => break,
@@ -5796,19 +5926,12 @@ async fn handle_host_connection(
                     }
                 }
                 ControlMessage::NotificationV2(notification) => {
-                    if allow_host_control {
-                        let now = Instant::now();
-                        let allowed = last_notification_v2_at.is_none_or(|prev| {
-                            now.saturating_duration_since(prev) >= Duration::from_millis(150)
+                    if allow_host_control && notification_v2_limiter.allow(Instant::now()) {
+                        let _ = evt_ctrl.try_send(HostEvent::NotificationV2 {
+                            client_id,
+                            client_name: client_name_ctrl.clone(),
+                            notification,
                         });
-                        if allowed {
-                            last_notification_v2_at = Some(now);
-                            let _ = evt_ctrl.try_send(HostEvent::NotificationV2 {
-                                client_id,
-                                client_name: client_name_ctrl.clone(),
-                                notification,
-                            });
-                        }
                     }
                 }
                 ControlMessage::DropV2(message) => {
@@ -5866,6 +5989,28 @@ async fn handle_host_connection(
                 }
                 ControlMessage::HostWolInfo { .. } => {
                     // Host-to-client only: ignore any unsolicited client->host HostWolInfo cleanly.
+                }
+                ControlMessage::CompanionV3(packet) => {
+                    if allow_host_control
+                        && companion_v3_limiter.allow(&packet.payload, Instant::now())
+                    {
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut sd_ctrl) => break,
+                            res = tokio::time::timeout(
+                                COMPANION_V3_SEND_BACKPRESSURE_TIMEOUT,
+                                evt_ctrl.send(HostEvent::CompanionV3 {
+                                    client_id,
+                                    device_name: client_name_ctrl.clone(),
+                                    packet,
+                                }),
+                            ) => {
+                                if matches!(res, Ok(Err(_))) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 ControlMessage::Disconnect { reason } => {
                     conn_ctrl.close(0u32.into(), reason.as_bytes());
@@ -6199,7 +6344,11 @@ pub enum ClientEvent {
         mac_address: String,
         lan_ip: Option<String>,
     },
+    CompanionV3(AetherCompanionPacket),
 }
+
+/// Alias for [`QuicClientSession`] supporting callers referring to `QuicClientHandle`.
+pub type QuicClientHandle = QuicClientSession;
 
 /// Native QUIC client session used by both `velox-client` (Windows) and `velox-core-ffi` (Android).
 pub struct QuicClientSession {
@@ -7013,6 +7162,19 @@ impl QuicClientSession {
                                     if matches!(res, Ok(Err(_))) {
                                         break;
                                     }
+                                }
+                            }
+                        }
+                    }
+                    ControlMessage::CompanionV3(packet) => {
+                        tokio::select! {
+                            _ = wait_for_shutdown(&mut sd_ctrl_in) => break,
+                            res = tokio::time::timeout(
+                                COMPANION_V3_SEND_BACKPRESSURE_TIMEOUT,
+                                evt_ctrl.send(ClientEvent::CompanionV3(packet)),
+                            ) => {
+                                if matches!(res, Ok(Err(_))) {
+                                    break;
                                 }
                             }
                         }
@@ -8193,6 +8355,28 @@ impl QuicClientSession {
             .send(msg)
             .await
             .map_err(|_| TransportError::ChannelClosed)
+    }
+
+    /// Sends a validated Aether Companion v3 packet (`CompanionV3`, tag `37`) with bounded
+    /// `250ms` backpressure so bursts of app icons or webcam JPEG frames do not drop silently.
+    pub async fn send_companion_v3(
+        &self,
+        packet: AetherCompanionPacket,
+    ) -> Result<(), TransportError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(TransportError::ChannelClosed);
+        }
+        let msg = ControlMessage::CompanionV3(packet);
+        msg.validate()?;
+        self.control_tx
+            .send_timeout(msg, COMPANION_V3_SEND_BACKPRESSURE_TIMEOUT)
+            .await
+            .map_err(|err| match err {
+                mpsc::error::SendTimeoutError::Closed(_) => TransportError::ChannelClosed,
+                mpsc::error::SendTimeoutError::Timeout(_) => TransportError::Stream(
+                    "companion_v3 control queue backpressure timeout".to_owned(),
+                ),
+            })
     }
 
     /// Returns Quinn's current smoothed QUIC RTT in milliseconds (zero-overhead).
@@ -14402,30 +14586,30 @@ mod tests {
             },
             timestamp_unix: 1_700_000_201,
         };
-        let rpc_burst = AetherPhoneData {
-            schema_version: AETHER_CONTROL_SCHEMA_VERSION,
-            request_id: "rpc-burst".to_owned(),
-            payload: AetherPhoneDataPayload::SendSmsResult {
-                ok: true,
-                detail: "throttled".to_owned(),
-            },
-            timestamp_unix: 1_700_000_202,
-        };
         full_a.send_phone_data_v2(rpc_1).await.expect("send rpc_1");
-        full_a
-            .send_phone_data_v2(rpc_burst)
-            .await
-            .expect("send rpc_burst");
+        let total_sent_burst = (PHONE_DATA_V2_RPC_BURST as usize) + 8;
+        for idx in 2..=total_sent_burst {
+            let extra = AetherPhoneData {
+                schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                request_id: format!("rpc-burst-{idx}"),
+                payload: AetherPhoneDataPayload::SendSmsResult {
+                    ok: true,
+                    detail: "burst".to_owned(),
+                },
+                timestamp_unix: 1_700_000_202,
+            };
+            full_a.send_phone_data_v2(extra).await.expect("send burst");
+        }
 
         let mut received_reqs = Vec::new();
         let mut client_a_id = None;
-        let deadline = Instant::now() + Duration::from_millis(250);
+        let deadline = Instant::now() + Duration::from_millis(260);
         while Instant::now() < deadline {
             if let Ok(Some(HostEvent::PhoneDataV2 {
                 client_id,
                 device_name,
                 data,
-            })) = tokio::time::timeout(Duration::from_millis(80), host_rx.recv()).await
+            })) = tokio::time::timeout(Duration::from_millis(60), host_rx.recv()).await
             {
                 assert_ne!(data.request_id, "view-blocked");
                 assert_eq!(device_name, "PixelA");
@@ -14433,11 +14617,18 @@ mod tests {
                 received_reqs.push(data.request_id);
             }
         }
-        assert_eq!(received_reqs, vec!["rpc-1".to_owned()]);
+        assert_eq!(received_reqs.first().map(String::as_str), Some("rpc-1"));
+        assert!(
+            received_reqs.len() >= PHONE_DATA_V2_RPC_BURST as usize
+                && received_reqs.len() < total_sent_burst,
+            "initial burst must pass while excess flood ({} sent) is throttled (got {})",
+            total_sent_burst,
+            received_reqs.len()
+        );
         let client_a_id = client_a_id.expect("client_a_id captured");
 
-        // Wait past 100ms RPC cooldown -> next RPC succeeds.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Wait past 100ms RPC refill -> next RPC succeeds.
+        tokio::time::sleep(Duration::from_millis(140)).await;
         let rpc_2 = AetherPhoneData {
             schema_version: AETHER_CONTROL_SCHEMA_VERSION,
             request_id: "rpc-2".to_owned(),
@@ -14605,8 +14796,18 @@ mod tests {
         }
         assert!(!limiter.allow(&chunk, t0), "201st immediate chunk must be rate-limited");
 
-        // RPC lane is independent from chunk exhaustion.
-        assert!(limiter.allow(&rpc, t0));
+        // RPC lane is independent from chunk exhaustion: initial burst of 32 passes at t0,
+        // then refills strictly at 1 per 100ms.
+        for i in 0..PHONE_DATA_V2_RPC_BURST {
+            assert!(
+                limiter.allow(&rpc, t0),
+                "initial sync RPC #{i} must pass at t=0ms"
+            );
+        }
+        assert!(
+            !limiter.allow(&rpc, t0),
+            "RPC beyond initial burst must be rate-limited"
+        );
         assert!(!limiter.allow(&rpc, t0 + Duration::from_millis(99)));
         assert!(limiter.allow(&rpc, t0 + Duration::from_millis(100)));
 
@@ -14813,6 +15014,277 @@ mod tests {
             }
         }
         assert!(saw_kf, "host must remain responsive after ignoring client->host HostWolInfo");
+
+        drop(full_a);
+        drop(full_b);
+        drop(view_c);
+        server.shutdown().await;
+    }
+
+    #[test]
+    fn companion_v3_rate_limiter_isolates_webcam_35fps_icons_60ps_and_rpc_80ms() {
+        let t0 = Instant::now();
+        let mut limiter = CompanionV3RateLimiter::new(t0);
+
+        let webcam_frame = AetherCompanionPayload::WebcamJpegFrame {
+            seq: 1,
+            width: 640,
+            height: 480,
+            jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        };
+        let icon_report = AetherCompanionPayload::AppIconReport {
+            package_name: "com.whatsapp".to_owned(),
+            png_bytes: b"\x89PNG\r\n\x1a\n0123456789".to_vec(),
+        };
+        let rpc = AetherCompanionPayload::PhoneAppsRequest;
+
+        // 1. Webcam burst allows 35 frames immediately and blocks #36 until >= ~29ms refill.
+        for i in 0..35 {
+            assert!(
+                limiter.allow(&webcam_frame, t0),
+                "webcam burst frame #{i} must pass"
+            );
+        }
+        assert!(
+            !limiter.allow(&webcam_frame, t0),
+            "webcam frame #36 at t0 must be throttled"
+        );
+
+        // 2. Exhausted webcam bucket does NOT starve app icons (140 burst) or RPC lane (64 burst)!
+        for i in 0..COMPANION_V3_ICON_BURST {
+            assert!(
+                limiter.allow(&icon_report, t0),
+                "icon burst #{i} must pass independently of webcam bucket"
+            );
+        }
+        assert!(
+            !limiter.allow(&icon_report, t0),
+            "icon beyond 140 burst at t0 must be throttled"
+        );
+
+        for i in 0..COMPANION_V3_RPC_BURST {
+            assert!(
+                limiter.allow(&rpc, t0),
+                "RPC burst #{i} must pass independently of webcam/icon buckets"
+            );
+        }
+        assert!(
+            !limiter.allow(&rpc, t0),
+            "RPC beyond 64 burst at t0 must be throttled"
+        );
+        assert!(
+            !limiter.allow(&rpc, t0 + Duration::from_millis(79)),
+            "RPC at +79ms (<80ms) must be throttled"
+        );
+        assert!(
+            limiter.allow(&rpc, t0 + Duration::from_millis(80)),
+            "RPC at +80ms must pass"
+        );
+
+        // NotificationV2 token bucket allows all 24 initial notifications at t=0ms, then 150ms refill.
+        let mut notif_bucket =
+            NanoTokenBucket::new(NOTIFICATION_V2_RPC_BURST, NOTIFICATION_V2_RPC_COST_NS, t0);
+        for i in 0..NOTIFICATION_V2_RPC_BURST {
+            assert!(notif_bucket.allow(t0), "notif #{i} must pass at t=0ms");
+        }
+        assert!(!notif_bucket.allow(t0));
+        assert!(!notif_bucket.allow(t0 + Duration::from_millis(149)));
+        assert!(notif_bucket.allow(t0 + Duration::from_millis(150)));
+
+        // 3. Token refill after 30ms restores 1 webcam frame and 1+ icon token.
+        assert!(limiter.allow(&webcam_frame, t0 + Duration::from_millis(30)));
+        assert!(limiter.allow(&icon_report, t0 + Duration::from_millis(30)));
+    }
+
+    #[tokio::test]
+    async fn companion_v3_transport_enforces_view_only_gate_burst_backpressure_and_target_routing() {
+        use crate::protocol::{
+            AetherCallControlAction, AETHER_COMPANION_V3_SCHEMA_VERSION,
+        };
+
+        let identity = HostIdentity::generate(&["localhost", "127.0.0.1"]).expect("identity");
+        let fp = identity.cert_sha256.clone();
+        let (server, mut host_rx) = QuicHostServer::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            identity,
+            HostSessionConfig {
+                host_platform: PlatformKind::Windows,
+                capabilities: DeviceCapabilities {
+                    supports_touch: false,
+                    supports_mouse_keyboard: true,
+                    supports_clipboard: true,
+                },
+                default_codec: CodecId::H264,
+                width: 1280,
+                height: 720,
+                fps: 60,
+                require_pairing_code: true,
+            },
+        )
+        .expect("bind server");
+        server.set_max_clients(4);
+        server.set_auth_hook(Some(Arc::new(|req| {
+            if req.provided_code == "VIEW-CODE" {
+                HostAuthDecision::AllowViewOnly
+            } else if req.provided_code == "FULL-CODE" {
+                HostAuthDecision::AllowFullControl
+            } else {
+                HostAuthDecision::Deny("bad".to_owned())
+            }
+        })));
+        let server_addr = server.local_addr();
+
+        let connect_peer = |name: &str, code: &str| {
+            let fp = fp.clone();
+            let name = name.to_owned();
+            let code = code.to_owned();
+            async move {
+                QuicClientHandle::connect(
+                    server_addr,
+                    Some(&fp),
+                    ControlMessage::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        client_platform: PlatformKind::Android,
+                        client_name: name,
+                        preferred_codec: CodecId::H264,
+                        max_width: 1280,
+                        max_height: 720,
+                        max_fps: 60,
+                        pairing_code: Some(code),
+                    },
+                    QualityProfile::Balanced,
+                )
+                .await
+                .expect("connect client")
+            }
+        };
+
+        let (full_a, mut rx_a) = connect_peer("PixelA", "FULL-CODE").await;
+        let (full_b, mut rx_b) = connect_peer("PixelB", "FULL-CODE").await;
+        let (view_c, mut rx_view) = connect_peer("Spectator", "VIEW-CODE").await;
+
+        let mut connected = 0usize;
+        while connected < 3 {
+            if let HostEvent::ClientConnected(_) =
+                tokio::time::timeout(Duration::from_secs(2), host_rx.recv())
+                    .await
+                    .expect("connected timeout")
+                    .expect("host_rx open")
+            {
+                connected += 1;
+            }
+        }
+        let client_a_id = server
+            .connected_clients_info()
+            .await
+            .into_iter()
+            .find(|c| c.client_name == "PixelA")
+            .expect("PixelA connected info")
+            .client_id;
+
+        // 1. ViewOnly inbound CompanionV3 MUST be blocked.
+        view_c
+            .send_companion_v3(AetherCompanionPacket {
+                schema_version: AETHER_COMPANION_V3_SCHEMA_VERSION,
+                payload: AetherCompanionPayload::CallControl {
+                    action: AetherCallControlAction::Reject,
+                },
+            })
+            .await
+            .expect("view client send");
+
+        // 2. FullControl burst of 40 AppIconReports arrives without dropping via send_timeout(250ms).
+        let mut valid_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        valid_png.extend_from_slice(&[0x11; 64]);
+        for idx in 0..40usize {
+            full_a
+                .send_companion_v3(AetherCompanionPacket {
+                    schema_version: AETHER_COMPANION_V3_SCHEMA_VERSION,
+                    payload: AetherCompanionPayload::AppIconReport {
+                        package_name: format!("com.example.app_{idx}"),
+                        png_bytes: valid_png.clone(),
+                    },
+                })
+                .await
+                .expect("send icon burst");
+        }
+
+        let mut received_icons = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while received_icons < 40 && Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), host_rx.recv()).await {
+                Ok(Some(HostEvent::CompanionV3 {
+                    client_id,
+                    device_name,
+                    packet,
+                })) => {
+                    assert_eq!(client_id, client_a_id);
+                    assert_eq!(device_name, "PixelA");
+                    assert!(
+                        matches!(packet.payload, AetherCompanionPayload::AppIconReport { .. }),
+                        "ViewOnly CallControl must never reach host"
+                    );
+                    received_icons += 1;
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(received_icons, 40, "all 40 burst icons must arrive");
+
+        // 3. Targeted Host -> Client CompanionV3 (`Some(client_a_id)`) reaches ONLY PixelA;
+        //    Broadcast (`None`) reaches FullControl PixelA & PixelB, NEVER ViewOnly Spectator.
+        let targeted_pkt = AetherCompanionPacket {
+            schema_version: AETHER_COMPANION_V3_SCHEMA_VERSION,
+            payload: AetherCompanionPayload::PhoneAppsRequest,
+        };
+        let sent_one = server
+            .send_companion_v3(targeted_pkt.clone(), Some(client_a_id))
+            .await
+            .expect("targeted send_companion_v3");
+        assert_eq!(sent_one, 1);
+
+        let mut a_saw_targeted = false;
+        let t_deadline = Instant::now() + Duration::from_secs(2);
+        while !a_saw_targeted && Instant::now() < t_deadline {
+            if let Ok(Some(ClientEvent::CompanionV3(pkt))) =
+                tokio::time::timeout(Duration::from_millis(200), rx_a.recv()).await
+            {
+                assert_eq!(pkt, targeted_pkt);
+                a_saw_targeted = true;
+            }
+        }
+        assert!(a_saw_targeted);
+
+        let bcast_pkt = AetherCompanionPacket {
+            schema_version: AETHER_COMPANION_V3_SCHEMA_VERSION,
+            payload: AetherCompanionPayload::DriveManifestRequest,
+        };
+        let sent_all = server
+            .send_companion_v3(bcast_pkt.clone(), None)
+            .await
+            .expect("broadcast send_companion_v3");
+        assert_eq!(sent_all, 2);
+
+        let mut b_saw_bcast = false;
+        let b_deadline = Instant::now() + Duration::from_secs(2);
+        while !b_saw_bcast && Instant::now() < b_deadline {
+            if let Ok(Some(ClientEvent::CompanionV3(pkt))) =
+                tokio::time::timeout(Duration::from_millis(200), rx_b.recv()).await
+            {
+                assert_eq!(pkt, bcast_pkt);
+                b_saw_bcast = true;
+            }
+        }
+        assert!(b_saw_bcast);
+
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(80), rx_view.recv()).await
+        {
+            assert!(
+                !matches!(ev, ClientEvent::CompanionV3(_)),
+                "ViewOnly client must never receive CompanionV3"
+            );
+        }
 
         drop(full_a);
         drop(full_b);

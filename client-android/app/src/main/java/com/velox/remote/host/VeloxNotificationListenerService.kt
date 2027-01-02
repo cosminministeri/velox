@@ -92,6 +92,8 @@ object VeloxNotificationBridgeBus {
         val service = activeServiceRef?.get() ?: return false
         return service.applyRemoteNotificationAction(notification)
     }
+
+    internal fun activeServiceOrNull(): VeloxNotificationListenerService? = activeServiceRef?.get()
 }
 
 /**
@@ -160,16 +162,52 @@ class VeloxNotificationListenerService : NotificationListenerService() {
         val appCtx = applicationContext ?: return
         if (!VeloxPrefs.isNotificationBridgeEnabled(appCtx)) return
 
-        val rawPkg = statusBarNotif.packageName ?: return
-        if (rawPkg == appCtx.packageName) return
+        val bridged = buildAndTrackNotification(statusBarNotif, appCtx, forcePostedAction = false)
+            ?: return
+        sink.onLocalNotificationEvent(bridged)
+    }
 
-        val notification = statusBarNotif.notification ?: return
-        if (statusBarNotif.isOngoing) return
+    internal fun snapshotActiveNotificationsLocked(maxCount: Int): List<FfiAetherNotificationBridge> {
+        val limit = maxCount.coerceIn(1, MAX_TRACKED_NOTIFICATIONS)
+        val appCtx = applicationContext ?: return emptyList()
+        val rawActive = try {
+            activeNotifications
+        } catch (_: SecurityException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        } ?: return emptyList()
+
+        val sorted = rawActive.sortedByDescending { it?.postTime ?: 0L }
+        val result = ArrayList<FfiAetherNotificationBridge>(minOf(limit, sorted.size))
+        for (sbn in sorted) {
+            if (result.size >= limit) break
+            val statusBarNotif = sbn ?: continue
+            val bridged = buildAndTrackNotification(
+                statusBarNotif = statusBarNotif,
+                appCtx = appCtx,
+                forcePostedAction = true,
+            ) ?: continue
+            result.add(bridged)
+        }
+        return result
+    }
+
+    private fun buildAndTrackNotification(
+        statusBarNotif: StatusBarNotification,
+        appCtx: Context,
+        forcePostedAction: Boolean,
+    ): FfiAetherNotificationBridge? {
+        val rawPkg = statusBarNotif.packageName ?: return null
+        if (rawPkg == appCtx.packageName) return null
+
+        val notification = statusBarNotif.notification ?: return null
+        if (statusBarNotif.isOngoing) return null
         val flags = notification.flags
-        if ((flags and Notification.FLAG_ONGOING_EVENT) != 0) return
-        if ((flags and Notification.FLAG_FOREGROUND_SERVICE) != 0) return
-        if ((flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
-        if (notification.visibility == Notification.VISIBILITY_SECRET) return
+        if ((flags and Notification.FLAG_ONGOING_EVENT) != 0) return null
+        if ((flags and Notification.FLAG_FOREGROUND_SERVICE) != 0) return null
+        if ((flags and Notification.FLAG_GROUP_SUMMARY) != 0) return null
+        if (notification.visibility == Notification.VISIBILITY_SECRET) return null
 
         val extras = notification.extras
         val rawTitle = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()
@@ -185,12 +223,12 @@ class VeloxNotificationListenerService : NotificationListenerService() {
 
         val title = sanitizeSingleLineUtf8(rawTitle, MAX_TITLE_BYTES)
         val body = sanitizeMultiLineUtf8(rawBody, MAX_BODY_BYTES)
-        if (title.isBlank() && body.isBlank()) return
+        if (title.isBlank() && body.isBlank()) return null
 
         val safePkg = sanitizePackageName(rawPkg)
-        if (safePkg.isEmpty()) return
+        if (safePkg.isEmpty()) return null
         val appName = resolveAppName(appCtx, rawPkg)
-        val sbnKey = statusBarNotif.key ?: return
+        val sbnKey = statusBarNotif.key ?: return null
         val shortId = deriveSafeNotificationId(sbnKey)
         val (replyIntent, remoteInput) = extractReplyAction(notification)
 
@@ -212,21 +250,19 @@ class VeloxNotificationListenerService : NotificationListenerService() {
             .takeIf { it > 0L }
             ?: System.currentTimeMillis().coerceAtLeast(0L)
 
-        sink.onLocalNotificationEvent(
-            FfiAetherNotificationBridge(
-                notificationId = shortId,
-                action = if (wasTracked) {
-                    FfiAetherNotificationAction.UPDATED
-                } else {
-                    FfiAetherNotificationAction.POSTED
-                },
-                appName = appName,
-                packageName = safePkg,
-                title = title,
-                body = body,
-                timestampMs = timestampMs.toULong(),
-                replyText = null,
-            ),
+        return FfiAetherNotificationBridge(
+            notificationId = shortId,
+            action = if (!forcePostedAction && wasTracked) {
+                FfiAetherNotificationAction.UPDATED
+            } else {
+                FfiAetherNotificationAction.POSTED
+            },
+            appName = appName,
+            packageName = safePkg,
+            title = title,
+            body = body,
+            timestampMs = timestampMs.toULong(),
+            replyText = null,
         )
     }
 
@@ -376,6 +412,19 @@ class VeloxNotificationListenerService : NotificationListenerService() {
             } catch (_: RuntimeException) {
                 false
             }
+        }
+
+        fun isNotificationAccessEnabled(context: Context): Boolean =
+            isPermissionGranted(context)
+
+        /**
+         * Returns a sanitized snapshot of currently active non-ongoing, non-secret, non-self
+         * notifications from the live [VeloxNotificationListenerService] (also tracking their
+         * `RemoteInput` / dismiss keys so PC quick-reply & dismiss work immediately at `t = 0 ms`).
+         */
+        fun snapshotActiveNotifications(maxCount: Int = 15): List<FfiAetherNotificationBridge> {
+            val service = VeloxNotificationBridgeBus.activeServiceOrNull() ?: return emptyList()
+            return service.snapshotActiveNotificationsLocked(maxCount)
         }
 
         private fun isDisallowedFormatOrBidi(cp: Int): Boolean =

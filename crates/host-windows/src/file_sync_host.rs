@@ -25,7 +25,15 @@ pub const AUTO_PUSH_MAX_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 pub const AUTO_PUSH_MAX_FILES: usize = 2_000;
 
 const RECEIVED_FOLDER_NAME: &str = "Velox Received";
+/// Shared user folder name for bidirectional `VeloxDrive` synchronization on Windows PC.
+pub const VELOX_DRIVE_FOLDER_NAME: &str = "Velox Drive";
 const AUTO_PUSH_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// Returns `true` iff `root_name` identifies an internal `VeloxDrive` synchronization bundle
+/// (`"VeloxDrive"` or `"VeloxDriveSync-<tid>"`) rather than an interactive user `Velox Received` drop.
+pub fn is_velox_drive_root_name(root_name: &str) -> bool {
+    root_name == "VeloxDrive" || root_name.starts_with("VeloxDriveSync-")
+}
 
 /// Standard user directories exposed first in remote directory browsing (in priority order).
 const PRIORITY_USER_FOLDERS: &[&str] = &[
@@ -236,6 +244,280 @@ pub(crate) fn resolve_receive_dir_from_profile(
     let fallback = std::env::temp_dir().join(RECEIVED_FOLDER_NAME);
     ensure_no_reparse_or_symlink(&fallback).ok()?;
     Some(fallback)
+}
+
+/// Resolves the active interactive console user's `Velox Drive` directory safely:
+/// - Impersonation-aware (`WTSQueryUserToken` resolved before `ImpersonateLoggedOnUser`).
+/// - Anti-reparse and canonical-prefix verified strictly inside the user's `canon_profile`.
+/// - Fails closed (`None`) when running as `NT AUTHORITY\SYSTEM` with no active console user.
+/// - Handles Windows OneDrive Known Folder Move identically across `--system-host` and Desktop UI.
+pub fn resolve_velox_drive_dir() -> Option<PathBuf> {
+    let running_as_system = crate::service::is_running_as_system();
+    let profile = crate::service::resolve_active_user_profile_dir();
+    if running_as_system && profile.is_none() {
+        return None;
+    }
+    let _guard = crate::service::impersonate_active_console_user().ok()?;
+    resolve_velox_drive_dir_from_profile(profile, running_as_system)
+}
+
+pub(crate) fn resolve_velox_drive_dir_from_profile(
+    profile: Option<PathBuf>,
+    running_as_system: bool,
+) -> Option<PathBuf> {
+    let profile_dir = match profile {
+        Some(dir) => dir,
+        None => {
+            let _ = running_as_system;
+            return None;
+        }
+    };
+    if is_forbidden_system_or_velox_dir(&profile_dir) {
+        return None;
+    }
+    ensure_no_reparse_or_symlink(&profile_dir).ok()?;
+    velox_core::file_sync::ensure_no_reparse_in_path_chain(&profile_dir).ok()?;
+    let canon_profile = fs::canonicalize(&profile_dir).ok()?;
+
+    let docs = profile_dir.join("Documents");
+    let onedrive = profile_dir.join("OneDrive");
+    let onedrive_docs = onedrive.join("Documents");
+
+    let onedrive_docs_valid = onedrive_docs.exists()
+        && ensure_no_reparse_or_symlink(&onedrive).is_ok()
+        && ensure_no_reparse_or_symlink(&onedrive_docs).is_ok()
+        && onedrive_docs.is_dir()
+        && fs::canonicalize(&onedrive_docs).is_ok_and(|c| c.starts_with(&canon_profile));
+
+    let od_drive = onedrive_docs.join(VELOX_DRIVE_FOLDER_NAME);
+    if od_drive.exists() {
+        if !onedrive_docs_valid {
+            return None;
+        }
+        ensure_no_reparse_or_symlink(&od_drive).ok()?;
+        if !od_drive.is_dir() {
+            return None;
+        }
+        let canon_od_drive = fs::canonicalize(&od_drive).ok()?;
+        if !canon_od_drive.starts_with(&canon_profile) {
+            return None;
+        }
+        return Some(od_drive);
+    }
+
+    let docs_valid = docs.exists()
+        && ensure_no_reparse_or_symlink(&docs).is_ok()
+        && docs.is_dir()
+        && fs::canonicalize(&docs).is_ok_and(|c| c.starts_with(&canon_profile));
+
+    let docs_drive = docs.join(VELOX_DRIVE_FOLDER_NAME);
+    if docs_drive.exists() {
+        if !docs_valid {
+            return None;
+        }
+        ensure_no_reparse_or_symlink(&docs_drive).ok()?;
+        if !docs_drive.is_dir() {
+            return None;
+        }
+        let canon_docs_drive = fs::canonicalize(&docs_drive).ok()?;
+        if !canon_docs_drive.starts_with(&canon_profile) {
+            return None;
+        }
+        return Some(docs_drive);
+    }
+
+    let docs_missing_or_empty = !docs.exists()
+        || (docs_valid
+            && fs::read_dir(&docs)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false));
+
+    if docs_missing_or_empty && onedrive_docs_valid {
+        let chosen = onedrive_docs.join(VELOX_DRIVE_FOLDER_NAME);
+        ensure_no_reparse_or_symlink(&chosen).ok()?;
+        return Some(chosen);
+    }
+
+    if docs.exists() && !docs_valid {
+        return None;
+    }
+    let chosen = docs.join(VELOX_DRIVE_FOLDER_NAME);
+    ensure_no_reparse_or_symlink(&chosen).ok()?;
+    Some(chosen)
+}
+
+fn atomic_replace_file_cross_dir(src: &Path, dst: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING,
+        };
+
+        let src_w: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Both paths are valid NUL-terminated UTF-16 strings verified free of reparse points.
+        unsafe {
+            MoveFileExW(
+                PCWSTR::from_raw(src_w.as_ptr()),
+                PCWSTR::from_raw(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED,
+            )
+        }
+        .map_err(|e| {
+            format!(
+                "MoveFileExW({} -> {}) failed: {e}",
+                src.display(),
+                dst.display()
+            )
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        match fs::rename(src, dst) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                fs::copy(src, dst).map_err(|e| format!("copy failed: {e}"))?;
+                fs::remove_file(src).map_err(|e| format!("remove_file failed: {e}"))?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Additively merges all regular files from a committed `VeloxDrive` staging bundle directory
+/// (`committed_bundle_dir`) into `velox_drive_root`, preserving nested subfolders and leaving all
+/// unrelated existing files in `velox_drive_root` untouched. Removes `committed_bundle_dir` on completion.
+pub fn merge_staged_velox_drive_bundle(
+    committed_bundle_dir: &Path,
+    velox_drive_root: &Path,
+) -> Result<u32, String> {
+    const MAX_MERGE_DEPTH: usize = 16;
+
+    ensure_no_reparse_or_symlink(committed_bundle_dir)
+        .map_err(|e| format!("unsafe staged VeloxDrive bundle dir: {e}"))?;
+    let stage_meta = fs::symlink_metadata(committed_bundle_dir)
+        .map_err(|e| format!("staged VeloxDrive bundle metadata failed: {e}"))?;
+    if stage_meta.file_type().is_symlink() || !stage_meta.is_dir() {
+        return Err("staged VeloxDrive bundle path is not a regular directory".to_owned());
+    }
+
+    let merge_outcome = (|| -> Result<u32, String> {
+        if !velox_drive_root.exists() {
+            fs::create_dir_all(velox_drive_root)
+                .map_err(|e| format!("failed to create Velox Drive directory: {e}"))?;
+        }
+        velox_core::file_sync::ensure_no_reparse_in_path_chain(velox_drive_root)
+            .map_err(|e| format!("unsafe Velox Drive root chain: {e}"))?;
+        ensure_no_reparse_or_symlink(velox_drive_root)
+            .map_err(|e| format!("unsafe Velox Drive root: {e}"))?;
+        if !velox_drive_root.is_dir() {
+            return Err("Velox Drive root is not a directory".to_owned());
+        }
+
+        let mut merged_files = 0u32;
+        let mut stack: Vec<(PathBuf, String, usize)> =
+            vec![(committed_bundle_dir.to_path_buf(), String::new(), 0)];
+
+        while let Some((cur_dir, rel_prefix, depth)) = stack.pop() {
+            if depth > MAX_MERGE_DEPTH {
+                return Err("staged VeloxDrive bundle exceeds maximum subfolder depth".to_owned());
+            }
+            ensure_no_reparse_or_symlink(&cur_dir)
+                .map_err(|e| format!("reparse point inside staged VeloxDrive bundle: {e}"))?;
+            let entries = fs::read_dir(&cur_dir)
+                .map_err(|e| format!("failed reading staged VeloxDrive dir: {e}"))?;
+            for entry_res in entries {
+                let entry =
+                    entry_res.map_err(|e| format!("staged VeloxDrive dir entry error: {e}"))?;
+                let entry_path = entry.path();
+                ensure_no_reparse_or_symlink(&entry_path)
+                    .map_err(|e| format!("rejected reparse/symlink in VeloxDrive bundle: {e}"))?;
+                let meta = fs::symlink_metadata(&entry_path)
+                    .map_err(|e| format!("staged entry metadata failed: {e}"))?;
+                if meta.file_type().is_symlink() {
+                    return Err("rejected symlink inside staged VeloxDrive bundle".to_owned());
+                }
+                let raw_name = entry.file_name();
+                let Some(seg_name) = raw_name.to_str() else {
+                    return Err("non-UTF-8 filename in staged VeloxDrive bundle".to_owned());
+                };
+                let rel_candidate = if rel_prefix.is_empty() {
+                    seg_name.to_owned()
+                } else {
+                    format!("{rel_prefix}/{seg_name}")
+                };
+
+                if meta.is_dir() {
+                    // Validate synthetic child path to enforce segment safety before descending.
+                    let _ = velox_core::velox_drive::validate_drive_rel_path(&format!(
+                        "{rel_candidate}/probe"
+                    ))?;
+                    stack.push((entry_path, rel_candidate, depth + 1));
+                } else if meta.is_file() {
+                    let clean_rel =
+                        velox_core::velox_drive::validate_drive_rel_path(&rel_candidate)?;
+                    let segs: Vec<&str> = clean_rel.split('/').collect();
+                    let mut cur_dst = velox_drive_root.to_path_buf();
+                    for parent_seg in &segs[..segs.len().saturating_sub(1)] {
+                        cur_dst.push(parent_seg);
+                        if !cur_dst.exists() {
+                            fs::create_dir(&cur_dst).map_err(|e| {
+                                format!(
+                                    "failed creating Velox Drive subfolder {}: {e}",
+                                    cur_dst.display()
+                                )
+                            })?;
+                        }
+                        ensure_no_reparse_or_symlink(&cur_dst).map_err(|e| {
+                            format!(
+                                "reparse point detected on Velox Drive subfolder {}: {e}",
+                                cur_dst.display()
+                            )
+                        })?;
+                        if !cur_dst.is_dir() {
+                            return Err(format!(
+                                "Velox Drive subfolder path is occupied by a file: {}",
+                                cur_dst.display()
+                            ));
+                        }
+                    }
+                    let Some(leaf_name) = segs.last() else {
+                        continue;
+                    };
+                    let dst_file = cur_dst.join(leaf_name);
+                    if fs::symlink_metadata(&dst_file).is_ok() {
+                        ensure_no_reparse_or_symlink(&dst_file).map_err(|e| {
+                            format!("destination Velox Drive file is a reparse point: {e}")
+                        })?;
+                        if dst_file.is_dir() {
+                            return Err(format!(
+                                "destination Velox Drive file conflicts with directory: {}",
+                                dst_file.display()
+                            ));
+                        }
+                    }
+                    atomic_replace_file_cross_dir(&entry_path, &dst_file)?;
+                    merged_files = merged_files.saturating_add(1);
+                }
+            }
+        }
+        Ok(merged_files)
+    })();
+
+    // Unconditionally clean up the verified non-reparse temporary staging bundle directory,
+    // even when a merge error occurred mid-way.
+    let _ = fs::remove_dir_all(committed_bundle_dir);
+    merge_outcome
 }
 
 /// Returns `true` if `path` targets or lies inside a sensitive Velox secret/config directory
@@ -630,11 +912,15 @@ fn is_hidden_or_system_dir(path: &Path) -> bool {
 /// `VeloxService` (`SYSTEM`) has no active logged-in interactive desktop user.
 pub fn build_host_file_sync_handler(
     clipboard_handle: Option<HostClipboardHandle>,
+    velox_drive_enabled: Arc<AtomicBool>,
+    on_velox_drive_merged: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     shutdown: Arc<AtomicBool>,
 ) -> FileSyncStreamHandler {
     let fs_scope: Arc<dyn FsSecurityScope> = Arc::new(ActiveUserFsScope);
     Arc::new(move |send, recv| {
         let clip_handle = clipboard_handle.clone();
+        let drive_enabled_flag = Arc::clone(&velox_drive_enabled);
+        let drive_merged_cb = on_velox_drive_merged.clone();
         let cancel_token = Arc::clone(&shutdown);
         let scope = Arc::clone(&fs_scope);
         Box::pin(async move {
@@ -663,7 +949,18 @@ pub fn build_host_file_sync_handler(
                 .await
                 .unwrap_or_else(|_| (None, Vec::new(), false, false));
 
+            let recv_dir_for_merge = receive_dir.clone();
+            let pushed_result_slot: Arc<Mutex<Option<ReceivedPushResult>>> =
+                Arc::new(Mutex::new(None));
+            let slot_for_cb = Arc::clone(&pushed_result_slot);
+
             let on_push_received = Some(Arc::new(move |res: ReceivedPushResult| {
+                if is_velox_drive_root_name(&res.root_name) {
+                    if let Ok(mut guard) = slot_for_cb.lock() {
+                        *guard = Some(res);
+                    }
+                    return;
+                }
                 tracing::info!(
                     transfer_id = res.transfer_id,
                     root_name = %res.root_name,
@@ -696,11 +993,139 @@ pub fn build_host_file_sync_handler(
                 cancel: Some(cancel_token),
                 on_progress: None,
                 on_push_received,
-                fs_scope: Some(scope),
+                fs_scope: Some(Arc::clone(&scope)),
             };
 
             if let Err(err) = handle_incoming_file_sync_stream(send, recv, cfg).await {
                 tracing::warn!(error = %err, "host incoming Ag-Sync stream ended with error");
+            }
+
+            let pending_drive = pushed_result_slot
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let (Some(res), Some(recv_root)) = (pending_drive, recv_dir_for_merge) {
+                let drive_enabled = drive_enabled_flag.load(Ordering::Acquire);
+                let merge_res = tokio::task::spawn_blocking(move || -> Result<Option<u32>, String> {
+                    // Resolve profile before entering thread impersonation (`SE_TCB_NAME`).
+                    let running_as_system = crate::service::is_running_as_system();
+                    let profile = crate::service::resolve_active_user_profile_dir();
+                    if running_as_system && profile.is_none() {
+                        return Err("no active console user for VeloxDrive merge".to_owned());
+                    }
+                    let _imp = scope
+                        .enter()
+                        .map_err(|e| format!("VeloxDrive merge impersonation failed: {e}"))?;
+
+                    let committed_dir = recv_root.join(&res.root_name);
+                    let cleanup_backup = || {
+                        if let Some(ref bdir_str) = res.backup_dir {
+                            let bdir = PathBuf::from(bdir_str);
+                            let backups_root = recv_root.join(".velox-backups");
+                            if bdir.starts_with(&backups_root)
+                                && ensure_no_reparse_or_symlink(&bdir).is_ok()
+                            {
+                                let _ = fs::remove_dir_all(&bdir);
+                                if fs::read_dir(&backups_root)
+                                    .map(|mut it| it.next().is_none())
+                                    .unwrap_or(false)
+                                {
+                                    let _ = fs::remove_dir(&backups_root);
+                                }
+                            }
+                        }
+                    };
+
+                    if !drive_enabled {
+                        if res.is_project && ensure_no_reparse_or_symlink(&committed_dir).is_ok() {
+                            let _ = fs::remove_dir_all(&committed_dir);
+                        }
+                        cleanup_backup();
+                        return Ok(None);
+                    }
+
+                    let drive_root_opt =
+                        resolve_velox_drive_dir_from_profile(profile, running_as_system);
+                    let merge_res: Result<u32, String> = match drive_root_opt {
+                        None => Err("Velox Drive directory unavailable".to_owned()),
+                        Some(drive_root) => {
+                            if res.is_project {
+                                merge_staged_velox_drive_bundle(&committed_dir, &drive_root)
+                            } else {
+                                (|| -> Result<u32, String> {
+                                    let mut count = 0u32;
+                                    if !drive_root.exists() {
+                                        fs::create_dir_all(&drive_root)
+                                            .map_err(|e| e.to_string())?;
+                                    }
+                                    ensure_no_reparse_or_symlink(&drive_root)
+                                        .map_err(|e| e.to_string())?;
+                                    for sp in &res.saved_paths {
+                                        let src = PathBuf::from(sp);
+                                        if src.starts_with(&recv_root)
+                                            && ensure_no_reparse_or_symlink(&src).is_ok()
+                                            && src.is_file()
+                                        {
+                                            if let Some(fname) =
+                                                src.file_name().and_then(|n| n.to_str())
+                                            {
+                                                let clean = velox_core::velox_drive::validate_drive_rel_path(fname)?;
+                                                let dst = drive_root.join(&clean);
+                                                if fs::symlink_metadata(&dst).is_ok() {
+                                                    ensure_no_reparse_or_symlink(&dst)
+                                                        .map_err(|e| e.to_string())?;
+                                                }
+                                                atomic_replace_file_cross_dir(&src, &dst)?;
+                                                count = count.saturating_add(1);
+                                            }
+                                        }
+                                    }
+                                    Ok(count)
+                                })()
+                            }
+                        }
+                    };
+                    if res.is_project && ensure_no_reparse_or_symlink(&committed_dir).is_ok() {
+                        let _ = fs::remove_dir_all(&committed_dir);
+                    }
+                    cleanup_backup();
+                    let merged = merge_res?;
+                    Ok(Some(merged))
+                })
+                .await;
+
+                match merge_res {
+                    Ok(Ok(Some(count))) => {
+                        tracing::info!(
+                            transfer_id = res.transfer_id,
+                            merged_files = count,
+                            "VeloxDrive incoming bundle additively merged into Velox Drive"
+                        );
+                        if let Some(ref cb) = drive_merged_cb {
+                            cb(count);
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        tracing::debug!(
+                            transfer_id = res.transfer_id,
+                            "ignored incoming VeloxDrive bundle while velox_drive_enabled is false"
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            transfer_id = res.transfer_id,
+                            error = %err,
+                            "VeloxDrive incoming bundle additive merge failed"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            transfer_id = res.transfer_id,
+                            error = %err,
+                            "VeloxDrive incoming merge task panicked"
+                        );
+                    }
+                }
             }
         })
     })
@@ -1055,6 +1480,143 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn velox_drive_dir_handles_onedrive_kfm_and_fails_closed_for_system() {
+        let profile = make_temp_profile("vdrive_kfm");
+
+        // Fail-closed when no profile exists (especially in SYSTEM mode).
+        assert_eq!(resolve_velox_drive_dir_from_profile(None, true), None);
+        assert_eq!(resolve_velox_drive_dir_from_profile(None, false), None);
+
+        // Neither Documents nor OneDrive\Documents exists yet -> defaults to Documents\Velox Drive.
+        assert_eq!(
+            resolve_velox_drive_dir_from_profile(Some(profile.clone()), false),
+            Some(profile.join("Documents").join(VELOX_DRIVE_FOLDER_NAME))
+        );
+
+        // Empty remnant Documents + existing OneDrive\Documents -> chooses OneDrive\Documents\Velox Drive.
+        let docs = profile.join("Documents");
+        let od_docs = profile.join("OneDrive").join("Documents");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&od_docs).unwrap();
+        assert_eq!(
+            resolve_velox_drive_dir_from_profile(Some(profile.clone()), true),
+            Some(od_docs.join(VELOX_DRIVE_FOLDER_NAME))
+        );
+
+        // Non-empty Documents (no Velox Drive anywhere yet) -> chooses Documents\Velox Drive.
+        fs::write(docs.join("local.txt"), b"x").unwrap();
+        assert_eq!(
+            resolve_velox_drive_dir_from_profile(Some(profile.clone()), true),
+            Some(docs.join(VELOX_DRIVE_FOLDER_NAME))
+        );
+
+        // Existing Documents\Velox Drive -> chooses Documents\Velox Drive.
+        fs::create_dir_all(docs.join(VELOX_DRIVE_FOLDER_NAME)).unwrap();
+        assert_eq!(
+            resolve_velox_drive_dir_from_profile(Some(profile.clone()), true),
+            Some(docs.join(VELOX_DRIVE_FOLDER_NAME))
+        );
+
+        // Existing OneDrive\Documents\Velox Drive takes top priority on both host and tray!
+        fs::create_dir_all(od_docs.join(VELOX_DRIVE_FOLDER_NAME)).unwrap();
+        assert_eq!(
+            resolve_velox_drive_dir_from_profile(Some(profile.clone()), true),
+            Some(od_docs.join(VELOX_DRIVE_FOLDER_NAME))
+        );
+
+        let _ = fs::remove_dir_all(&profile);
+    }
+
+    #[test]
+    fn velox_drive_additive_merge_preserves_existing_files_and_subfolders() {
+        let base = make_temp_profile("vdrive_merge");
+        let drive_root = base.join("Documents").join(VELOX_DRIVE_FOLDER_NAME);
+        fs::create_dir_all(drive_root.join("docs").join("2025")).unwrap();
+        fs::write(drive_root.join("keep_root.txt"), b"untouched root").unwrap();
+        fs::write(
+            drive_root.join("docs").join("2025").join("archive.md"),
+            b"untouched nested",
+        )
+        .unwrap();
+        fs::write(drive_root.join("overwrite_me.txt"), b"v1").unwrap();
+
+        let staged = base
+            .join("Desktop")
+            .join(RECEIVED_FOLDER_NAME)
+            .join("VeloxDriveSync-42");
+        fs::create_dir_all(staged.join("docs").join("2026")).unwrap();
+        fs::write(
+            staged.join("docs").join("2026").join("spec.pdf"),
+            b"%PDF-1.7-spec-2026",
+        )
+        .unwrap();
+        fs::write(staged.join("overwrite_me.txt"), b"v2-updated").unwrap();
+
+        let merged = merge_staged_velox_drive_bundle(&staged, &drive_root)
+            .expect("additive merge must succeed");
+        assert_eq!(merged, 2);
+        assert!(
+            !staged.exists(),
+            "temporary staged bundle directory must be removed after merge"
+        );
+
+        // New nested file merged cleanly:
+        assert_eq!(
+            fs::read(drive_root.join("docs").join("2026").join("spec.pdf")).unwrap(),
+            b"%PDF-1.7-spec-2026"
+        );
+        // Updated file atomically replaced:
+        assert_eq!(
+            fs::read(drive_root.join("overwrite_me.txt")).unwrap(),
+            b"v2-updated"
+        );
+        // Unrelated existing files at root and in sibling subfolders MUST remain intact!
+        assert_eq!(
+            fs::read(drive_root.join("keep_root.txt")).unwrap(),
+            b"untouched root"
+        );
+        assert_eq!(
+            fs::read(drive_root.join("docs").join("2025").join("archive.md")).unwrap(),
+            b"untouched nested"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn velox_drive_failed_merge_cleans_up_staged_bundle_dir() {
+        let base = make_temp_profile("vdrive_merge_err");
+        let drive_root = base.join("Documents").join(VELOX_DRIVE_FOLDER_NAME);
+        // Existing subdirectory `conflict_dir` inside `Velox Drive`:
+        fs::create_dir_all(drive_root.join("conflict_dir")).unwrap();
+        fs::write(drive_root.join("conflict_dir").join("keep.txt"), b"safe").unwrap();
+
+        // Incoming staged bundle has a FILE named `conflict_dir` colliding with the directory!
+        let staged = base
+            .join("Desktop")
+            .join(RECEIVED_FOLDER_NAME)
+            .join("VeloxDriveSync-99");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("conflict_dir"), b"colliding file").unwrap();
+
+        let res = merge_staged_velox_drive_bundle(&staged, &drive_root);
+        assert!(
+            res.is_err(),
+            "file colliding with existing directory must fail merge"
+        );
+        assert!(
+            !staged.exists(),
+            "failed merge must clean up temporary staged bundle dir leaving zero orphans"
+        );
+        assert_eq!(
+            fs::read(drive_root.join("conflict_dir").join("keep.txt")).unwrap(),
+            b"safe"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

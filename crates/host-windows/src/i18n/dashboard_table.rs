@@ -537,6 +537,78 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         "Collega telefono" => "Link phone",
         "Apri Telefono" => "Open Phone",
 
+        // ── v0.26.0: Favorites, Phone Hub, Gamepad, Webcam, App Launcher, Extend & Settings ──
+        "Preferiti" => "Favorites",
+        "Aggiungi ai Preferiti" => "Add to Favorites",
+        "Rimuovi dai Preferiti" => "Remove from Favorites",
+        "Dashboard →" => "Dashboard →",
+        "iPhone rilevato · Usa Velox Web" => "iPhone detected · Use Velox Web",
+        "Chiamata in arrivo" => "Incoming call",
+        "Chiamata attiva" => "Active call",
+        "Accetta" => "Answer",
+        "Declina" => "Decline",
+        "Gamepad" => "Gamepad",
+        "🎮 Gamepad" => "🎮 Gamepad",
+        "Controller Xbox 360 attivo" => "Xbox 360 Controller active",
+        "Controller Xbox 360 pronto" => "Xbox 360 Controller ready",
+        "Installa driver Xbox" => "Install Xbox driver",
+        "Installazione driver…" => "Installing driver…",
+        "Webcam" => "Webcam",
+        "📷 Webcam" => "📷 Webcam",
+        "Velox Camera attiva" => "Velox Camera active",
+        "Fotocamera telefono → PC" => "Phone camera → PC",
+        "App" => "Apps",
+        "Cerca app sul telefono…" => "Search apps on phone…",
+        "Avvia" => "Launch",
+        "Nessuna app trovata sul telefono" => "No apps found on phone",
+        "Clicca Aggiorna per caricare l'elenco delle app installate sul telefono." => {
+            "Click Refresh to load the list of apps installed on your phone."
+        }
+        "Lancia via KVM" => "KVM Flick",
+        "Modalità Schermo" => "Screen Mode",
+        "Scegli se duplicare il monitor principale o creare un 2° monitor esteso virtuale" => {
+            "Mirror your primary monitor or plug an extended 2nd virtual monitor"
+        }
+        "Specchia" => "Mirror",
+        "Estendi (2° Monitor)" => "Extend (2nd Monitor)",
+        "Parsec VDD rilevato" => "Parsec VDD detected",
+        "Parsec VDD non installato" => "Parsec VDD not installed",
+        "2° Monitor attivo" => "2nd Monitor active",
+        "Mappa Monitor KVM" => "KVM Monitor Map",
+        "Clicca il lato attorno a Questo PC dove si trova l'altro schermo" => {
+            "Click the side around This PC where your other screen sits"
+        }
+        "Sinistra" => "Left",
+        "Destra" => "Right",
+        "Alto" => "Top",
+        "Basso" => "Bottom",
+        "Off" => "Off",
+        "Notifiche PC → Telefono" => "PC → Phone Notifications",
+        "Invia una notifica al telefono quando un trasferimento file su PC termina" => {
+            "Notify your phone when an incoming file transfer finishes on this PC"
+        }
+        "Blocco automatico PC (Near-Lock)" => "Auto-lock PC (Near-Lock)",
+        "Blocca Windows automaticamente se il telefono collegato si disconnette all'improvviso" => {
+            "Automatically lock Windows if your linked phone disconnects unexpectedly"
+        }
+        "Velox Drive" => "Velox Drive",
+        "Sincronizza automaticamente Documents\\Velox Drive con il telefono (P2P anti-reparse)" => {
+            "Automatically sync Documents\\Velox Drive with your phone (anti-reparse P2P)"
+        }
+        "Sincronizza ora" => "Sync now",
+        "Apri cartella" => "Open folder",
+        "Verifica Impronta Telefono" => "Verify Phone Fingerprint",
+        "Richiedi conferma biometrica sul telefono collegato (sfida CSPRNG 60s)" => {
+            "Request biometric confirmation on the linked phone (60s CSPRNG challenge)"
+        }
+        "Verifica ora" => "Verify now",
+        "In attesa…" => "Pending…",
+        "Verificato ✓" => "Verified ✓",
+        "Rifiutato ✕" => "Rejected ✕",
+        "Trascina file qui per inviarli subito al telefono" => {
+            "Drop files here to send right to your phone"
+        }
+
         _ => return None,
     })
 }

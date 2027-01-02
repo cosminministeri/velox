@@ -17,6 +17,7 @@ import com.velox.remote.ffi.sanitizeUsernameFfi
 import com.velox.remote.ffi.validateUsernameFfi
 import com.velox.remote.i18n.tr
 import com.velox.remote.i18n.trf
+import com.velox.remote.widget.VeloxQuickWidgetProvider
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -42,9 +43,10 @@ data class SavedFriend(
     val userTag: String? = null,
     val macAddress: String? = null,
     val inboxPubkey: String? = null,
+    val isFavorite: Boolean = false,
 ) {
     override fun toString(): String =
-        "SavedFriend(veloxId=$veloxId, userTag=$userTag, name=$name, access=$access, os=$os, port=$port)"
+        "SavedFriend(veloxId=$veloxId, userTag=$userTag, name=$name, access=$access, os=$os, port=$port, isFavorite=$isFavorite)"
 }
 
 data class PendingCloudFriendRequest(
@@ -150,6 +152,9 @@ object VeloxPrefs {
     private const val KEY_NOTIFICATION_BRIDGE_ENABLED = "notification_bridge_enabled"
     private const val KEY_COMPANION_AUTO_LINK_ENABLED = "companion_auto_link_enabled"
     private const val KEY_COMPANION_AUTO_HOST_ID = "companion_auto_host_id"
+    private const val KEY_PHONE_LINK_ONBOARDING_DONE = "phone_link_onboarding_done"
+    private const val KEY_PC_TO_PHONE_NOTIFICATIONS_ENABLED = "pc_to_phone_notifications_enabled"
+    private const val KEY_VELOX_DRIVE_ENABLED = "velox_drive_enabled"
     private const val KEY_UI_THEME_MODE = "ui_theme_mode"
     private const val KEY_UI_STYLE_MODE = "ui_style_mode"
     private const val KEY_UI_ACCENT_COLOR = "ui_accent_color"
@@ -330,6 +335,42 @@ object VeloxPrefs {
                 remove(KEY_COMPANION_AUTO_HOST_ID)
             }
         }
+    }
+
+    fun isPhoneLinkOnboardingDone(context: Context): Boolean {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_PHONE_LINK_ONBOARDING_DONE, false)
+    }
+
+    fun setPhoneLinkOnboardingDone(context: Context, done: Boolean) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit { putBoolean(KEY_PHONE_LINK_ONBOARDING_DONE, done) }
+    }
+
+    fun isPcToPhoneNotificationsEnabled(context: Context): Boolean {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_PC_TO_PHONE_NOTIFICATIONS_ENABLED, true)
+    }
+
+    fun setPcToPhoneNotificationsEnabled(context: Context, enabled: Boolean) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit { putBoolean(KEY_PC_TO_PHONE_NOTIFICATIONS_ENABLED, enabled) }
+    }
+
+    fun isVeloxDriveEnabled(context: Context): Boolean {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_VELOX_DRIVE_ENABLED, false)
+    }
+
+    fun setVeloxDriveEnabled(context: Context, enabled: Boolean) {
+        val prefs = (context.applicationContext ?: context)
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit { putBoolean(KEY_VELOX_DRIVE_ENABLED, enabled) }
     }
 
     fun defaultRelayPortSafe(): Int = try {
@@ -1234,39 +1275,41 @@ object VeloxPrefs {
     fun getSavedFriends(context: Context): List<SavedFriend> = synchronized(friendsLock) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val raw = prefs.getString(KEY_SAVED_FRIENDS, null)?.trim().orEmpty()
-        if (raw.isEmpty()) return emptyList()
-        val array = try {
-            JSONArray(raw)
-        } catch (_: JSONException) {
-            return emptyList()
-        }
-        val out = ArrayList<SavedFriend>(minOf(array.length(), MAX_SAVED_FRIENDS))
+        parseSavedFriendsJson(raw)
+    }
+
+    internal fun parseSavedFriendsJson(raw: String): List<SavedFriend> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val parsedObjects = SimpleJsonObjectArrayCodec.parseArrayOfObjects(trimmed, MAX_SAVED_FRIENDS)
+            ?: return emptyList()
+        val out = ArrayList<SavedFriend>(minOf(parsedObjects.size, MAX_SAVED_FRIENDS))
         val seenIds = HashSet<String>()
-        val limit = minOf(array.length(), MAX_SAVED_FRIENDS)
-        for (i in 0 until limit) {
-            val obj = array.optJSONObject(i) ?: continue
+        for (fields in parsedObjects) {
+            if (out.size >= MAX_SAVED_FRIENDS) break
             val candidate = SavedFriend(
-                veloxId = obj.optNonNullString("veloxId") ?: continue,
-                name = obj.optNonNullString("name") ?: "",
-                certSha256 = obj.optNonNullString("certSha256") ?: continue,
-                friendSecret = obj.optNonNullString("friendSecret") ?: continue,
-                access = obj.optNonNullString("access") ?: "ask_approval",
-                os = obj.optNonNullString("os") ?: "windows",
-                port = obj.optInt("port", DEFAULT_PORT),
-                lanIp = obj.optNonNullString("lanIp"),
-                publicEndpoint = obj.optNonNullString("publicEndpoint"),
-                tailscaleIp = obj.optNonNullString("tailscaleIp"),
-                signalingServer = obj.optNonNullString("signalingServer"),
-                userTag = obj.optNonNullString("userTag"),
-                macAddress = obj.optNonNullString("macAddress") ?: obj.optNonNullString("mac"),
-                inboxPubkey = obj.optNonNullString("inboxPubkey"),
+                veloxId = fields.nonBlankString("veloxId") ?: continue,
+                name = fields.nonBlankString("name") ?: "",
+                certSha256 = fields.nonBlankString("certSha256") ?: continue,
+                friendSecret = fields.nonBlankString("friendSecret") ?: continue,
+                access = fields.nonBlankString("access") ?: "ask_approval",
+                os = fields.nonBlankString("os") ?: "windows",
+                port = fields.intOrDefault("port", DEFAULT_PORT),
+                lanIp = fields.nonBlankString("lanIp"),
+                publicEndpoint = fields.nonBlankString("publicEndpoint"),
+                tailscaleIp = fields.nonBlankString("tailscaleIp"),
+                signalingServer = fields.nonBlankString("signalingServer"),
+                userTag = fields.nonBlankString("userTag"),
+                macAddress = fields.nonBlankString("macAddress") ?: fields.nonBlankString("mac"),
+                inboxPubkey = fields.nonBlankString("inboxPubkey"),
+                isFavorite = fields.booleanOrDefault("isFavorite", false),
             )
             val sanitized = sanitizeFriend(candidate) ?: continue
             if (seenIds.add(sanitized.veloxId.lowercase(Locale.US))) {
                 out.add(sanitized)
             }
         }
-        out
+        return out
     }
 
     private fun accessRank(access: String): Int = when (access.trim().lowercase(Locale.US)) {
@@ -1285,74 +1328,134 @@ object VeloxPrefs {
     fun upsertSavedFriend(context: Context, friend: SavedFriend): List<SavedFriend> =
         synchronized(friendsLock) {
             val existing = getSavedFriends(context)
-            val sanitized = sanitizeFriend(friend) ?: return existing
-            val incomingIsInvite = isLocalGuestInvite(sanitized)
-            val incomingRank = accessRank(sanitized.access)
-            val updated = ArrayList<SavedFriend>(minOf(existing.size + 1, MAX_SAVED_FRIENDS))
-            var mergedSanitized = sanitized
-            var replacedIndex = -1
-            for (item in existing) {
-                val sameVeloxId = item.veloxId.equals(sanitized.veloxId, ignoreCase = true)
-                val samePhysicalCert = !incomingIsInvite && !isLocalGuestInvite(item) &&
-                    item.certSha256.equals(sanitized.certSha256, ignoreCase = true)
-                if (sameVeloxId || samePhysicalCert) {
-                    mergedSanitized = mergedSanitized.copy(
-                        userTag = mergedSanitized.userTag ?: item.userTag,
-                        lanIp = mergedSanitized.lanIp ?: item.lanIp,
-                        tailscaleIp = mergedSanitized.tailscaleIp ?: item.tailscaleIp,
-                        publicEndpoint = mergedSanitized.publicEndpoint ?: item.publicEndpoint,
-                        signalingServer = mergedSanitized.signalingServer ?: item.signalingServer,
-                        macAddress = mergedSanitized.macAddress ?: item.macAddress,
-                        inboxPubkey = mergedSanitized.inboxPubkey ?: item.inboxPubkey,
-                    )
-                    if (replacedIndex < 0) {
-                        updated.add(mergedSanitized)
-                        replacedIndex = updated.lastIndex
-                    } else {
-                        updated[replacedIndex] = mergedSanitized
-                    }
-                    continue
-                }
-                // If saving a full "Libero" (unattended) remote device, drop superseded duplicate
-                // remote entries for the exact same physical device (by cert, unique Tailscale IP, or name;
-                // never solely by private RFC1918 LAN IP which can collide across separate home networks).
-                if (!incomingIsInvite && sanitized.access.equals("unattended", ignoreCase = true) && !isLocalGuestInvite(item)) {
-                    val sameTs = !item.tailscaleIp.isNullOrBlank() &&
-                        item.tailscaleIp.equals(sanitized.tailscaleIp, ignoreCase = true)
-                    val sameName = item.name.trim().equals(sanitized.name.trim(), ignoreCase = true)
-                    if ((sameTs || sameName) && accessRank(item.access) <= incomingRank) {
-                        val mergedTag = mergedSanitized.userTag ?: item.userTag
-                        val mergedMac = mergedSanitized.macAddress ?: item.macAddress
-                        val mergedInbox = mergedSanitized.inboxPubkey ?: item.inboxPubkey
-                        if (mergedTag != mergedSanitized.userTag ||
-                            mergedMac != mergedSanitized.macAddress ||
-                            mergedInbox != mergedSanitized.inboxPubkey
-                        ) {
-                            mergedSanitized = mergedSanitized.copy(
-                                userTag = mergedTag,
-                                macAddress = mergedMac,
-                                inboxPubkey = mergedInbox,
-                            )
-                            if (replacedIndex >= 0) {
-                                updated[replacedIndex] = mergedSanitized
-                            }
-                        }
-                        continue
-                    }
-                }
-                updated.add(item)
-            }
-            if (replacedIndex < 0) {
-                updated.add(0, mergedSanitized)
-            }
-            val capped = if (updated.size > MAX_SAVED_FRIENDS) {
-                updated.subList(0, MAX_SAVED_FRIENDS).toList()
-            } else {
-                updated
-            }
+            val capped = mergeUpsertSavedFriendList(existing, friend) ?: return existing
             persistFriendsLocked(context, capped)
             capped
         }
+
+    internal fun mergeUpsertSavedFriendList(
+        existing: List<SavedFriend>,
+        friend: SavedFriend,
+    ): List<SavedFriend>? {
+        val sanitized = sanitizeFriend(friend) ?: return null
+        val incomingIsInvite = isLocalGuestInvite(sanitized)
+        val incomingRank = accessRank(sanitized.access)
+        val updated = ArrayList<SavedFriend>(minOf(existing.size + 1, MAX_SAVED_FRIENDS))
+        var mergedSanitized = sanitized
+        var replacedIndex = -1
+        for (item in existing) {
+            val sameVeloxId = item.veloxId.equals(sanitized.veloxId, ignoreCase = true)
+            val samePhysicalCert = !incomingIsInvite && !isLocalGuestInvite(item) &&
+                item.certSha256.equals(sanitized.certSha256, ignoreCase = true)
+            if (sameVeloxId || samePhysicalCert) {
+                mergedSanitized = mergedSanitized.copy(
+                    userTag = mergedSanitized.userTag ?: item.userTag,
+                    lanIp = mergedSanitized.lanIp ?: item.lanIp,
+                    tailscaleIp = mergedSanitized.tailscaleIp ?: item.tailscaleIp,
+                    publicEndpoint = mergedSanitized.publicEndpoint ?: item.publicEndpoint,
+                    signalingServer = mergedSanitized.signalingServer ?: item.signalingServer,
+                    macAddress = mergedSanitized.macAddress ?: item.macAddress,
+                    inboxPubkey = mergedSanitized.inboxPubkey ?: item.inboxPubkey,
+                    isFavorite = mergedSanitized.isFavorite || item.isFavorite,
+                )
+                if (replacedIndex < 0) {
+                    updated.add(mergedSanitized)
+                    replacedIndex = updated.lastIndex
+                } else {
+                    updated[replacedIndex] = mergedSanitized
+                }
+                continue
+            }
+            // If saving a full "Libero" (unattended) remote device, drop superseded duplicate
+            // remote entries for the exact same physical device (by cert, unique Tailscale IP, or name;
+            // never solely by private RFC1918 LAN IP which can collide across separate home networks).
+            if (!incomingIsInvite && sanitized.access.equals("unattended", ignoreCase = true) && !isLocalGuestInvite(item)) {
+                val sameTs = !item.tailscaleIp.isNullOrBlank() &&
+                    item.tailscaleIp.equals(sanitized.tailscaleIp, ignoreCase = true)
+                val sameName = item.name.trim().equals(sanitized.name.trim(), ignoreCase = true)
+                if ((sameTs || sameName) && accessRank(item.access) <= incomingRank) {
+                    val mergedTag = mergedSanitized.userTag ?: item.userTag
+                    val mergedMac = mergedSanitized.macAddress ?: item.macAddress
+                    val mergedInbox = mergedSanitized.inboxPubkey ?: item.inboxPubkey
+                    val mergedFavorite = mergedSanitized.isFavorite || item.isFavorite
+                    if (mergedTag != mergedSanitized.userTag ||
+                        mergedMac != mergedSanitized.macAddress ||
+                        mergedInbox != mergedSanitized.inboxPubkey ||
+                        mergedFavorite != mergedSanitized.isFavorite
+                    ) {
+                        mergedSanitized = mergedSanitized.copy(
+                            userTag = mergedTag,
+                            macAddress = mergedMac,
+                            inboxPubkey = mergedInbox,
+                            isFavorite = mergedFavorite,
+                        )
+                        if (replacedIndex >= 0) {
+                            updated[replacedIndex] = mergedSanitized
+                        }
+                    }
+                    continue
+                }
+            }
+            updated.add(item)
+        }
+        if (replacedIndex < 0) {
+            updated.add(0, mergedSanitized)
+        }
+        return if (updated.size > MAX_SAVED_FRIENDS) {
+            updated.subList(0, MAX_SAVED_FRIENDS).toList()
+        } else {
+            updated
+        }
+    }
+
+    /**
+     * Toggles [SavedFriend.isFavorite] for the friend matching [friendKey] (matched by `veloxId`,
+     * optional `"friend:<veloxId>"` key, `userTag`, or `certSha256`), persists atomically, refreshes
+     * Home Screen widgets, and returns the new favorite state (`false` if not found).
+     */
+    fun toggleFavoriteFriend(context: Context, friendKey: String): Boolean {
+        val appCtx = context.applicationContext ?: context
+        val toggledState = synchronized(friendsLock) {
+            val existing = getSavedFriends(appCtx)
+            val (updated, newFav) = toggleFavoriteInList(existing, friendKey) ?: return@synchronized null
+            persistFriendsLocked(appCtx, updated)
+            newFav
+        } ?: return false
+        VeloxQuickWidgetProvider.refreshAll(appCtx)
+        return toggledState
+    }
+
+    internal fun toggleFavoriteInList(
+        existing: List<SavedFriend>,
+        friendKey: String,
+    ): Pair<List<SavedFriend>, Boolean>? {
+        val raw = friendKey.trim()
+        if (raw.isEmpty()) return null
+        val normalizedKey = if (raw.startsWith("friend:", ignoreCase = true)) {
+            raw.substring("friend:".length).trim()
+        } else {
+            raw
+        }
+        if (normalizedKey.isEmpty()) return null
+
+        var matchedNewState: Boolean? = null
+        val updated = existing.map { item ->
+            if (matchedNewState == null && matchesFriendKey(item, normalizedKey)) {
+                val nextFav = !item.isFavorite
+                matchedNewState = nextFav
+                item.copy(isFavorite = nextFav)
+            } else {
+                item
+            }
+        }
+        val newFav = matchedNewState ?: return null
+        return updated to newFav
+    }
+
+    private fun matchesFriendKey(friend: SavedFriend, cleanKey: String): Boolean =
+        friend.veloxId.equals(cleanKey, ignoreCase = true) ||
+            (!friend.userTag.isNullOrBlank() && friend.userTag.equals(cleanKey, ignoreCase = true)) ||
+            friend.certSha256.equals(cleanKey, ignoreCase = true)
 
     /**
      * Atomically updates `macAddress` on an already-saved friend inside `friendsLock`.
@@ -1671,32 +1774,43 @@ object VeloxPrefs {
 
     private fun persistFriendsLocked(context: Context, friends: List<SavedFriend>) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val array = JSONArray()
-        for (friend in friends.take(MAX_SAVED_FRIENDS)) {
-            val obj = JSONObject()
-                .put("veloxId", friend.veloxId)
-                .put("name", friend.name)
-                .put("certSha256", friend.certSha256)
-                .put("friendSecret", friend.friendSecret)
-                .put("access", friend.access)
-                .put("os", friend.os)
-                .put("port", friend.port)
-            friend.lanIp?.let { obj.put("lanIp", it) }
-            friend.publicEndpoint?.let { obj.put("publicEndpoint", it) }
-            friend.tailscaleIp?.let { obj.put("tailscaleIp", it) }
-            friend.signalingServer?.let { obj.put("signalingServer", it) }
-            friend.userTag?.let { obj.put("userTag", it) }
-            friend.macAddress?.let { obj.put("macAddress", it) }
-            friend.inboxPubkey?.let { obj.put("inboxPubkey", it) }
-            array.put(obj)
-        }
-        prefs.edit().apply {
-            if (array.length() > 0) {
-                putString(KEY_SAVED_FRIENDS, array.toString())
+        val serialized = serializeSavedFriendsJson(friends)
+        prefs.edit {
+            if (serialized.isNotEmpty()) {
+                putString(KEY_SAVED_FRIENDS, serialized)
             } else {
                 remove(KEY_SAVED_FRIENDS)
             }
-        }.apply()
+        }
+    }
+
+    internal fun serializeSavedFriendsJson(friends: List<SavedFriend>): String {
+        val capped = friends.take(MAX_SAVED_FRIENDS)
+        if (capped.isEmpty()) return ""
+        val sb = StringBuilder(capped.size * 220)
+        sb.append('[')
+        for ((index, friend) in capped.withIndex()) {
+            if (index > 0) sb.append(',')
+            sb.append('{')
+            SimpleJsonObjectArrayCodec.appendStringField(sb, "veloxId", friend.veloxId, first = true)
+            SimpleJsonObjectArrayCodec.appendStringField(sb, "name", friend.name)
+            SimpleJsonObjectArrayCodec.appendStringField(sb, "certSha256", friend.certSha256)
+            SimpleJsonObjectArrayCodec.appendStringField(sb, "friendSecret", friend.friendSecret)
+            SimpleJsonObjectArrayCodec.appendStringField(sb, "access", friend.access)
+            SimpleJsonObjectArrayCodec.appendStringField(sb, "os", friend.os)
+            SimpleJsonObjectArrayCodec.appendIntField(sb, "port", friend.port)
+            SimpleJsonObjectArrayCodec.appendBooleanField(sb, "isFavorite", friend.isFavorite)
+            friend.lanIp?.let { SimpleJsonObjectArrayCodec.appendStringField(sb, "lanIp", it) }
+            friend.publicEndpoint?.let { SimpleJsonObjectArrayCodec.appendStringField(sb, "publicEndpoint", it) }
+            friend.tailscaleIp?.let { SimpleJsonObjectArrayCodec.appendStringField(sb, "tailscaleIp", it) }
+            friend.signalingServer?.let { SimpleJsonObjectArrayCodec.appendStringField(sb, "signalingServer", it) }
+            friend.userTag?.let { SimpleJsonObjectArrayCodec.appendStringField(sb, "userTag", it) }
+            friend.macAddress?.let { SimpleJsonObjectArrayCodec.appendStringField(sb, "macAddress", it) }
+            friend.inboxPubkey?.let { SimpleJsonObjectArrayCodec.appendStringField(sb, "inboxPubkey", it) }
+            sb.append('}')
+        }
+        sb.append(']')
+        return sb.toString()
     }
 
     private fun persistInboundSecretsLocked(context: Context, grants: List<InboundFriendSecret>) {
@@ -1923,6 +2037,7 @@ object VeloxPrefs {
             userTag = sanitizeUserTag(friend.userTag),
             macAddress = normalizeMacAddress(friend.macAddress),
             inboxPubkey = sanitizeInboxKeyB64(friend.inboxPubkey),
+            isFavorite = friend.isFavorite,
         )
     }
 
@@ -2154,5 +2269,276 @@ object VeloxPrefs {
             stored.toByteArray(Charsets.UTF_8),
             candidate.toByteArray(Charsets.UTF_8),
         )
+    }
+}
+
+/**
+ * Pure-Kotlin RFC-8259 JSON codec for flat object arrays (`[{"k":"v","n":47984,"b":true}, ...]`),
+ * 100% compatible with legacy `org.json.JSONArray`/`JSONObject` strings and JVM unit tests.
+ */
+internal object SimpleJsonObjectArrayCodec {
+
+    class ParsedObject(private val values: Map<String, Any?>) {
+        fun nonBlankString(key: String): String? {
+            val v = values[key] ?: return null
+            val s = when (v) {
+                is String -> v
+                is Number, is Boolean -> v.toString()
+                else -> return null
+            }.trim()
+            return s.takeIf { it.isNotEmpty() }
+        }
+
+        fun intOrDefault(key: String, defaultValue: Int): Int {
+            return when (val v = values[key]) {
+                is Number -> v.toInt()
+                is String -> v.trim().toIntOrNull() ?: defaultValue
+                else -> defaultValue
+            }
+        }
+
+        fun booleanOrDefault(key: String, defaultValue: Boolean): Boolean {
+            return when (val v = values[key]) {
+                is Boolean -> v
+                is String -> when (v.trim().lowercase(Locale.US)) {
+                    "true", "1" -> true
+                    "false", "0" -> false
+                    else -> defaultValue
+                }
+                is Number -> v.toInt() != 0
+                else -> defaultValue
+            }
+        }
+    }
+
+    fun appendStringField(sb: StringBuilder, key: String, value: String, first: Boolean = false) {
+        if (!first) sb.append(',')
+        appendJsonQuoted(sb, key)
+        sb.append(':')
+        appendJsonQuoted(sb, value)
+    }
+
+    fun appendIntField(sb: StringBuilder, key: String, value: Int, first: Boolean = false) {
+        if (!first) sb.append(',')
+        appendJsonQuoted(sb, key)
+        sb.append(':').append(value)
+    }
+
+    fun appendBooleanField(sb: StringBuilder, key: String, value: Boolean, first: Boolean = false) {
+        if (!first) sb.append(',')
+        appendJsonQuoted(sb, key)
+        sb.append(':').append(if (value) "true" else "false")
+    }
+
+    private fun appendJsonQuoted(sb: StringBuilder, raw: String) {
+        sb.append('"')
+        for (ch in raw) {
+            when (ch) {
+                '"' -> sb.append("\\\"")
+                '\\' -> sb.append("\\\\")
+                '\b' -> sb.append("\\b")
+                '\u000C' -> sb.append("\\f")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> {
+                    if (ch.code < 0x20) {
+                        val hex = "0123456789abcdef"
+                        sb.append("\\u00")
+                        sb.append(hex[(ch.code ushr 4) and 0x0F])
+                        sb.append(hex[ch.code and 0x0F])
+                    } else {
+                        sb.append(ch)
+                    }
+                }
+            }
+        }
+        sb.append('"')
+    }
+
+    fun parseArrayOfObjects(raw: String, maxItems: Int): List<ParsedObject>? {
+        val scanner = Scanner(raw)
+        scanner.skipWs()
+        if (!scanner.consumeIf('[')) return null
+        val result = ArrayList<ParsedObject>(minOf(maxItems, 16))
+        scanner.skipWs()
+        if (scanner.consumeIf(']')) return result
+
+        while (true) {
+            scanner.skipWs()
+            if (scanner.peek() == '{') {
+                val obj = scanner.readObject() ?: return null
+                if (result.size < maxItems) {
+                    result.add(ParsedObject(obj))
+                }
+            } else {
+                if (!scanner.skipAnyValue()) return null
+            }
+            scanner.skipWs()
+            if (scanner.consumeIf(',')) continue
+            if (scanner.consumeIf(']')) break
+            return null
+        }
+        return result
+    }
+
+    private class Scanner(private val src: String) {
+        private var pos: Int = 0
+
+        fun skipWs() {
+            while (pos < src.length && src[pos].isWhitespace()) {
+                pos += 1
+            }
+        }
+
+        fun peek(): Char? = if (pos < src.length) src[pos] else null
+
+        fun consumeIf(expected: Char): Boolean {
+            if (pos < src.length && src[pos] == expected) {
+                pos += 1
+                return true
+            }
+            return false
+        }
+
+        fun readObject(): Map<String, Any?>? {
+            if (!consumeIf('{')) return null
+            skipWs()
+            val map = LinkedHashMap<String, Any?>()
+            if (consumeIf('}')) return map
+            while (true) {
+                skipWs()
+                val key = readString() ?: return null
+                skipWs()
+                if (!consumeIf(':')) return null
+                skipWs()
+                val (ok, value) = readScalarOrSkipComplex()
+                if (!ok) return null
+                map[key] = value
+                skipWs()
+                if (consumeIf(',')) continue
+                if (consumeIf('}')) break
+                return null
+            }
+            return map
+        }
+
+        fun readString(): String? {
+            if (!consumeIf('"')) return null
+            val sb = StringBuilder()
+            while (pos < src.length) {
+                val ch = src[pos++]
+                if (ch == '"') return sb.toString()
+                if (ch == '\\') {
+                    if (pos >= src.length) return null
+                    when (val esc = src[pos++]) {
+                        '"', '\\', '/' -> sb.append(esc)
+                        'b' -> sb.append('\b')
+                        'f' -> sb.append('\u000C')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        'u' -> {
+                            if (pos + 4 > src.length) return null
+                            val hex = src.substring(pos, pos + 4)
+                            val code = hex.toIntOrNull(16) ?: return null
+                            sb.append(code.toChar())
+                            pos += 4
+                        }
+                        else -> return null
+                    }
+                } else {
+                    sb.append(ch)
+                }
+            }
+            return null
+        }
+
+        private fun readScalarOrSkipComplex(): Pair<Boolean, Any?> {
+            val c = peek() ?: return false to null
+            return when (c) {
+                '"' -> {
+                    val s = readString() ?: return false to null
+                    true to s
+                }
+                't' -> {
+                    if (src.startsWith("true", pos)) {
+                        pos += 4
+                        true to true
+                    } else {
+                        false to null
+                    }
+                }
+                'f' -> {
+                    if (src.startsWith("false", pos)) {
+                        pos += 5
+                        true to false
+                    } else {
+                        false to null
+                    }
+                }
+                'n' -> {
+                    if (src.startsWith("null", pos)) {
+                        pos += 4
+                        true to null
+                    } else {
+                        false to null
+                    }
+                }
+                '{', '[' -> skipAnyValue() to null
+                else -> {
+                    val start = pos
+                    while (pos < src.length) {
+                        val ch = src[pos]
+                        if (ch == ',' || ch == '}' || ch == ']' || ch.isWhitespace()) break
+                        pos += 1
+                    }
+                    if (pos == start) return false to null
+                    val token = src.substring(start, pos)
+                    val num: Number = token.toLongOrNull()
+                        ?: token.toDoubleOrNull()
+                        ?: return false to null
+                    true to num
+                }
+            }
+        }
+
+        fun skipAnyValue(depth: Int = 0): Boolean {
+            if (depth > 16) return false
+            skipWs()
+            val c = peek() ?: return false
+            when (c) {
+                '"' -> return readString() != null
+                '{' -> {
+                    pos += 1
+                    skipWs()
+                    if (consumeIf('}')) return true
+                    while (true) {
+                        skipWs()
+                        if (readString() == null) return false
+                        skipWs()
+                        if (!consumeIf(':')) return false
+                        if (!skipAnyValue(depth + 1)) return false
+                        skipWs()
+                        if (consumeIf(',')) continue
+                        if (consumeIf('}')) return true
+                        return false
+                    }
+                }
+                '[' -> {
+                    pos += 1
+                    skipWs()
+                    if (consumeIf(']')) return true
+                    while (true) {
+                        if (!skipAnyValue(depth + 1)) return false
+                        skipWs()
+                        if (consumeIf(',')) continue
+                        if (consumeIf(']')) return true
+                        return false
+                    }
+                }
+                else -> return readScalarOrSkipComplex().first
+            }
+        }
     }
 }

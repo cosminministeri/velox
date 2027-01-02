@@ -124,17 +124,22 @@ pub const DROP_BUBBLE_H: f32 = 86.0;
 pub const DROP_BUBBLE_GAP: f32 = 10.0;
 pub const DROP_INPUT_BAR_H: f32 = 52.0;
 pub const SHARE_PAIRING_CARD_H: f32 = 326.0;
+pub const SHARE_DISPLAY_MODE_CARD_H: f32 = 84.0;
 pub const SHARE_WEB_PORTAL_CARD_IDLE_H: f32 = 138.0;
 pub const SHARE_WEB_PORTAL_CARD_ACTIVE_H: f32 = 226.0;
 pub const SHARE_QR_SHARE_CARD_IDLE_H: f32 = 128.0;
 pub const SHARE_QR_SHARE_CARD_ACTIVE_H: f32 = 216.0;
 pub const SHARE_FOOTER_CARD_H: f32 = 64.0;
 pub const SHARE_CARD_GAP: f32 = 14.0;
+pub const PHONE_CALL_BANNER_H: f32 = 46.0;
+pub const PHONE_COMPANION_STRIP_H: f32 = 44.0;
 pub const PHONE_ACTION_BAR_H: f32 = 42.0;
 pub const PHONE_PHOTO_TILE_H: f32 = 186.0;
 pub const PHONE_PHOTO_GAP: f32 = 14.0;
 pub const PHONE_CONTACT_ROW_H: f32 = 62.0;
 pub const PHONE_CONTACT_ROW_GAP: f32 = 8.0;
+pub const PHONE_APP_ROW_H: f32 = 58.0;
+pub const PHONE_APP_ROW_GAP: f32 = 8.0;
 pub const PHONE_SMS_THREAD_ROW_H: f32 = 62.0;
 pub const PHONE_SMS_THREAD_GAP: f32 = 6.0;
 pub const PHONE_SMS_BUBBLE_H: f32 = 78.0;
@@ -152,7 +157,7 @@ const CLOUD_RESULT_ROW_GAP: f32 = 8.0;
 
 // Settings section vertical metrics
 const SETTINGS_GENERAL_ROW_H: f32 = 48.0;
-const SETTINGS_GENERAL_ROW_COUNT: usize = 16;
+const SETTINGS_GENERAL_ROW_COUNT: usize = 20;
 const SETTINGS_GENERAL_CARD_H: f32 =
     34.0 + (SETTINGS_GENERAL_ROW_COUNT as f32) * SETTINGS_GENERAL_ROW_H + 10.0;
 const SETTINGS_ADV_TOGGLE_Y: f32 = SETTINGS_GENERAL_CARD_H + 14.0;
@@ -163,7 +168,7 @@ const SETTINGS_VIDEO_ROW_COUNT: usize = 16;
 const SETTINGS_VIDEO_CARD_H: f32 = 38.0 + (SETTINGS_VIDEO_ROW_COUNT as f32) * SETTINGS_VIDEO_ROW_H;
 const SETTINGS_NET_CARD_Y: f32 = SETTINGS_VIDEO_CARD_Y + SETTINGS_VIDEO_CARD_H + 14.0;
 const SETTINGS_NET_ROW_H: f32 = 54.0;
-const SETTINGS_NET_BASE_H: f32 = 38.0 + 14.0 * SETTINGS_NET_ROW_H;
+const SETTINGS_NET_BASE_H: f32 = 38.0 + 15.0 * SETTINGS_NET_ROW_H;
 const SETTINGS_GUEST_EXTRA_H: f32 = 64.0;
 const SETTINGS_RESET_GAP_H: f32 = 52.0;
 
@@ -385,6 +390,8 @@ pub fn compute_share_max_scroll(
     };
     let total_h = SHARE_PAIRING_CARD_H
         + SHARE_CARD_GAP
+        + SHARE_DISPLAY_MODE_CARD_H
+        + SHARE_CARD_GAP
         + web_portal_card_h
         + SHARE_CARD_GAP
         + share_card_h
@@ -521,9 +528,82 @@ pub fn compute_phone_link_empty_layout(
     }
 }
 
+/// Computes the vertical offset consumed above sub-tab content in `NavView::Phone` by the
+/// Companion quick tiles (`Gamepad` + `Webcam`) and optional Incoming Call banner.
+pub fn phone_top_chrome_offset(call_ringing: bool) -> f32 {
+    let base = PHONE_COMPANION_STRIP_H + 10.0;
+    if call_ringing {
+        base + PHONE_CALL_BANNER_H + 8.0
+    } else {
+        base
+    }
+}
+
+/// Sub-tab viewport inside `NavView::Phone` positioned cleanly beneath the Companion quick tiles.
+/// Preserves the exact bottom `y = canvas_h - 20.0` so the SMS composer `EDIT` never shifts.
+pub fn phone_sub_viewport(canvas_w: f32, canvas_h: f32, call_ringing: bool) -> DipRect {
+    let vp = phone_viewport(canvas_w, canvas_h);
+    let top_off = phone_top_chrome_offset(call_ringing);
+    DipRect::new(
+        vp.x,
+        vp.y + top_off,
+        vp.w,
+        (vp.h - top_off).max(120.0),
+    )
+}
+
+/// Search box pill rect atop `NavView::Phone` -> `App`.
+pub fn phone_apps_search_box_rect(canvas_w: f32, canvas_h: f32, call_ringing: bool) -> DipRect {
+    let svp = phone_sub_viewport(canvas_w, canvas_h, call_ringing);
+    DipRect::new(svp.x, svp.y, svp.w, 38.0)
+}
+
+/// Inner DIP box for the native Win32 `EDIT` control inside `NavView::Phone` -> `App`.
+pub fn phone_apps_search_edit_box_dip(
+    canvas_w: f32,
+    canvas_h: f32,
+    call_ringing: bool,
+    has_query: bool,
+) -> (i32, i32, i32, i32) {
+    let sb = phone_apps_search_box_rect(canvas_w, canvas_h, call_ringing);
+    let right_pad = if has_query { 38.0 } else { 14.0 };
+    let ex = (sb.x + 34.0).round() as i32;
+    let ey = (sb.y + (sb.h - 22.0) * 0.5).round() as i32;
+    let ew = ((sb.w - 34.0 - right_pad).round() as i32).max(80);
+    (ex, ey, ew, 22)
+}
+
+/// Computes maximum vertical scroll offset in DIPs for `NavView::Phone` -> `App`.
+pub fn compute_phone_apps_max_scroll(
+    filtered_app_count: usize,
+    call_ringing: bool,
+    canvas_w: f32,
+    canvas_h: f32,
+) -> f32 {
+    if filtered_app_count == 0 {
+        return 0.0;
+    }
+    let cw = if canvas_w > 1.0 { canvas_w } else { DASHBOARD_W as f32 };
+    let ch = if canvas_h > 1.0 { canvas_h } else { DASHBOARD_H as f32 };
+    let svp = phone_sub_viewport(cw, ch, call_ringing);
+    let list_h = (svp.h - 48.0).max(80.0);
+    let total_h = (filtered_app_count as f32) * PHONE_APP_ROW_H
+        + (filtered_app_count.saturating_sub(1) as f32) * PHONE_APP_ROW_GAP
+        + 10.0;
+    (total_h - list_h).max(0.0)
+}
+
 /// Split-pane rects `(threads_pane, chat_pane)` for `NavView::Phone` -> `Messaggi`.
 pub fn phone_sms_panes(canvas_w: f32, canvas_h: f32) -> (DipRect, DipRect) {
-    let vp = phone_viewport(canvas_w, canvas_h);
+    phone_sms_panes_with_call(canvas_w, canvas_h, false)
+}
+
+pub fn phone_sms_panes_with_call(
+    canvas_w: f32,
+    canvas_h: f32,
+    call_ringing: bool,
+) -> (DipRect, DipRect) {
+    let vp = phone_sub_viewport(canvas_w, canvas_h, call_ringing);
     let left_w = (vp.w * 0.34).clamp(206.0, 268.0);
     let gap = 12.0;
     let right_x = vp.x + left_w + gap;
@@ -557,13 +637,18 @@ pub fn phone_sms_edit_box_dip(canvas_w: f32, canvas_h: f32) -> (i32, i32, i32, i
 }
 
 /// Computes maximum vertical scroll offset in DIPs for `NavView::Phone` -> `Foto`.
-pub fn compute_phone_photos_max_scroll(photo_count: usize, canvas_w: f32, canvas_h: f32) -> f32 {
+pub fn compute_phone_photos_max_scroll(
+    photo_count: usize,
+    call_ringing: bool,
+    canvas_w: f32,
+    canvas_h: f32,
+) -> f32 {
     if photo_count == 0 {
         return 0.0;
     }
     let cw = if canvas_w > 1.0 { canvas_w } else { DASHBOARD_W as f32 };
     let ch = if canvas_h > 1.0 { canvas_h } else { DASHBOARD_H as f32 };
-    let vp = phone_viewport(cw, ch);
+    let vp = phone_sub_viewport(cw, ch, call_ringing);
     let grid_vp_h = (vp.h - PHONE_ACTION_BAR_H - 12.0).max(120.0);
     let rows = photo_count.div_ceil(3);
     let total_h = (rows as f32) * PHONE_PHOTO_TILE_H
@@ -575,6 +660,7 @@ pub fn compute_phone_photos_max_scroll(photo_count: usize, canvas_w: f32, canvas
 /// Computes maximum vertical scroll offset in DIPs for `NavView::Phone` -> `Contatti`.
 pub fn compute_phone_contacts_max_scroll(
     contact_count: usize,
+    call_ringing: bool,
     canvas_w: f32,
     canvas_h: f32,
 ) -> f32 {
@@ -583,7 +669,7 @@ pub fn compute_phone_contacts_max_scroll(
     }
     let cw = if canvas_w > 1.0 { canvas_w } else { DASHBOARD_W as f32 };
     let ch = if canvas_h > 1.0 { canvas_h } else { DASHBOARD_H as f32 };
-    let vp = phone_viewport(cw, ch);
+    let vp = phone_sub_viewport(cw, ch, call_ringing);
     let total_h = (contact_count as f32) * PHONE_CONTACT_ROW_H
         + (contact_count.saturating_sub(1) as f32) * PHONE_CONTACT_ROW_GAP
         + 10.0;
@@ -593,6 +679,7 @@ pub fn compute_phone_contacts_max_scroll(
 /// Computes maximum vertical scroll offset in DIPs for `NavView::Phone` -> `Messaggi` threads list.
 pub fn compute_phone_sms_threads_max_scroll(
     thread_count: usize,
+    call_ringing: bool,
     canvas_w: f32,
     canvas_h: f32,
 ) -> f32 {
@@ -601,7 +688,7 @@ pub fn compute_phone_sms_threads_max_scroll(
     }
     let cw = if canvas_w > 1.0 { canvas_w } else { DASHBOARD_W as f32 };
     let ch = if canvas_h > 1.0 { canvas_h } else { DASHBOARD_H as f32 };
-    let (left, _) = phone_sms_panes(cw, ch);
+    let (left, _) = phone_sms_panes_with_call(cw, ch, call_ringing);
     let list_h = (left.h - 20.0).max(80.0);
     let total_h = (thread_count as f32) * PHONE_SMS_THREAD_ROW_H
         + (thread_count.saturating_sub(1) as f32) * PHONE_SMS_THREAD_GAP
@@ -611,8 +698,8 @@ pub fn compute_phone_sms_threads_max_scroll(
 
 /// Shared scrollable viewport for the SMS message bubbles in `NavView::Phone` -> `Messaggi`.
 /// Used by both layout painting and scroll clamping so stride and viewport height never drift.
-pub fn phone_sms_messages_viewport(canvas_w: f32, canvas_h: f32) -> DipRect {
-    let (_, right) = phone_sms_panes(canvas_w, canvas_h);
+pub fn phone_sms_messages_viewport(canvas_w: f32, canvas_h: f32, call_ringing: bool) -> DipRect {
+    let (_, right) = phone_sms_panes_with_call(canvas_w, canvas_h, call_ringing);
     let comp_bar = phone_sms_composer_bar_rect(canvas_w, canvas_h);
     DipRect::new(
         right.x + 12.0,
@@ -625,6 +712,7 @@ pub fn phone_sms_messages_viewport(canvas_w: f32, canvas_h: f32) -> DipRect {
 /// Computes maximum vertical scroll offset in DIPs for `NavView::Phone` -> `Messaggi` chat messages.
 pub fn compute_phone_sms_messages_max_scroll(
     msg_count: usize,
+    call_ringing: bool,
     canvas_w: f32,
     canvas_h: f32,
 ) -> f32 {
@@ -633,7 +721,7 @@ pub fn compute_phone_sms_messages_max_scroll(
     }
     let cw = if canvas_w > 1.0 { canvas_w } else { DASHBOARD_W as f32 };
     let ch = if canvas_h > 1.0 { canvas_h } else { DASHBOARD_H as f32 };
-    let msgs_vp = phone_sms_messages_viewport(cw, ch);
+    let msgs_vp = phone_sms_messages_viewport(cw, ch, call_ringing);
     let total_h = (msg_count as f32) * PHONE_SMS_MSG_STRIDE - PHONE_SMS_BUBBLE_GAP + 10.0;
     (total_h - msgs_vp.h).max(0.0)
 }
@@ -883,7 +971,7 @@ fn compute_pending_friend_card_layout(rc: DipRect) -> PendingFriendCardLayout {
 }
 
 fn install_virtual_display_btn_rect(vp_x: f32, vp_w: f32, net_card_y: f32) -> DipRect {
-    let row_y = net_card_y + 34.0 + 13.0 * SETTINGS_NET_ROW_H;
+    let row_y = net_card_y + 34.0 + 14.0 * SETTINGS_NET_ROW_H;
     DipRect::new(vp_x + vp_w - 220.0, row_y + 11.0, 204.0, 32.0)
 }
 
@@ -1305,7 +1393,7 @@ fn compute_notification_card_layout(card_rc: DipRect) -> NotificationCardLayout 
     right_cursor -= gap + mute_w;
     let mute_btn = DipRect::new(right_cursor, btn_y, mute_w, btn_h);
 
-    let content_x = card_rc.x + 18.0;
+    let content_x = card_rc.x + 64.0;
     let content_w = (right_cursor - content_x - 14.0).max(120.0);
     let title_rc = DipRect::new(content_x, card_rc.y + 40.0, content_w, 22.0);
     let body_rc = DipRect::new(content_x, card_rc.y + 64.0, content_w, 34.0);
@@ -2103,6 +2191,7 @@ pub enum PhoneSubTab {
     Photos,
     Messages,
     Contacts,
+    Apps,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2168,6 +2257,14 @@ pub enum DashboardHit {
     PhoneSmsFocusInput,
     PhoneSmsSend,
     PhoneDialContact(usize),
+    PhoneCallAnswer,
+    PhoneCallReject,
+    PhoneCallSilence,
+    PhoneToggleGamepad,
+    PhoneToggleWebcam,
+    PhoneAppsFocusSearch,
+    PhoneAppsClearSearch,
+    PhoneLaunchApp(usize),
     ModalBackdropConsume,
     KickActiveClient,
     ActiveHeroSendFiles,
@@ -2206,6 +2303,7 @@ pub enum DashboardHit {
     CardDisconnect(usize),
     CardWake(usize),
     CardMenu(usize),
+    CardToggleFavorite(usize),
     CardRemove(usize),
     CancelCardTransfer(usize),
     ClearClipboardHistory,
@@ -2235,6 +2333,13 @@ pub enum DashboardHit {
     SettingFollowPhoneDnd(bool),
     SettingExplorerContextMenu(bool),
     SettingNotchieEnabled(bool),
+    SettingPcToPhoneNotifications(bool),
+    SettingNearLock(bool),
+    SettingVeloxDriveEnabled(bool),
+    VeloxDriveSyncNow,
+    VeloxDriveOpenFolder,
+    RequestPhoneBiometricVerify,
+    ShareDisplayModeSelect(velox_core::settings::ShareDisplayMode),
     // Settings — Advanced (Video & Performance)
     QualityProfile(usize), // 0 = Fluido (720p), 1 = Bilanciato (1080p), 2 = Nitido (1440p)
     CodecSelect(usize),    // 0 = H.264, 1 = HEVC, 2 = AV1
@@ -2262,7 +2367,7 @@ pub enum DashboardHit {
     InviteFriend,
     OpenSignalingModal,
     ConfigureGitHubToken,
-    CycleKvmEdge,
+    SettingKvmEdgeSelect(KvmEdge),
     CycleKvmTarget,
     SettingKvmResistanceMs(u16),
     SettingKvmArrivalGuardMs(u16),
@@ -2369,6 +2474,7 @@ pub struct DeviceCardVm {
     pub icon: DeviceIconKind,
     pub online: bool,
     pub saved: bool,
+    pub is_favorite: bool,
     /// `true` ONLY when this saved device is currently Offline and has a stored LAN MAC for 1-tap WoL.
     pub can_wake: bool,
     /// Optional live RTT latency in milliseconds when known (legacy field, superseded by `rtt_ms`).
@@ -2417,6 +2523,18 @@ pub fn classify_battery_tier(pct: u8) -> CardBatteryTier {
     } else {
         CardBatteryTier::Critical
     }
+}
+
+/// Stable sort placing `is_favorite == true` cards FIRST in the Home device grid while preserving
+/// existing connected / online / saved ordering inside favorites and inside non-favorites.
+pub fn sort_device_cards_favorites_first(cards: &mut [DeviceCardVm]) {
+    cards.sort_by_key(|c| !c.is_favorite);
+}
+
+/// Top-left corner DIP rectangle (`26 × 26`) for the `★` / `☆` favorite toggle button on a
+/// Device Card (100% disjoint from `⋮`, battery pill, title, silhouette, and bottom CTA).
+pub const fn compute_device_card_favorite_rect(rc: DipRect) -> DipRect {
+    DipRect::new(rc.x + 10.0, rc.y + 10.0, 26.0, 26.0)
 }
 
 /// Formats the airy Aether Glass Device Card status line (`● Online  ·  3 ms  ·  LAN`,
@@ -2536,6 +2654,7 @@ pub struct RezumeItemVm {
 pub struct BridgedNotificationVm {
     pub index: usize,
     pub notification_id: String,
+    pub package_name: String,
     pub app_name: String,
     pub source_device: String,
     pub title: String,
@@ -2654,12 +2773,25 @@ pub struct PhoneContactVm {
     pub phone_number: String,
 }
 
-/// Full view model for `NavView::Phone` (`Foto` | `Messaggi` | `Contatti`).
+/// Launchable Android app tile rendered inside `NavView::Phone` -> `App`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoneAppTileVm {
+    pub package_name: String,
+    pub label: String,
+}
+
+/// Full view model for `NavView::Phone` (`Foto` | `Messaggi` | `Contatti` | `App`).
 #[derive(Debug, Clone, Default)]
 pub struct PhoneStageVm {
     pub connected: bool,
     pub device_name: String,
     pub sub_tab: PhoneSubTab,
+    pub call_ringing: bool,
+    pub caller_label: Option<String>,
+    pub vigem_available: bool,
+    pub vigem_installing: bool,
+    pub gamepad_active: bool,
+    pub webcam_active: bool,
     pub link_qr_code: Option<QrCode>,
     pub link_qr_error: Option<String>,
     pub link_access_code: String,
@@ -2675,10 +2807,14 @@ pub struct PhoneStageVm {
     pub sms_composer_focused: bool,
     pub contacts: Vec<PhoneContactVm>,
     pub contacts_permission_missing: bool,
+    pub apps: Vec<PhoneAppTileVm>,
+    pub app_search_query: String,
+    pub app_search_focused: bool,
     pub photos_scroll_y: f32,
     pub sms_threads_scroll_y: f32,
     pub sms_messages_scroll_y: f32,
     pub contacts_scroll_y: f32,
+    pub apps_scroll_y: f32,
     pub feedback: String,
     pub feedback_is_err: bool,
 }
@@ -2816,6 +2952,12 @@ pub struct DashboardRenderVm {
     pub relay_display: String,
     pub has_relay_server: bool,
     pub optional_drivers_status: String,
+    pub config_dir: PathBuf,
+    pub virtual_display_installed: bool,
+    pub virtual_display_active: bool,
+    pub velox_drive_status: String,
+    pub biometric_status_label: String,
+    pub biometric_verified: bool,
     pub hovered: Option<DashboardHit>,
     pub pressed: Option<DashboardHit>,
     pub anim: UiAnimSnapshot,
@@ -3510,6 +3652,7 @@ pub struct D2dUiRenderer {
     theme: ThemePalette,
     buf: DibDoubleBuffer,
     photo_bitmaps: HashMap<String, (PathBuf, ID2D1Bitmap)>,
+    app_icon_bitmaps: HashMap<String, Option<ID2D1Bitmap>>,
 }
 
 impl D2dUiRenderer {
@@ -3547,6 +3690,7 @@ impl D2dUiRenderer {
                 theme: ThemePalette::default(),
                 buf: DibDoubleBuffer::new(),
                 photo_bitmaps: HashMap::new(),
+                app_icon_bitmaps: HashMap::new(),
             })
         }
     }
@@ -3568,6 +3712,58 @@ impl D2dUiRenderer {
     /// Releases all cached Direct2D photo thumbnail bitmaps immediately (called on disconnect/refresh).
     pub fn clear_photo_bitmap_cache(&mut self) {
         self.photo_bitmaps.clear();
+        self.app_icon_bitmaps.clear();
+    }
+
+    unsafe fn sync_app_icon_bitmaps(&mut self, vm: &DashboardRenderVm) {
+        let want_notifs = vm.active_view == NavView::Clipboard
+            && vm.clipboard_sub_tab == ClipboardSubTab::Notifications;
+        let want_apps = vm.active_view == NavView::Phone
+            && vm.phone.connected
+            && vm.phone.sub_tab == PhoneSubTab::Apps;
+        if (!want_notifs && !want_apps) || vm.config_dir.as_os_str().is_empty() {
+            self.app_icon_bitmaps.clear();
+            return;
+        }
+        let Ok(base_rt) = windows::core::Interface::cast::<
+            windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+        >(&self.rt) else {
+            return;
+        };
+
+        let mut needed: Vec<&str> = Vec::new();
+        if want_notifs {
+            for n in vm.bridged_notifications.iter().take(30) {
+                let p = n.package_name.trim();
+                if !p.is_empty() {
+                    needed.push(p);
+                }
+            }
+        }
+        if want_apps {
+            for a in vm.phone.apps.iter().take(120) {
+                let p = a.package_name.trim();
+                if !p.is_empty() {
+                    needed.push(p);
+                }
+            }
+        }
+
+        if self.app_icon_bitmaps.len() > 128 {
+            self.app_icon_bitmaps.clear();
+        }
+        for pkg in needed {
+            let reload = match self.app_icon_bitmaps.get(pkg) {
+                None => true,
+                Some(None) => crate::service::has_cached_phone_icon(&vm.config_dir, pkg),
+                Some(Some(_)) => false,
+            };
+            if reload {
+                let bmp =
+                    crate::phone_hub::load_phone_icon_wic_bitmap(&base_rt, &vm.config_dir, pkg);
+                self.app_icon_bitmaps.insert(pkg.to_owned(), bmp);
+            }
+        }
     }
 
     unsafe fn sync_photo_bitmaps(&mut self, phone: &PhoneStageVm) {
@@ -3624,6 +3820,7 @@ impl D2dUiRenderer {
                         create_dc_render_target(&self.d2d_factory, self.dpi, self.glass_backdrop)
                     {
                         self.photo_bitmaps.clear();
+                        self.app_icon_bitmaps.clear();
                         self.rt = new_rt;
                         continue;
                     }
@@ -3638,6 +3835,7 @@ impl D2dUiRenderer {
             } else if !vm.phone.connected || vm.active_view != NavView::Phone {
                 self.photo_bitmaps.clear();
             }
+            self.sync_app_icon_bitmaps(vm);
             let mut hits = Vec::with_capacity(64);
             self.theme = vm.theme;
             self.rt.BeginDraw();
@@ -5203,6 +5401,7 @@ impl D2dUiRenderer {
                     | Some(DashboardHit::CardDisconnect(i))
                     | Some(DashboardHit::CardWake(i))
                     | Some(DashboardHit::CardMenu(i))
+                    | Some(DashboardHit::CardToggleFavorite(i))
                     | Some(DashboardHit::CancelCardTransfer(i))
                     if i == card.index
             );
@@ -5242,9 +5441,67 @@ impl D2dUiRenderer {
             }
         }
 
+        // Top-left corner: `★` / `☆` Favorite star button (`26 × 26`, disjoint from silhouette & `⋮`)
+        let fav_hit = DashboardHit::CardToggleFavorite(card.index);
+        let fav_rc = compute_device_card_favorite_rect(rc);
+        let fav_hov = vm.hovered == Some(fav_hit);
+        let fav_prs = vm.pressed == Some(fav_hit);
+        if card.is_favorite || fav_hov || fav_prs || card_hov {
+            let (fav_fill, fav_border, fav_fg) = if card.is_favorite {
+                if t.is_light {
+                    (
+                        rgba(0xF5, 0x9E, 0x0B, if fav_hov { 0.24 } else { 0.16 }),
+                        rgba(0xB4, 0x53, 0x09, 0.45),
+                        rgb(0xB4, 0x53, 0x09),
+                    )
+                } else {
+                    (
+                        rgba(0xFF, 0xD6, 0x0A, if fav_hov { 0.24 } else { 0.16 }),
+                        rgba(0xFF, 0xD6, 0x0A, 0.48),
+                        rgb(0xFF, 0xD6, 0x0A),
+                    )
+                }
+            } else {
+                (
+                    if fav_prs {
+                        t.tile_press
+                    } else if fav_hov {
+                        t.tile_hover
+                    } else {
+                        rgba(0, 0, 0, 0.0)
+                    },
+                    if fav_hov {
+                        t.tile_border
+                    } else {
+                        rgba(0, 0, 0, 0.0)
+                    },
+                    if fav_hov {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    },
+                )
+            };
+            if card.is_favorite || fav_hov || fav_prs {
+                self.fill_and_stroke_rrect(fav_rc, 13.0, fav_fill, fav_border, 1.0);
+            }
+            self.draw_text(
+                if card.is_favorite { "★" } else { "☆" },
+                &self.formats.body_center_bold,
+                fav_rc,
+                fav_fg,
+            );
+        }
+        if let Some(clipped) = intersect_rects(fav_rc, clip_bounds) {
+            hits.push(HitRegion {
+                rect: clipped,
+                hit: fav_hit,
+            });
+        }
+
         // Top-left: Vector PC / Smartphone silhouette
-        let sil_cx = rc.x + 50.0;
-        let sil_cy = rc.y + 54.0;
+        let sil_cx = rc.x + 54.0;
+        let sil_cy = rc.y + 60.0;
         match card.icon {
             DeviceIconKind::WindowsPc => {
                 self.draw_card_pc_silhouette(sil_cx, sil_cy, is_online, 1.0)
@@ -6348,6 +6605,41 @@ impl D2dUiRenderer {
 
                         let lay = compute_notification_card_layout(card_rc);
 
+                        // Real 36x36 WIC PNG app icon on the left (fallback rounded monogram badge)
+                        let icon_rc = DipRect::new(card_rc.x + 16.0, card_rc.y + 18.0, 36.0, 36.0);
+                        if let Some(Some(bmp)) =
+                            self.app_icon_bitmaps.get(notif.package_name.trim())
+                        {
+                            rt.DrawBitmap(
+                                bmp,
+                                Some(&icon_rc.to_d2d()),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                        } else {
+                            self.fill_and_stroke_rrect(
+                                icon_rc,
+                                10.0,
+                                t.accent_bg,
+                                t.accent_border,
+                                1.0,
+                            );
+                            let mono: String = notif
+                                .app_name
+                                .chars()
+                                .find(|c| c.is_alphanumeric())
+                                .unwrap_or('A')
+                                .to_uppercase()
+                                .collect();
+                            self.draw_text(
+                                &mono,
+                                &self.formats.body_center_bold,
+                                icon_rc,
+                                t.accent,
+                            );
+                        }
+
                         // Top row: `app_name` accent glass pill + `source_device` + relative time
                         let app_chars = notif.app_name.chars().count().clamp(5, 22) as f32;
                         let app_w =
@@ -7119,12 +7411,12 @@ impl D2dUiRenderer {
         let slide_y = (1.0 - vm.anim.modal_t.clamp(0.0, 1.0)) * 6.0;
         let phone = &vm.phone;
 
-        // 1. Header: Title + Device subtitle + Segmented Tabs (`Foto | Messaggi | Contatti`) + `Aggiorna`
-        let refresh_w = 94.0_f32;
-        let seg_w = 276.0_f32;
+        // 1. Header: Title + Device subtitle + Segmented Tabs (`Foto | Messaggi | Contatti | App`) + `Aggiorna`
+        let refresh_w = 92.0_f32;
+        let seg_w = 340.0_f32;
         let refresh_rc = DipRect::new(sx + sw - refresh_w, STAGE_HEADER_TOP + 6.0, refresh_w, 32.0);
         let seg_track = DipRect::new(refresh_rc.x - seg_w - 10.0, STAGE_HEADER_TOP + 6.0, seg_w, 32.0);
-        let title_w = (seg_track.x - sx - 12.0).max(120.0);
+        let title_w = (seg_track.x - sx - 12.0).max(110.0);
 
         self.draw_text(
             tr("Telefono"),
@@ -7136,8 +7428,8 @@ impl D2dUiRenderer {
             phone.feedback.clone()
         } else if phone.connected {
             pick(
-                format!("Collegato a {} · Foto, SMS e Contatti", phone.device_name),
-                format!("Connected to {} · Photos, SMS & Contacts", phone.device_name),
+                format!("Collegato a {} · Foto, SMS, Contatti e App", phone.device_name),
+                format!("Connected to {} · Photos, SMS, Contacts & Apps", phone.device_name),
             )
         } else {
             tr("Connetti il tuo telefono Android per accedere a foto, SMS e contatti").to_owned()
@@ -7158,7 +7450,7 @@ impl D2dUiRenderer {
             sub_color,
         );
 
-        // Segmented sub-tab switcher (`Foto | Messaggi | Contatti`)
+        // Segmented sub-tab switcher (`Foto | Messaggi | Contatti | App`)
         self.fill_and_stroke_rrect(
             seg_track,
             seg_track.h * 0.5,
@@ -7167,11 +7459,12 @@ impl D2dUiRenderer {
             1.0,
         );
         self.draw_top_rim(seg_track, seg_track.h * 0.5, 0.08);
-        let tab_rects = split_pill_rects(seg_track, &[1.0, 1.15, 1.05]);
+        let tab_rects = split_pill_rects(seg_track, &[0.95, 1.15, 1.05, 0.85]);
         let tab_specs = [
             (PhoneSubTab::Photos, tr("Foto")),
             (PhoneSubTab::Messages, tr("Messaggi")),
             (PhoneSubTab::Contacts, tr("Contatti")),
+            (PhoneSubTab::Apps, tr("App")),
         ];
         for ((tab, label), rc) in tab_specs.into_iter().zip(tab_rects) {
             let hit = DashboardHit::PhoneSubTabSelect(tab);
@@ -7354,6 +7647,174 @@ impl D2dUiRenderer {
             return;
         }
 
+        // Connected Phone top chrome: Incoming Call banner (when ringing) + `🎮 Gamepad` & `📷 Webcam` tiles
+        let mut strip_y = vp.y + slide_y;
+        if phone.call_ringing {
+            let call_rc = DipRect::new(vp.x, strip_y, vp.w, PHONE_CALL_BANNER_H);
+            self.fill_and_stroke_rrect(call_rc, 14.0, t.green_bg, t.green_border, 1.2);
+            let caller = phone
+                .caller_label
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| tr("Chiamata in arrivo"));
+            let call_head = format!("📞 {} · {}", tr("Chiamata in arrivo"), caller);
+
+            let sil_btn = DipRect::new(call_rc.x + call_rc.w - 98.0, call_rc.y + 7.0, 86.0, 32.0);
+            let rej_btn = DipRect::new(sil_btn.x - 94.0, call_rc.y + 7.0, 86.0, 32.0);
+            let ans_btn = DipRect::new(rej_btn.x - 102.0, call_rc.y + 7.0, 94.0, 32.0);
+            self.draw_text(
+                &call_head,
+                &self.formats.setting_label,
+                DipRect::new(
+                    call_rc.x + 14.0,
+                    call_rc.y + 8.0,
+                    (ans_btn.x - call_rc.x - 24.0).max(80.0),
+                    30.0,
+                ),
+                t.text_primary,
+            );
+
+            let ans_label = pick("Rispondi".to_owned(), "Answer".to_owned());
+            self.draw_accent_pill_button(
+                ans_btn,
+                &ans_label,
+                vm.hovered == Some(DashboardHit::PhoneCallAnswer),
+                vm.pressed == Some(DashboardHit::PhoneCallAnswer),
+                16.0,
+            );
+            hits.push(HitRegion {
+                rect: ans_btn,
+                hit: DashboardHit::PhoneCallAnswer,
+            });
+
+            let rej_hov = vm.hovered == Some(DashboardHit::PhoneCallReject);
+            self.fill_and_stroke_rrect(
+                rej_btn,
+                16.0,
+                if rej_hov { t.red_bg_hover } else { t.red_bg },
+                t.red_border,
+                1.0,
+            );
+            let rej_label = pick("Rifiuta".to_owned(), "Decline".to_owned());
+            self.draw_text(&rej_label, &self.formats.pill_small, rej_btn, t.red_text);
+            hits.push(HitRegion {
+                rect: rej_btn,
+                hit: DashboardHit::PhoneCallReject,
+            });
+
+            self.draw_glass_pill_button(
+                sil_btn,
+                tr("Silenzia"),
+                vm.hovered == Some(DashboardHit::PhoneCallSilence),
+                vm.pressed == Some(DashboardHit::PhoneCallSilence),
+                16.0,
+            );
+            hits.push(HitRegion {
+                rect: sil_btn,
+                hit: DashboardHit::PhoneCallSilence,
+            });
+
+            strip_y += PHONE_CALL_BANNER_H + 8.0;
+        }
+
+        let tile_gap = 12.0;
+        let tile_w = ((vp.w - tile_gap) * 0.5).max(160.0);
+        let gp_rc = DipRect::new(vp.x, strip_y, tile_w, PHONE_COMPANION_STRIP_H);
+        let cam_rc = DipRect::new(
+            vp.x + tile_w + tile_gap,
+            strip_y,
+            (vp.w - tile_w - tile_gap).max(160.0),
+            PHONE_COMPANION_STRIP_H,
+        );
+
+        let gp_hov = vm.hovered == Some(DashboardHit::PhoneToggleGamepad);
+        let gp_sub = if phone.vigem_installing {
+            tr("Installazione driver…")
+        } else if phone.gamepad_active {
+            tr("Controller Xbox 360 attivo")
+        } else if !phone.vigem_available {
+            tr("Installa driver Xbox")
+        } else {
+            tr("Controller Xbox 360 pronto")
+        };
+        if phone.gamepad_active {
+            self.fill_and_stroke_rrect(gp_rc, 14.0, t.green_bg, t.green_border, 1.1);
+        } else {
+            self.draw_stage_glass_card(gp_rc, 14.0, gp_hov);
+        }
+        self.draw_text(
+            tr("🎮 Gamepad"),
+            &self.formats.setting_label,
+            DipRect::new(gp_rc.x + 14.0, gp_rc.y + 10.0, 118.0, 24.0),
+            if phone.gamepad_active {
+                t.green_text
+            } else {
+                t.text_primary
+            },
+        );
+        self.draw_text(
+            gp_sub,
+            &self.formats.small_right,
+            DipRect::new(
+                gp_rc.x + 132.0,
+                gp_rc.y + 11.0,
+                (gp_rc.w - 146.0).max(60.0),
+                22.0,
+            ),
+            if phone.gamepad_active {
+                t.green_text
+            } else {
+                t.text_secondary
+            },
+        );
+        hits.push(HitRegion {
+            rect: gp_rc,
+            hit: DashboardHit::PhoneToggleGamepad,
+        });
+
+        let cam_hov = vm.hovered == Some(DashboardHit::PhoneToggleWebcam);
+        let cam_sub = if phone.webcam_active {
+            tr("Velox Camera attiva")
+        } else {
+            tr("Fotocamera telefono → PC")
+        };
+        if phone.webcam_active {
+            self.fill_and_stroke_rrect(cam_rc, 14.0, t.accent_bg, t.accent_border, 1.1);
+        } else {
+            self.draw_stage_glass_card(cam_rc, 14.0, cam_hov);
+        }
+        self.draw_text(
+            tr("📷 Webcam"),
+            &self.formats.setting_label,
+            DipRect::new(cam_rc.x + 14.0, cam_rc.y + 10.0, 118.0, 24.0),
+            if phone.webcam_active {
+                t.accent
+            } else {
+                t.text_primary
+            },
+        );
+        self.draw_text(
+            cam_sub,
+            &self.formats.small_right,
+            DipRect::new(
+                cam_rc.x + 132.0,
+                cam_rc.y + 11.0,
+                (cam_rc.w - 146.0).max(60.0),
+                22.0,
+            ),
+            if phone.webcam_active {
+                t.accent
+            } else {
+                t.text_secondary
+            },
+        );
+        hits.push(HitRegion {
+            rect: cam_rc,
+            hit: DashboardHit::PhoneToggleWebcam,
+        });
+
+        let vp = phone_sub_viewport(canvas_w, canvas_h, phone.call_ringing);
+
         match phone.sub_tab {
             PhoneSubTab::Photos => {
                 // Action bar: `Backup nuove`, `Scatta foto`, `Scansiona doc` + count badge
@@ -7475,7 +7936,12 @@ impl D2dUiRenderer {
                     return;
                 }
 
-                let max_scroll = compute_phone_photos_max_scroll(phone.photos.len(), canvas_w, canvas_h);
+                let max_scroll = compute_phone_photos_max_scroll(
+                    phone.photos.len(),
+                    phone.call_ringing,
+                    canvas_w,
+                    canvas_h,
+                );
                 let scroll = phone.photos_scroll_y.clamp(0.0, max_scroll);
                 rt.PushAxisAlignedClip(&grid_vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
@@ -7584,7 +8050,8 @@ impl D2dUiRenderer {
                     return;
                 }
 
-                let (left_pane, right_pane) = phone_sms_panes(canvas_w, canvas_h);
+                let (left_pane, right_pane) =
+                    phone_sms_panes_with_call(canvas_w, canvas_h, phone.call_ringing);
                 self.draw_stage_glass_card(left_pane, 18.0, false);
                 self.draw_stage_glass_card(right_pane, 18.0, false);
 
@@ -7605,6 +8072,7 @@ impl D2dUiRenderer {
                 } else {
                     let th_max = compute_phone_sms_threads_max_scroll(
                         phone.sms_threads.len(),
+                        phone.call_ringing,
                         canvas_w,
                         canvas_h,
                     );
@@ -7705,9 +8173,10 @@ impl D2dUiRenderer {
                     }
 
                     let comp_bar = phone_sms_composer_bar_rect(canvas_w, canvas_h);
-                    let msgs_vp = phone_sms_messages_viewport(canvas_w, canvas_h);
+                    let msgs_vp = phone_sms_messages_viewport(canvas_w, canvas_h, phone.call_ringing);
                     let msg_max = compute_phone_sms_messages_max_scroll(
                         thread.messages.len(),
+                        phone.call_ringing,
                         canvas_w,
                         canvas_h,
                     );
@@ -7867,6 +8336,7 @@ impl D2dUiRenderer {
 
                 let max_scroll = compute_phone_contacts_max_scroll(
                     phone.contacts.len(),
+                    phone.call_ringing,
                     canvas_w,
                     canvas_h,
                 );
@@ -7930,6 +8400,181 @@ impl D2dUiRenderer {
                 }
                 rt.PopAxisAlignedClip();
                 self.draw_scrollbar(vp, scroll, max_scroll);
+            }
+            PhoneSubTab::Apps => {
+                let sb = phone_apps_search_box_rect(canvas_w, canvas_h, phone.call_ringing);
+                let sb_focused = phone.app_search_focused;
+                self.fill_and_stroke_rrect(
+                    sb,
+                    19.0,
+                    t.track_recessed,
+                    if sb_focused {
+                        t.accent_border
+                    } else {
+                        t.tile_border
+                    },
+                    1.0,
+                );
+                self.draw_icon_search(sb.x + 18.0, sb.y + sb.h * 0.5, t.text_muted);
+                if phone.app_search_query.is_empty() && !sb_focused {
+                    self.draw_text(
+                        tr("Cerca app sul telefono…"),
+                        &self.formats.small,
+                        DipRect::new(sb.x + 36.0, sb.y + 8.0, sb.w - 54.0, 22.0),
+                        t.text_muted,
+                    );
+                }
+                hits.push(HitRegion {
+                    rect: sb,
+                    hit: DashboardHit::PhoneAppsFocusSearch,
+                });
+                if !phone.app_search_query.is_empty() {
+                    let clr_rc = DipRect::new(sb.x + sb.w - 32.0, sb.y + 7.0, 24.0, 24.0);
+                    let clr_hov = vm.hovered == Some(DashboardHit::PhoneAppsClearSearch);
+                    if clr_hov {
+                        self.fill_rrect(clr_rc, 12.0, t.tile_hover);
+                    }
+                    self.draw_icon_close(
+                        clr_rc.x + 12.0,
+                        clr_rc.y + 12.0,
+                        if clr_hov {
+                            t.text_primary
+                        } else {
+                            t.text_muted
+                        },
+                    );
+                    hits.push(HitRegion {
+                        rect: clr_rc,
+                        hit: DashboardHit::PhoneAppsClearSearch,
+                    });
+                }
+
+                let list_vp = DipRect::new(
+                    vp.x,
+                    sb.y + sb.h + 10.0,
+                    vp.w,
+                    (vp.h - sb.h - 10.0).max(80.0),
+                );
+                let needle = phone.app_search_query.trim().to_ascii_lowercase();
+                let filtered: Vec<(usize, &PhoneAppTileVm)> = phone
+                    .apps
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| {
+                        needle.is_empty()
+                            || a.label.to_ascii_lowercase().contains(&needle)
+                            || a.package_name.to_ascii_lowercase().contains(&needle)
+                    })
+                    .collect();
+
+                if filtered.is_empty() {
+                    let card_w = list_vp.w.min(460.0);
+                    let card_rc = DipRect::new(
+                        list_vp.x + (list_vp.w - card_w) * 0.5,
+                        list_vp.y + 24.0,
+                        card_w,
+                        136.0,
+                    );
+                    self.draw_stage_glass_card(card_rc, 18.0, false);
+                    self.draw_text(
+                        tr("Nessuna app trovata sul telefono"),
+                        &self.formats.title_center,
+                        DipRect::new(card_rc.x + 20.0, card_rc.y + 30.0, card_rc.w - 40.0, 26.0),
+                        t.text_primary,
+                    );
+                    self.draw_text(
+                        tr("Clicca Aggiorna per caricare l'elenco delle app installate sul telefono."),
+                        &self.formats.small_center_wrap,
+                        DipRect::new(card_rc.x + 24.0, card_rc.y + 64.0, card_rc.w - 48.0, 48.0),
+                        t.text_secondary,
+                    );
+                    return;
+                }
+
+                let max_scroll = compute_phone_apps_max_scroll(
+                    filtered.len(),
+                    phone.call_ringing,
+                    canvas_w,
+                    canvas_h,
+                );
+                let scroll = phone.apps_scroll_y.clamp(0.0, max_scroll);
+                rt.PushAxisAlignedClip(&list_vp.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                for (vis_idx, (orig_idx, app)) in filtered.into_iter().enumerate() {
+                    let ry = list_vp.y - scroll
+                        + (vis_idx as f32) * (PHONE_APP_ROW_H + PHONE_APP_ROW_GAP);
+                    let row_rc = DipRect::new(list_vp.x, ry, list_vp.w, PHONE_APP_ROW_H);
+                    if row_rc.y + row_rc.h < list_vp.y - 4.0
+                        || row_rc.y > list_vp.y + list_vp.h + 4.0
+                    {
+                        continue;
+                    }
+                    let launch_hit = DashboardHit::PhoneLaunchApp(orig_idx);
+                    self.draw_stage_glass_card(row_rc, 16.0, vm.hovered == Some(launch_hit));
+
+                    let icon_rc = DipRect::new(row_rc.x + 14.0, row_rc.y + 11.0, 36.0, 36.0);
+                    if let Some(Some(bmp)) = self.app_icon_bitmaps.get(app.package_name.trim()) {
+                        rt.DrawBitmap(
+                            bmp,
+                            Some(&icon_rc.to_d2d()),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    } else {
+                        self.fill_and_stroke_rrect(
+                            icon_rc,
+                            10.0,
+                            t.accent_bg,
+                            t.accent_border,
+                            1.0,
+                        );
+                        let initial = app
+                            .label
+                            .chars()
+                            .find(|c| c.is_alphanumeric())
+                            .unwrap_or('A')
+                            .to_uppercase()
+                            .to_string();
+                        self.draw_text(&initial, &self.formats.body_center_bold, icon_rc, t.accent);
+                    }
+
+                    let launch_btn = DipRect::new(
+                        row_rc.x + row_rc.w - 98.0,
+                        row_rc.y + 13.0,
+                        84.0,
+                        32.0,
+                    );
+                    let tx = icon_rc.x + icon_rc.w + 14.0;
+                    let tw = (launch_btn.x - tx - 12.0).max(80.0);
+                    self.draw_text(
+                        &app.label,
+                        &self.formats.setting_label,
+                        DipRect::new(tx, row_rc.y + 10.0, tw, 20.0),
+                        t.text_primary,
+                    );
+                    self.draw_text(
+                        &app.package_name,
+                        &self.formats.mono_small,
+                        DipRect::new(tx, row_rc.y + 31.0, tw, 17.0),
+                        t.text_secondary,
+                    );
+
+                    self.draw_accent_pill_button(
+                        launch_btn,
+                        tr("Avvia"),
+                        vm.hovered == Some(launch_hit),
+                        vm.pressed == Some(launch_hit),
+                        16.0,
+                    );
+                    if let Some(clipped) = intersect_rects(launch_btn, list_vp) {
+                        hits.push(HitRegion {
+                            rect: clipped,
+                            hit: launch_hit,
+                        });
+                    }
+                }
+                rt.PopAxisAlignedClip();
+                self.draw_scrollbar(list_vp, scroll, max_scroll);
             }
         }
     }
@@ -8407,6 +9052,94 @@ impl D2dUiRenderer {
             }
         }
         cursor_y += qrs_h + SHARE_CARD_GAP;
+
+        // 3c. `Modalità Schermo`: `Specchia` (`Mirror`) | `Estendi (2° Monitor)` (`Extend`) + Parsec VDD badge
+        let dm_card = DipRect::new(vp.x, cursor_y, vp.w, SHARE_DISPLAY_MODE_CARD_H);
+        if dm_card.y + dm_card.h >= vp.y - 4.0 && dm_card.y <= vp.y + vp.h + 4.0 {
+            self.draw_stage_glass_card(dm_card, 20.0, false);
+
+            let seg_w = 264.0_f32;
+            let seg_rc = DipRect::new(
+                dm_card.x + dm_card.w - seg_w - 20.0,
+                dm_card.y + 25.0,
+                seg_w,
+                34.0,
+            );
+            let left_w = (seg_rc.x - dm_card.x - 32.0).max(160.0);
+
+            self.draw_text(
+                tr("Modalità Schermo"),
+                &self.formats.setting_label,
+                DipRect::new(dm_card.x + 20.0, dm_card.y + 14.0, 152.0, 22.0),
+                t.text_primary,
+            );
+
+            let vdd_txt = if vm.virtual_display_active {
+                tr("2° Monitor attivo")
+            } else if vm.virtual_display_installed {
+                tr("Parsec VDD rilevato")
+            } else {
+                tr("Parsec VDD non installato")
+            };
+            let vdd_w = ((vdd_txt.chars().count() as f32) * 6.4 + 22.0).clamp(132.0, 188.0);
+            let vdd_pill = DipRect::new(dm_card.x + 174.0, dm_card.y + 15.0, vdd_w, 20.0);
+            if vdd_pill.x + vdd_pill.w <= seg_rc.x - 8.0 {
+                if vm.virtual_display_active || vm.virtual_display_installed {
+                    self.fill_and_stroke_rrect(
+                        vdd_pill,
+                        10.0,
+                        t.green_bg,
+                        t.green_border,
+                        1.0,
+                    );
+                    self.draw_text(vdd_txt, &self.formats.micro_center, vdd_pill, t.green_text);
+                } else {
+                    self.fill_and_stroke_rrect(
+                        vdd_pill,
+                        10.0,
+                        t.amber_bg,
+                        t.amber_border,
+                        1.0,
+                    );
+                    self.draw_text(vdd_txt, &self.formats.micro_center, vdd_pill, t.amber_text);
+                }
+            }
+
+            self.draw_text(
+                tr("Scegli se duplicare il monitor principale o creare un 2° monitor esteso virtuale"),
+                &self.formats.small,
+                DipRect::new(dm_card.x + 20.0, dm_card.y + 42.0, left_w, 22.0),
+                t.text_secondary,
+            );
+
+            self.draw_segmented_track_clipped(
+                seg_rc,
+                &[
+                    SettingOptionSpec {
+                        label: tr("Specchia"),
+                        weight: 0.9,
+                        hit: DashboardHit::ShareDisplayModeSelect(
+                            velox_core::settings::ShareDisplayMode::Mirror,
+                        ),
+                        active: vm.settings.share_display_mode
+                            == velox_core::settings::ShareDisplayMode::Mirror,
+                    },
+                    SettingOptionSpec {
+                        label: tr("Estendi (2° Monitor)"),
+                        weight: 1.4,
+                        hit: DashboardHit::ShareDisplayModeSelect(
+                            velox_core::settings::ShareDisplayMode::Extend,
+                        ),
+                        active: vm.settings.share_display_mode
+                            == velox_core::settings::ShareDisplayMode::Extend,
+                    },
+                ],
+                vm,
+                vp,
+                hits,
+            );
+        }
+        cursor_y += SHARE_DISPLAY_MODE_CARD_H + SHARE_CARD_GAP;
 
         // 4. Quiet Secondary Footer Card (`Questo PC` + `Rinomina` | `Tag amico` + `Copia Tag`)
         let footer = DipRect::new(vp.x, cursor_y, vp.w, SHARE_FOOTER_CARD_H);
@@ -9138,11 +9871,187 @@ impl D2dUiRenderer {
             hits,
         );
 
-        // Row 14: Aggiornamenti
+        // Row 14: Notifiche PC -> Telefono
         self.draw_settings_row_header(
             vp.x,
             vp.w,
             gen_row_y(14),
+            SETTINGS_GENERAL_ROW_H,
+            210.0,
+            true,
+            &div_brush,
+            tr("Notifiche PC → Telefono"),
+            tr("Invia una notifica al telefono quando un trasferimento file su PC termina"),
+        );
+        self.draw_segmented_track_clipped(
+            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(14) + 8.0, 180.0, 32.0),
+            &[
+                SettingOptionSpec {
+                    label: "ON",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingPcToPhoneNotifications(true),
+                    active: vm.settings.pc_to_phone_notifications,
+                },
+                SettingOptionSpec {
+                    label: "OFF",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingPcToPhoneNotifications(false),
+                    active: !vm.settings.pc_to_phone_notifications,
+                },
+            ],
+            vm,
+            vp,
+            hits,
+        );
+
+        // Row 15: Blocco automatico PC (Near-Lock)
+        self.draw_settings_row_header(
+            vp.x,
+            vp.w,
+            gen_row_y(15),
+            SETTINGS_GENERAL_ROW_H,
+            210.0,
+            true,
+            &div_brush,
+            tr("Blocco automatico PC (Near-Lock)"),
+            tr("Blocca Windows automaticamente se il telefono collegato si disconnette all'improvviso"),
+        );
+        self.draw_segmented_track_clipped(
+            DipRect::new(vp.x + vp.w - 196.0, gen_row_y(15) + 8.0, 180.0, 32.0),
+            &[
+                SettingOptionSpec {
+                    label: "ON",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingNearLock(true),
+                    active: vm.settings.near_lock_on_phone_disconnect,
+                },
+                SettingOptionSpec {
+                    label: "OFF",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingNearLock(false),
+                    active: !vm.settings.near_lock_on_phone_disconnect,
+                },
+            ],
+            vm,
+            vp,
+            hits,
+        );
+
+        // Row 16: Velox Drive (`ON`/`OFF` + `Sincronizza ora` + `Apri cartella`)
+        let drive_sub = if vm.velox_drive_status.trim().is_empty() {
+            tr("Sincronizza automaticamente Documents\\Velox Drive con il telefono (P2P anti-reparse)").to_owned()
+        } else {
+            vm.velox_drive_status.clone()
+        };
+        self.draw_settings_row_header(
+            vp.x,
+            vp.w,
+            gen_row_y(16),
+            SETTINGS_GENERAL_ROW_H,
+            378.0,
+            true,
+            &div_brush,
+            tr("Velox Drive"),
+            &drive_sub,
+        );
+        let drive_open_rc = DipRect::new(vp.x + vp.w - 114.0, gen_row_y(16) + 8.0, 98.0, 32.0);
+        let drive_sync_rc = DipRect::new(drive_open_rc.x - 122.0, gen_row_y(16) + 8.0, 116.0, 32.0);
+        let drive_seg_rc = DipRect::new(drive_sync_rc.x - 122.0, gen_row_y(16) + 8.0, 114.0, 32.0);
+        self.draw_segmented_track_clipped(
+            drive_seg_rc,
+            &[
+                SettingOptionSpec {
+                    label: "ON",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingVeloxDriveEnabled(true),
+                    active: vm.settings.velox_drive_enabled,
+                },
+                SettingOptionSpec {
+                    label: "OFF",
+                    weight: 1.0,
+                    hit: DashboardHit::SettingVeloxDriveEnabled(false),
+                    active: !vm.settings.velox_drive_enabled,
+                },
+            ],
+            vm,
+            vp,
+            hits,
+        );
+        self.draw_secondary_button(
+            drive_sync_rc,
+            tr("Sincronizza ora"),
+            vm.hovered == Some(DashboardHit::VeloxDriveSyncNow),
+            vm.pressed == Some(DashboardHit::VeloxDriveSyncNow),
+            !vm.settings.velox_drive_enabled,
+        );
+        if vm.settings.velox_drive_enabled {
+            if let Some(c) = intersect_rects(drive_sync_rc, vp) {
+                hits.push(HitRegion {
+                    rect: c,
+                    hit: DashboardHit::VeloxDriveSyncNow,
+                });
+            }
+        }
+        self.draw_secondary_button(
+            drive_open_rc,
+            tr("Apri cartella"),
+            vm.hovered == Some(DashboardHit::VeloxDriveOpenFolder),
+            vm.pressed == Some(DashboardHit::VeloxDriveOpenFolder),
+            false,
+        );
+        if let Some(c) = intersect_rects(drive_open_rc, vp) {
+            hits.push(HitRegion {
+                rect: c,
+                hit: DashboardHit::VeloxDriveOpenFolder,
+            });
+        }
+
+        // Row 17: Verifica Impronta Telefono (`RequestBiometricVerify` + live verified badge)
+        let bio_sub = if vm.biometric_status_label.trim().is_empty() {
+            tr("Richiedi conferma biometrica sul telefono collegato (sfida CSPRNG 60s)").to_owned()
+        } else {
+            vm.biometric_status_label.clone()
+        };
+        self.draw_settings_row_header(
+            vp.x,
+            vp.w,
+            gen_row_y(17),
+            SETTINGS_GENERAL_ROW_H,
+            234.0,
+            true,
+            &div_brush,
+            tr("Verifica Impronta Telefono"),
+            &bio_sub,
+        );
+        let bio_btn_rc = DipRect::new(vp.x + vp.w - 148.0, gen_row_y(17) + 8.0, 132.0, 32.0);
+        if vm.biometric_verified {
+            let badge_rc = DipRect::new(bio_btn_rc.x - 110.0, gen_row_y(17) + 10.0, 102.0, 28.0);
+            self.fill_and_stroke_rrect(badge_rc, 14.0, t.green_bg, t.green_border, 1.0);
+            self.draw_text(
+                tr("Verificato ✓"),
+                &self.formats.pill_small,
+                badge_rc,
+                t.green_text,
+            );
+        }
+        self.draw_accent_outline_button(
+            bio_btn_rc,
+            tr("Verifica ora"),
+            vm.hovered == Some(DashboardHit::RequestPhoneBiometricVerify),
+            vm.pressed == Some(DashboardHit::RequestPhoneBiometricVerify),
+        );
+        if let Some(c) = intersect_rects(bio_btn_rc, vp) {
+            hits.push(HitRegion {
+                rect: c,
+                hit: DashboardHit::RequestPhoneBiometricVerify,
+            });
+        }
+
+        // Row 18: Aggiornamenti
+        self.draw_settings_row_header(
+            vp.x,
+            vp.w,
+            gen_row_y(18),
             SETTINGS_GENERAL_ROW_H,
             234.0,
             true,
@@ -9150,7 +10059,7 @@ impl D2dUiRenderer {
             tr("Aggiornamenti"),
             &vm.settings_update_subtitle,
         );
-        let upd_btn_rc = DipRect::new(vp.x + vp.w - 226.0, gen_row_y(14) + 8.0, 210.0, 32.0);
+        let upd_btn_rc = DipRect::new(vp.x + vp.w - 226.0, gen_row_y(18) + 8.0, 210.0, 32.0);
         if vm.settings_update_btn_primary && !vm.settings_update_btn_disabled {
             self.draw_accent_pill_button(
                 upd_btn_rc,
@@ -9177,7 +10086,7 @@ impl D2dUiRenderer {
             }
         }
 
-        // Row 15: Permessi Amministratore + UAC (hidden/disabled in Portable mode)
+        // Row 19: Permessi Amministratore + UAC (hidden/disabled in Portable mode)
         let admin_sub = if vm.portable_mode {
             pick(
                 "Disattivato in modalità Portable (zero installazione)".to_owned(),
@@ -9189,7 +10098,7 @@ impl D2dUiRenderer {
         self.draw_settings_row_header(
             vp.x,
             vp.w,
-            gen_row_y(15),
+            gen_row_y(19),
             SETTINGS_GENERAL_ROW_H,
             234.0,
             true,
@@ -9198,11 +10107,11 @@ impl D2dUiRenderer {
             &admin_sub,
         );
         if vm.portable_mode {
-            let port_rc = DipRect::new(vp.x + vp.w - 196.0, gen_row_y(15) + 8.0, 180.0, 32.0);
+            let port_rc = DipRect::new(vp.x + vp.w - 196.0, gen_row_y(19) + 8.0, 180.0, 32.0);
             let lbl = pick("Modalità Portable".to_owned(), "Portable Mode".to_owned());
             self.draw_disabled_setting_pill(port_rc, &lbl);
         } else if vm.admin_uac_active {
-            let ok_rc = DipRect::new(vp.x + vp.w - 126.0, gen_row_y(15) + 9.0, 110.0, 30.0);
+            let ok_rc = DipRect::new(vp.x + vp.w - 126.0, gen_row_y(19) + 9.0, 110.0, 30.0);
             self.fill_and_stroke_rrect(ok_rc, ok_rc.h * 0.5, t.green_bg, t.green_border, 1.0);
             self.draw_glow_dot(ok_rc.x + 22.0, ok_rc.y + 15.0, 3.6, C_GREEN);
             self.draw_text(
@@ -9212,7 +10121,7 @@ impl D2dUiRenderer {
                 t.green_text,
             );
         } else {
-            let elev_rc = DipRect::new(vp.x + vp.w - 226.0, gen_row_y(15) + 8.0, 210.0, 32.0);
+            let elev_rc = DipRect::new(vp.x + vp.w - 226.0, gen_row_y(19) + 8.0, 210.0, 32.0);
             let hov = vm.hovered == Some(DashboardHit::InstallOrElevateService);
             let prs = vm.pressed == Some(DashboardHit::InstallOrElevateService);
             self.fill_and_stroke_rrect(
@@ -9528,48 +10437,88 @@ impl D2dUiRenderer {
                 });
             }
 
-            // Net Row 5: Bordo KVM
+            // Net Rows 5..6 (2-row interactive diagram): Mappa Monitor KVM
+            let map_y = net_row_y(5);
+            let map_h = 2.0 * SETTINGS_NET_ROW_H;
             self.draw_settings_row_header(
                 vp.x,
                 vp.w,
-                net_row_y(5),
-                SETTINGS_NET_ROW_H,
-                188.0,
+                map_y,
+                map_h,
+                318.0,
                 true,
                 &div_brush,
-                tr("Bordo KVM (Mouse condiviso)"),
-                tr("Passa mouse, tastiera e appunti al bordo schermo (Ctrl+Alt+S / Esc×3)"),
+                tr("Mappa Monitor KVM"),
+                tr("Clicca il lato attorno a Questo PC dove si trova l'altro schermo"),
             );
-            let kvm_edge_btn = DipRect::new(vp.x + vp.w - 176.0, net_row_y(5) + 11.0, 160.0, 32.0);
-            let kvm_edge_label = tr(vm.settings.kvm_edge.label_it());
-            if vm.settings.kvm_edge != KvmEdge::Off {
-                self.draw_accent_outline_button(
-                    kvm_edge_btn,
-                    kvm_edge_label,
-                    vm.hovered == Some(DashboardHit::CycleKvmEdge),
-                    vm.pressed == Some(DashboardHit::CycleKvmEdge),
-                );
-            } else {
-                self.draw_secondary_button(
-                    kvm_edge_btn,
-                    kvm_edge_label,
-                    vm.hovered == Some(DashboardHit::CycleKvmEdge),
-                    vm.pressed == Some(DashboardHit::CycleKvmEdge),
-                    false,
-                );
-            }
-            if let Some(c) = intersect_rects(kvm_edge_btn, vp) {
-                hits.push(HitRegion {
-                    rect: c,
-                    hit: DashboardHit::CycleKvmEdge,
-                });
+
+            let map_right = vp.x + vp.w - 16.0;
+            let off_rc = DipRect::new(map_right - 52.0, map_y + 41.0, 52.0, 26.0);
+            let right_rc = DipRect::new(off_rc.x - 6.0 - 66.0, map_y + 41.0, 66.0, 26.0);
+            let pc_box = DipRect::new(right_rc.x - 6.0 - 92.0, map_y + 37.0, 92.0, 34.0);
+            let left_rc = DipRect::new(pc_box.x - 6.0 - 66.0, map_y + 41.0, 66.0, 26.0);
+            let top_rc = DipRect::new(pc_box.x + 13.0, map_y + 7.0, 66.0, 24.0);
+            let bot_rc = DipRect::new(pc_box.x + 13.0, map_y + 77.0, 66.0, 24.0);
+
+            self.fill_and_stroke_rrect(pc_box, 9.0, t.track_recessed, t.accent_border, 1.1);
+            self.draw_text(
+                tr("Questo PC"),
+                &self.formats.pill_small,
+                pc_box,
+                t.text_primary,
+            );
+
+            for (edge, rc, label) in [
+                (KvmEdge::Left, left_rc, tr("Sinistra")),
+                (KvmEdge::Right, right_rc, tr("Destra")),
+                (KvmEdge::Top, top_rc, tr("Alto")),
+                (KvmEdge::Bottom, bot_rc, tr("Basso")),
+                (KvmEdge::Off, off_rc, tr("Off")),
+            ] {
+                let hit = DashboardHit::SettingKvmEdgeSelect(edge);
+                let active = vm.settings.kvm_edge == edge;
+                let hov = vm.hovered == Some(hit);
+                let prs = vm.pressed == Some(hit);
+                if active {
+                    self.fill_and_stroke_rrect(
+                        rc,
+                        rc.h * 0.5,
+                        if prs { t.accent_bg_hover } else { t.accent_bg },
+                        t.accent_border,
+                        1.1,
+                    );
+                    self.draw_text(label, &self.formats.pill_small, rc, t.accent);
+                } else {
+                    self.fill_and_stroke_rrect(
+                        rc,
+                        rc.h * 0.5,
+                        if prs {
+                            t.tile_press
+                        } else if hov {
+                            t.tile_hover
+                        } else {
+                            t.tile_rest
+                        },
+                        t.tile_border,
+                        1.0,
+                    );
+                    self.draw_text(
+                        label,
+                        &self.formats.pill_small,
+                        rc,
+                        if hov { t.text_primary } else { t.text_secondary },
+                    );
+                }
+                if let Some(c) = intersect_rects(rc, vp) {
+                    hits.push(HitRegion { rect: c, hit });
+                }
             }
 
-            // Net Row 6: Dispositivo KVM
+            // Net Row 7: Dispositivo KVM
             self.draw_settings_row_header(
                 vp.x,
                 vp.w,
-                net_row_y(6),
+                net_row_y(7),
                 SETTINGS_NET_ROW_H,
                 218.0,
                 true,
@@ -9578,7 +10527,7 @@ impl D2dUiRenderer {
                 &vm.kvm_status_subtitle,
             );
             let kvm_target_btn =
-                DipRect::new(vp.x + vp.w - 206.0, net_row_y(6) + 11.0, 190.0, 32.0);
+                DipRect::new(vp.x + vp.w - 206.0, net_row_y(7) + 11.0, 190.0, 32.0);
             self.draw_secondary_button(
                 kvm_target_btn,
                 &vm.kvm_target_label,
@@ -9593,12 +10542,12 @@ impl D2dUiRenderer {
                 });
             }
 
-            // Net Row 7: Resistenza bordo KVM
+            // Net Row 8: Resistenza bordo KVM
             let kvm_res_w = (vp.w * 0.42).clamp(242.0, 286.0);
             self.draw_settings_row_header(
                 vp.x,
                 vp.w,
-                net_row_y(7),
+                net_row_y(8),
                 SETTINGS_NET_ROW_H,
                 kvm_res_w + 26.0,
                 true,
@@ -9609,7 +10558,7 @@ impl D2dUiRenderer {
             self.draw_segmented_track_clipped(
                 DipRect::new(
                     vp.x + vp.w - kvm_res_w - 16.0,
-                    net_row_y(7) + 11.0,
+                    net_row_y(8) + 11.0,
                     kvm_res_w,
                     32.0,
                 ),
@@ -9644,12 +10593,12 @@ impl D2dUiRenderer {
                 hits,
             );
 
-            // Net Row 8: Protezione arrivo KVM
+            // Net Row 9: Protezione arrivo KVM
             let kvm_guard_w = (vp.w * 0.36).clamp(220.0, 256.0);
             self.draw_settings_row_header(
                 vp.x,
                 vp.w,
-                net_row_y(8),
+                net_row_y(9),
                 SETTINGS_NET_ROW_H,
                 kvm_guard_w + 26.0,
                 true,
@@ -9660,7 +10609,7 @@ impl D2dUiRenderer {
             self.draw_segmented_track_clipped(
                 DipRect::new(
                     vp.x + vp.w - kvm_guard_w - 16.0,
-                    net_row_y(8) + 11.0,
+                    net_row_y(9) + 11.0,
                     kvm_guard_w,
                     32.0,
                 ),
@@ -9689,11 +10638,11 @@ impl D2dUiRenderer {
                 hits,
             );
 
-            // Net Row 9: Scorciatoia salto KVM (`Ctrl+Alt+J`)
+            // Net Row 10: Scorciatoia salto KVM (`Ctrl+Alt+J`)
             self.draw_settings_row_header(
                 vp.x,
                 vp.w,
-                net_row_y(9),
+                net_row_y(10),
                 SETTINGS_NET_ROW_H,
                 210.0,
                 true,
@@ -9702,7 +10651,7 @@ impl D2dUiRenderer {
                 tr("Salta istantaneamente al dispositivo KVM con Ctrl+Alt+J"),
             );
             self.draw_segmented_track_clipped(
-                DipRect::new(vp.x + vp.w - 196.0, net_row_y(9) + 11.0, 180.0, 32.0),
+                DipRect::new(vp.x + vp.w - 196.0, net_row_y(10) + 11.0, 180.0, 32.0),
                 &[
                     SettingOptionSpec {
                         label: "ON",
@@ -9722,11 +10671,11 @@ impl D2dUiRenderer {
                 hits,
             );
 
-            // Net Row 10: Max Client Simultanei
+            // Net Row 11: Max Client Simultanei
             self.draw_settings_row_header(
                 vp.x,
                 vp.w,
-                net_row_y(10),
+                net_row_y(11),
                 SETTINGS_NET_ROW_H,
                 188.0,
                 true,
@@ -9742,7 +10691,7 @@ impl D2dUiRenderer {
                     format!("{} clients", vm.settings.host_max_clients),
                 )
             };
-            let max_cli_btn = DipRect::new(vp.x + vp.w - 176.0, net_row_y(10) + 11.0, 160.0, 32.0);
+            let max_cli_btn = DipRect::new(vp.x + vp.w - 176.0, net_row_y(11) + 11.0, 160.0, 32.0);
             if vm.settings.host_max_clients > 1 {
                 self.draw_accent_outline_button(
                     max_cli_btn,
@@ -9766,11 +10715,11 @@ impl D2dUiRenderer {
                 });
             }
 
-            // Net Row 11: Server Relay UDP
+            // Net Row 12: Server Relay UDP
             self.draw_settings_row_header(
                 vp.x,
                 vp.w,
-                net_row_y(11),
+                net_row_y(12),
                 SETTINGS_NET_ROW_H,
                 188.0,
                 true,
@@ -9778,7 +10727,7 @@ impl D2dUiRenderer {
                 tr("Server Relay UDP"),
                 &vm.relay_display,
             );
-            let relay_btn = DipRect::new(vp.x + vp.w - 176.0, net_row_y(11) + 11.0, 160.0, 32.0);
+            let relay_btn = DipRect::new(vp.x + vp.w - 176.0, net_row_y(12) + 11.0, 160.0, 32.0);
             self.draw_secondary_button(
                 relay_btn,
                 if vm.has_relay_server {
@@ -9797,8 +10746,8 @@ impl D2dUiRenderer {
                 });
             }
 
-            // Net Row 12: Driver opzionali
-            let drv_y = net_row_y(12);
+            // Net Row 13: Driver opzionali
+            let drv_y = net_row_y(13);
             if let Some(ref db) = div_brush {
                 rt.DrawLine(
                     D2D_POINT_2F {
@@ -9827,11 +10776,11 @@ impl D2dUiRenderer {
                 t.text_secondary,
             );
 
-            // Net Row 13: Display Virtuale (1-click Medium Integrity installer)
+            // Net Row 14: Display Virtuale (1-click Medium Integrity installer)
             self.draw_settings_row_header(
                 vp.x,
                 vp.w,
-                net_row_y(13),
+                net_row_y(14),
                 SETTINGS_NET_ROW_H,
                 232.0,
                 true,
@@ -9855,7 +10804,7 @@ impl D2dUiRenderer {
 
             // Active guest invites strip (revocable with ×)
             if has_guests {
-                let gy = net_row_y(14) + 4.0;
+                let gy = net_row_y(15) + 4.0;
                 if let Some(ref db) = div_brush {
                     rt.DrawLine(
                         D2D_POINT_2F {
@@ -13271,6 +14220,7 @@ mod tests {
             icon: DeviceIconKind::AndroidPhone,
             online: true,
             saved: true,
+            is_favorite: true,
             can_wake: false,
             latency_ms: None,
             rtt_ms: Some(11),
@@ -13279,6 +14229,7 @@ mod tests {
             battery_charging: true,
             transfer: None,
         };
+        assert!(vm_card.is_favorite);
         assert_eq!(vm_card.rtt_ms, Some(11));
         assert_eq!(vm_card.network_badge.as_deref(), Some("Wi-Fi"));
         assert_eq!(vm_card.battery_pct, Some(84));
@@ -13563,12 +14514,30 @@ mod tests {
         assert!((PHONE_SMS_MSG_STRIDE - 88.0).abs() < 1e-4);
         let cw = DASHBOARD_W as f32;
         let ch = DASHBOARD_H as f32;
-        let vp = phone_sms_messages_viewport(cw, ch);
-        let n = 12usize;
-        let expected_total = (n as f32) * PHONE_SMS_MSG_STRIDE - PHONE_SMS_BUBBLE_GAP + 10.0;
-        let expected_max = (expected_total - vp.h).max(0.0);
-        let actual_max = compute_phone_sms_messages_max_scroll(n, cw, ch);
-        assert!((actual_max - expected_max).abs() < 1e-4);
+        for ringing in [false, true] {
+            let vp = phone_sms_messages_viewport(cw, ch, ringing);
+            let n = 12usize;
+            let expected_total = (n as f32) * PHONE_SMS_MSG_STRIDE - PHONE_SMS_BUBBLE_GAP + 10.0;
+            let expected_max = (expected_total - vp.h).max(0.0);
+            let actual_max = compute_phone_sms_messages_max_scroll(n, ringing, cw, ch);
+            assert!((actual_max - expected_max).abs() < 1e-4);
+        }
+        assert!(
+            phone_sms_messages_viewport(cw, ch, true).h
+                < phone_sms_messages_viewport(cw, ch, false).h
+        );
+        assert!(
+            compute_phone_photos_max_scroll(30, true, cw, ch)
+                > compute_phone_photos_max_scroll(30, false, cw, ch)
+        );
+        assert!(
+            compute_phone_contacts_max_scroll(30, true, cw, ch)
+                > compute_phone_contacts_max_scroll(30, false, cw, ch)
+        );
+        assert!(
+            compute_phone_sms_threads_max_scroll(30, true, cw, ch)
+                > compute_phone_sms_threads_max_scroll(30, false, cw, ch)
+        );
     }
 
     #[test]
@@ -13630,5 +14599,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn favorites_sorting_places_starred_first_preserving_online_order_and_disjoint_star_button() {
+        let mk_card = |idx: usize, title: &str, online: bool, fav: bool| DeviceCardVm {
+            index: idx,
+            title: title.to_owned(),
+            icon: DeviceIconKind::WindowsPc,
+            online,
+            saved: true,
+            is_favorite: fav,
+            can_wake: false,
+            latency_ms: None,
+            rtt_ms: None,
+            network_badge: None,
+            battery_pct: Some(90),
+            battery_charging: true,
+            transfer: None,
+        };
+        let mut cards = vec![
+            mk_card(0, "Alpha Online", true, false),
+            mk_card(1, "Bravo Fav Online", true, true),
+            mk_card(2, "Charlie Offline", false, false),
+            mk_card(3, "Delta Fav Offline", false, true),
+        ];
+        sort_device_cards_favorites_first(&mut cards);
+        let titles: Vec<&str> = cards.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Bravo Fav Online",
+                "Delta Fav Offline",
+                "Alpha Online",
+                "Charlie Offline",
+            ]
+        );
+
+        let card_rc = DipRect::new(240.0, 160.0, 220.0, GRID_CARD_H);
+        let fav_rc = compute_device_card_favorite_rect(card_rc);
+        let hdr = compute_device_card_header_layout(card_rc, true, true);
+        assert!(intersect_rects(fav_rc, hdr.menu_rc).is_none());
+        assert!(intersect_rects(fav_rc, hdr.title_rc).is_none());
+        assert!(intersect_rects(fav_rc, hdr.status_rc).is_none());
+        assert!(intersect_rects(fav_rc, hdr.battery_pill_rc.unwrap()).is_none());
     }
 }

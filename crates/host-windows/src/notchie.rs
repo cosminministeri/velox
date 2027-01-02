@@ -29,6 +29,10 @@ pub struct NotchieSnapshot {
     pub charging: bool,
     pub unread_notifications: usize,
     pub recent_notifications: Vec<(String, String)>,
+    pub recent_notification_pkgs: Vec<String>,
+    pub icon_cache_dir: Option<PathBuf>,
+    pub call_ringing: bool,
+    pub caller_label: Option<String>,
     pub now_playing_title: Option<String>,
     pub now_playing_artist: Option<String>,
     pub is_playing: bool,
@@ -50,7 +54,10 @@ pub enum NotchieAction {
     PhoneRingToggle,
     PhoneDndToggle,
     PhoneTorchToggle,
+    PhoneCallAnswer,
+    PhoneCallReject,
     ShelfSendFiles(Vec<PathBuf>),
+    ShelfKvmFlick(Vec<PathBuf>),
     ShelfQrShareFile(PathBuf),
     OpenDashboard,
 }
@@ -131,14 +138,17 @@ pub const RECT_MUSIC_MUTE: NotchieRect = NotchieRect::new(208.0, 114.0, 78.0, 34
 pub const RECT_MUSIC_VOL_PILL: NotchieRect = NotchieRect::new(294.0, 114.0, 80.0, 34.0);
 
 // --- Tab 1: File Shelf (`y = 114..148`) ---
-pub const RECT_SHELF_SEND: NotchieRect = NotchieRect::new(14.0, 114.0, 132.0, 34.0);
-pub const RECT_SHELF_QR: NotchieRect = NotchieRect::new(154.0, 114.0, 104.0, 34.0);
-pub const RECT_SHELF_CLEAR: NotchieRect = NotchieRect::new(266.0, 114.0, 108.0, 34.0);
+pub const RECT_SHELF_SEND: NotchieRect = NotchieRect::new(14.0, 114.0, 94.0, 34.0);
+pub const RECT_SHELF_KVM_FLICK: NotchieRect = NotchieRect::new(114.0, 114.0, 110.0, 34.0);
+pub const RECT_SHELF_QR: NotchieRect = NotchieRect::new(230.0, 114.0, 62.0, 34.0);
+pub const RECT_SHELF_CLEAR: NotchieRect = NotchieRect::new(298.0, 114.0, 76.0, 34.0);
 
 // --- Tab 2: Telefono (`y = 114..148`) ---
 pub const RECT_PHONE_RING: NotchieRect = NotchieRect::new(14.0, 114.0, 114.0, 34.0);
 pub const RECT_PHONE_DND: NotchieRect = NotchieRect::new(136.0, 114.0, 116.0, 34.0);
 pub const RECT_PHONE_TORCH: NotchieRect = NotchieRect::new(260.0, 114.0, 114.0, 34.0);
+pub const RECT_PHONE_CALL_ANSWER: NotchieRect = NotchieRect::new(14.0, 114.0, 174.0, 34.0);
+pub const RECT_PHONE_CALL_REJECT: NotchieRect = NotchieRect::new(200.0, 114.0, 174.0, 34.0);
 
 /// Interactive hit target inside Notchie's visible glass surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,11 +163,14 @@ pub enum NotchieHit {
     MediaNext,
     ToggleMute,
     ShelfSend,
+    ShelfKvmFlick,
     ShelfQr,
     ShelfClear,
     PhoneRing,
     PhoneDnd,
     PhoneTorch,
+    PhoneCallAnswer,
+    PhoneCallReject,
 }
 
 impl NotchieHit {
@@ -349,6 +362,18 @@ pub fn is_inside_notchie_surface(expand_t: f32, dx: f32, dy: f32) -> bool {
 
 /// Hit-tests surface-local DIP coordinates `(dx, dy)` inside Notchie's visible glass surface.
 pub fn hit_test_notchie(expanded: bool, active_tab: NotchieTab, dx: f32, dy: f32) -> NotchieHit {
+    hit_test_notchie_with_call(expanded, active_tab, false, dx, dy)
+}
+
+/// Hit-tests surface-local DIP coordinates `(dx, dy)`, routing `NotchieTab::Phone` bottom pills to
+/// `PhoneCallAnswer` / `PhoneCallReject` whenever `call_ringing` is `true`.
+pub fn hit_test_notchie_with_call(
+    expanded: bool,
+    active_tab: NotchieTab,
+    call_ringing: bool,
+    dx: f32,
+    dy: f32,
+) -> NotchieHit {
     if !expanded {
         return if is_inside_notchie_surface(0.0, dx, dy) {
             NotchieHit::ExpandPill
@@ -391,6 +416,8 @@ pub fn hit_test_notchie(expanded: bool, active_tab: NotchieTab, dx: f32, dy: f32
         NotchieTab::FileShelf => {
             if RECT_SHELF_SEND.contains(dx, dy) {
                 NotchieHit::ShelfSend
+            } else if RECT_SHELF_KVM_FLICK.contains(dx, dy) {
+                NotchieHit::ShelfKvmFlick
             } else if RECT_SHELF_QR.contains(dx, dy) {
                 NotchieHit::ShelfQr
             } else if RECT_SHELF_CLEAR.contains(dx, dy) {
@@ -400,7 +427,15 @@ pub fn hit_test_notchie(expanded: bool, active_tab: NotchieTab, dx: f32, dy: f32
             }
         }
         NotchieTab::Phone => {
-            if RECT_PHONE_RING.contains(dx, dy) {
+            if call_ringing {
+                if RECT_PHONE_CALL_ANSWER.contains(dx, dy) {
+                    NotchieHit::PhoneCallAnswer
+                } else if RECT_PHONE_CALL_REJECT.contains(dx, dy) {
+                    NotchieHit::PhoneCallReject
+                } else {
+                    NotchieHit::None
+                }
+            } else if RECT_PHONE_RING.contains(dx, dy) {
                 NotchieHit::PhoneRing
             } else if RECT_PHONE_DND.contains(dx, dy) {
                 NotchieHit::PhoneDnd
@@ -423,6 +458,18 @@ pub fn hit_test_notchie_px(
 ) -> NotchieHit {
     let (dx, dy) = window_px_to_notchie_dip(px_x, px_y, dpi);
     hit_test_notchie(expanded, active_tab, dx, dy)
+}
+
+pub fn hit_test_notchie_px_with_call(
+    expanded: bool,
+    active_tab: NotchieTab,
+    call_ringing: bool,
+    px_x: i32,
+    px_y: i32,
+    dpi: u32,
+) -> NotchieHit {
+    let (dx, dy) = window_px_to_notchie_dip(px_x, px_y, dpi);
+    hit_test_notchie_with_call(expanded, active_tab, call_ringing, dx, dy)
 }
 
 /// Sanitizes untrusted display strings (media titles, peer names, notifications, file names)
@@ -763,7 +810,7 @@ mod platform {
     use std::time::Instant;
 
     use velox_core::file_sync::validate_safe_drop_paths;
-    use windows::core::{w, PCWSTR};
+    use windows::core::{w, Interface, PCWSTR};
     use windows::Foundation::Numerics::Matrix3x2;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows::Win32::Graphics::Direct2D::Common::{
@@ -771,11 +818,11 @@ mod platform {
         D2D_POINT_2F, D2D_RECT_F,
     };
     use windows::Win32::Graphics::Direct2D::{
-        D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory,
+        D2D1CreateFactory, ID2D1Bitmap, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory,
         ID2D1LinearGradientBrush, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-        D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-        D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
-        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+        D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+        D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
         D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
         D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     };
@@ -816,17 +863,18 @@ mod platform {
     };
 
     use super::{
-        format_battery_badge, hit_test_notchie, hit_test_notchie_px, is_inside_notchie_surface,
-        lerp_f32, notchie_max_dib_size_px, notchie_surface_size_dip, notchie_window_size_px,
-        resolve_accent_ink_rgb, resolve_accent_rgb, sanitize_notchie_text,
+        format_battery_badge, hit_test_notchie_px_with_call, hit_test_notchie_with_call,
+        is_inside_notchie_surface, lerp_f32, notchie_max_dib_size_px, notchie_surface_size_dip,
+        notchie_window_size_px, resolve_accent_ink_rgb, resolve_accent_rgb, sanitize_notchie_text,
         window_px_to_notchie_dip, NotchieAction, NotchieAnimState, NotchieHit, NotchieRect,
         NotchieShelf, NotchieSnapshot, NotchieTab, EXPANDED_CORNER_RADIUS_DIP, MAX_SHELF_FILES,
         NOTCHIE_ANIM_DURATION_MS, NOTCHIE_EXPANDED_W, NOTCHIE_PILL_H, NOTCHIE_TOP_MARGIN_DIP,
         PILL_CORNER_RADIUS_DIP, RECT_COLLAPSE, RECT_CONTENT_WELL, RECT_MUSIC_ALBUM,
         RECT_MUSIC_MUTE, RECT_MUSIC_NEXT, RECT_MUSIC_PLAY_PAUSE, RECT_MUSIC_PREV,
-        RECT_MUSIC_VOL_PILL, RECT_MUSIC_WAVEFORM, RECT_OPEN_DASHBOARD, RECT_PHONE_DND,
-        RECT_PHONE_RING, RECT_PHONE_TORCH, RECT_SHELF_CLEAR, RECT_SHELF_QR, RECT_SHELF_SEND,
-        RECT_TAB_MUSIC, RECT_TAB_PHONE, RECT_TAB_SHELF, SHADOW_PAD_DIP,
+        RECT_MUSIC_VOL_PILL, RECT_MUSIC_WAVEFORM, RECT_OPEN_DASHBOARD, RECT_PHONE_CALL_ANSWER,
+        RECT_PHONE_CALL_REJECT, RECT_PHONE_DND, RECT_PHONE_RING, RECT_PHONE_TORCH,
+        RECT_SHELF_CLEAR, RECT_SHELF_KVM_FLICK, RECT_SHELF_QR, RECT_SHELF_SEND, RECT_TAB_MUSIC,
+        RECT_TAB_PHONE, RECT_TAB_SHELF, SHADOW_PAD_DIP,
     };
 
     const TIMER_NOTCHIE_ANIM_ID: usize = 1;
@@ -1125,6 +1173,7 @@ mod platform {
         fmt_sub_right: IDWriteTextFormat,
         fmt_btn: IDWriteTextFormat,
         fmt_icon: IDWriteTextFormat,
+        icon_cache: std::cell::RefCell<std::collections::HashMap<String, Option<ID2D1Bitmap>>>,
         mem_dc: HDC,
         bmp: HBITMAP,
         old_bmp: HGDIOBJ,
@@ -1233,6 +1282,7 @@ mod platform {
                     13.5,
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                 )?,
+                icon_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
                 mem_dc: HDC::default(),
                 bmp: HBITMAP::default(),
                 old_bmp: HGDIOBJ::default(),
@@ -1242,6 +1292,38 @@ mod platform {
             })
         }
 
+        fn evict_icon_cache(&mut self) {
+            self.icon_cache.borrow_mut().clear();
+        }
+
+        unsafe fn get_or_load_app_icon_bitmap(
+            &self,
+            config_dir: &std::path::Path,
+            package_name: &str,
+        ) -> Option<ID2D1Bitmap> {
+            let pkg = package_name.trim();
+            if pkg.is_empty() {
+                return None;
+            }
+            let reload = match self.icon_cache.borrow().get(pkg) {
+                None => true,
+                Some(None) => crate::service::has_cached_phone_icon(config_dir, pkg),
+                Some(Some(bmp)) => return Some(bmp.clone()),
+            };
+            if !reload {
+                return None;
+            }
+            let base_rt: windows::Win32::Graphics::Direct2D::ID2D1RenderTarget =
+                self.rt.cast().ok()?;
+            let loaded = crate::phone_hub::load_phone_icon_wic_bitmap(&base_rt, config_dir, pkg);
+            let mut cache = self.icon_cache.borrow_mut();
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+            cache.insert(pkg.to_owned(), loaded.clone());
+            loaded
+        }
+
         unsafe fn recreate_rt(&mut self, dpi: u32) -> bool {
             let Some(new_rt) = create_dc_rt(&self.d2d_factory, dpi) else {
                 return false;
@@ -1249,6 +1331,7 @@ mod platform {
             let Ok(new_brush) = new_rt.CreateSolidColorBrush(&rgb(255, 255, 255), None) else {
                 return false;
             };
+            self.icon_cache.borrow_mut().clear();
             self.rt = new_rt;
             self.brush = new_brush;
             true
@@ -2042,7 +2125,7 @@ mod platform {
                 );
             }
 
-            // Bottom pills: `Invia`, `QR`, `Svuota`
+            // Bottom pills: `Invia`, `Lancia via KVM`, `QR`, `Svuota`
             let send_hov = has_files && args.hover_hit == NotchieHit::ShelfSend;
             let (send_bg, send_border, send_fg) = if has_files {
                 (
@@ -2073,6 +2156,33 @@ mod platform {
                     bg: send_bg,
                     border: send_border,
                     text: send_fg,
+                    radius: 17.0,
+                    alpha,
+                },
+            );
+
+            let kvm_hov = has_files && args.hover_hit == NotchieHit::ShelfKvmFlick;
+            let (kvm_bg, kvm_border, kvm_fg) = if has_files {
+                (
+                    if kvm_hov {
+                        pal.accent_soft_hover
+                    } else {
+                        pal.accent_soft_bg
+                    },
+                    pal.accent_soft_border,
+                    if pal.is_light { pal.accent } else { pal.text_primary },
+                )
+            } else {
+                (pal.pill_bg, pal.pill_border, pal.text_muted)
+            };
+            self.draw_pill_button(
+                RECT_SHELF_KVM_FLICK,
+                if en { "KVM Flick" } else { "Lancia via KVM" },
+                &self.fmt_btn,
+                PillStyle {
+                    bg: kvm_bg,
+                    border: kvm_border,
+                    text: kvm_fg,
                     radius: 17.0,
                     alpha,
                 },
@@ -2204,7 +2314,72 @@ mod platform {
                 );
             }
 
-            // Up to 2 recent notifications
+            // Incoming call banner OR up to 2 recent notifications with real 36x36 WIC PNG app icons
+            if snap.call_ringing {
+                let caller = snap
+                    .caller_label
+                    .as_deref()
+                    .map(|c| sanitize_notchie_text(c, 34))
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or_else(|| {
+                        if en {
+                            "Incoming call".to_owned()
+                        } else {
+                            "Chiamata in arrivo".to_owned()
+                        }
+                    });
+                let line = if en {
+                    format!("📞 Incoming: {caller}")
+                } else {
+                    format!("📞 In arrivo: {caller}")
+                };
+                self.draw_text(
+                    &line,
+                    &self.fmt_title,
+                    NotchieRect::new(24.0, 74.0, 340.0, 24.0),
+                    with_alpha_mul(pal.green, alpha),
+                );
+
+                let ans_hov = args.hover_hit == NotchieHit::PhoneCallAnswer;
+                self.draw_pill_button(
+                    RECT_PHONE_CALL_ANSWER,
+                    if en { "Answer" } else { "Rispondi" },
+                    &self.fmt_btn,
+                    PillStyle {
+                        bg: if ans_hov {
+                            pal.green
+                        } else {
+                            rgba(0x32, 0xD7, 0x4B, if pal.is_light { 0.18 } else { 0.24 })
+                        },
+                        border: pal.green,
+                        text: if ans_hov {
+                            rgb(0x10, 0x11, 0x14)
+                        } else if pal.is_light {
+                            rgb(0x0B, 0x6E, 0x24)
+                        } else {
+                            pal.green
+                        },
+                        radius: 17.0,
+                        alpha,
+                    },
+                );
+
+                let rej_hov = args.hover_hit == NotchieHit::PhoneCallReject;
+                self.draw_pill_button(
+                    RECT_PHONE_CALL_REJECT,
+                    if en { "Decline" } else { "Rifiuta" },
+                    &self.fmt_btn,
+                    PillStyle {
+                        bg: if rej_hov { pal.red_hover } else { pal.red_bg },
+                        border: pal.red_border,
+                        text: pal.red,
+                        radius: 17.0,
+                        alpha,
+                    },
+                );
+                return;
+            }
+
             if snap.recent_notifications.is_empty() {
                 let none_msg = if en {
                     "No recent notifications"
@@ -2230,14 +2405,39 @@ mod platform {
                         format!("{clean_app}: {clean_body}")
                     };
                     let (y, h) = if count == 1 {
-                        (76.0, 22.0)
+                        (75.0, 22.0)
                     } else {
                         (72.0 + (idx as f32) * 16.0, 16.0)
                     };
+                    let mut text_x = 24.0;
+                    let mut text_w = 340.0;
+                    if let (Some(ref dir), Some(pkg)) =
+                        (&snap.icon_cache_dir, snap.recent_notification_pkgs.get(idx))
+                    {
+                        if let Some(bmp) = self.get_or_load_app_icon_bitmap(dir, pkg) {
+                            let icon_sz = if count == 1 { 16.0 } else { 14.0 };
+                            let iy = y + (h - icon_sz) * 0.5;
+                            let dest = D2D_RECT_F {
+                                left: 24.0,
+                                top: iy,
+                                right: 24.0 + icon_sz,
+                                bottom: iy + icon_sz,
+                            };
+                            self.rt.DrawBitmap(
+                                &bmp,
+                                Some(&dest),
+                                alpha,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                            text_x = 24.0 + icon_sz + 5.0;
+                            text_w = 340.0 - (icon_sz + 5.0);
+                        }
+                    }
                     self.draw_text(
                         &line,
                         &self.fmt_sub,
-                        NotchieRect::new(24.0, y, 340.0, h),
+                        NotchieRect::new(text_x, y, text_w, h),
                         with_alpha_mul(pal.text_secondary, alpha),
                     );
                 }
@@ -2927,6 +3127,11 @@ mod platform {
 
         let snapped = sync_anim_timer(hwnd, cell);
         if hide_now {
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                if let Some(ref mut gfx) = st.gfx {
+                    gfx.evict_icon_cache();
+                }
+            }
             let _ = ShowWindow(hwnd, SW_HIDE);
         } else if need_render || snapped {
             render_and_present(hwnd, cell, assert_topmost);
@@ -3098,7 +3303,13 @@ mod platform {
                     }
                     st.anim.set_hovered(inside);
                     let next_hit = if inside {
-                        hit_test_notchie(st.expanded, st.active_tab, dx, dy)
+                        hit_test_notchie_with_call(
+                            st.expanded,
+                            st.active_tab,
+                            st.snapshot.call_ringing,
+                            dx,
+                            dy,
+                        )
                     } else {
                         NotchieHit::None
                     };
@@ -3151,11 +3362,21 @@ mod platform {
                     let Ok(mut st) = cell.try_borrow_mut() else {
                         return LRESULT(0);
                     };
-                    let hit = hit_test_notchie_px(st.expanded, st.active_tab, px_x, px_y, dpi);
+                    let hit = hit_test_notchie_px_with_call(
+                        st.expanded,
+                        st.active_tab,
+                        st.snapshot.call_ringing,
+                        px_x,
+                        px_y,
+                        dpi,
+                    );
                     match hit {
                         NotchieHit::None => (false, None),
                         NotchieHit::ExpandPill => {
                             st.expanded = true;
+                            if st.snapshot.call_ringing {
+                                st.active_tab = NotchieTab::Phone;
+                            }
                             st.hover_hit = NotchieHit::None;
                             st.anim.set_expanded(true);
                             (true, None)
@@ -3196,6 +3417,16 @@ mod platform {
                             let cb = Arc::clone(&st.on_action);
                             (false, act.map(|a| (cb, a)))
                         }
+                        NotchieHit::ShelfKvmFlick => {
+                            let files = st.shelf.files().to_vec();
+                            if files.is_empty() {
+                                (false, None)
+                            } else {
+                                let _ = crate::kvm::queue_kvm_flick_files(files.clone());
+                                let cb = Arc::clone(&st.on_action);
+                                (false, Some((cb, NotchieAction::ShelfKvmFlick(files))))
+                            }
+                        }
                         NotchieHit::ShelfQr => {
                             let act = st.shelf.qr_action();
                             let cb = Arc::clone(&st.on_action);
@@ -3217,6 +3448,14 @@ mod platform {
                         NotchieHit::PhoneTorch => {
                             let cb = Arc::clone(&st.on_action);
                             (false, Some((cb, NotchieAction::PhoneTorchToggle)))
+                        }
+                        NotchieHit::PhoneCallAnswer => {
+                            let cb = Arc::clone(&st.on_action);
+                            (false, Some((cb, NotchieAction::PhoneCallAnswer)))
+                        }
+                        NotchieHit::PhoneCallReject => {
+                            let cb = Arc::clone(&st.on_action);
+                            (false, Some((cb, NotchieAction::PhoneCallReject)))
                         }
                     }
                 };
@@ -3365,6 +3604,7 @@ mod tests {
             RECT_COLLAPSE,
             RECT_CONTENT_WELL,
             RECT_SHELF_SEND,
+            RECT_SHELF_KVM_FLICK,
             RECT_SHELF_QR,
             RECT_SHELF_CLEAR,
         ];
@@ -3382,6 +3622,18 @@ mod tests {
             RECT_PHONE_TORCH,
         ];
         assert_pairwise_disjoint(&phone_all, NOTCHIE_EXPANDED_W, NOTCHIE_EXPANDED_H);
+
+        let phone_ringing_all = [
+            RECT_TAB_MUSIC,
+            RECT_TAB_SHELF,
+            RECT_TAB_PHONE,
+            RECT_OPEN_DASHBOARD,
+            RECT_COLLAPSE,
+            RECT_CONTENT_WELL,
+            RECT_PHONE_CALL_ANSWER,
+            RECT_PHONE_CALL_REJECT,
+        ];
+        assert_pairwise_disjoint(&phone_ringing_all, NOTCHIE_EXPANDED_W, NOTCHIE_EXPANDED_H);
     }
 
     #[test]

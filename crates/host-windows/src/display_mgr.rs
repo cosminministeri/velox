@@ -60,6 +60,27 @@ const VIRTUAL_DISPLAY_DRIVER_MARKERS: &[&str] = &[
     "virtualdisplay",
 ];
 
+/// Device interface GUID for `Parsec Virtual Display Adapter` (`{00b41627-04c4-429e-a26e-0265cf50c8fa}`).
+pub const VDD_ADAPTER_GUID_U128: u128 = 0x00b41627_04c4_429e_a26e_0265cf50c8fa;
+
+/// `Parsec Virtual Display Adapter` kernel IOCTL to plug in a new virtual monitor (`0x0022_E004`).
+/// Input: 32-byte zeroed buffer; Output: 4-byte `u32` `vdd_index`.
+pub const VDD_IOCTL_ADD: u32 = 0x0022_E004;
+
+/// `Parsec Virtual Display Adapter` kernel IOCTL to unplug a virtual monitor (`0x0022_A008`).
+/// Input: 16-bit big-endian `(vdd_index as u16).to_be_bytes()`.
+pub const VDD_IOCTL_REMOVE: u32 = 0x0022_A008;
+
+/// `Parsec Virtual Display Adapter` watchdog/keepalive update IOCTL (`0x0022_A00C`).
+/// Must be pinged periodically (~80ms); if the host process crashes, the kernel driver auto-unplugs
+/// the virtual monitor within ~1 second.
+pub const VDD_IOCTL_UPDATE: u32 = 0x0022_A00C;
+
+/// Encodes the 16-bit big-endian payload expected by [`VDD_IOCTL_REMOVE`].
+pub const fn encode_vdd_remove_payload(vdd_index: u32) -> [u8; 2] {
+    (vdd_index as u16).to_be_bytes()
+}
+
 /// Returns `true` when a Windows display adapter/monitor string or hardware ID belongs to a known
 /// Virtual Display Driver (IddSampleDriver, MttVDD, Parsec Virtual Display, Indirect Display, etc.).
 pub fn is_virtual_display_driver_name(device_string: &str, device_id: &str) -> bool {
@@ -299,10 +320,22 @@ mod platform {
         false
     }
 
-    /// Scans Windows display devices (including inactive/indirect adapters) to detect whether a
-    /// Virtual Display Driver (`IddSampleDriver`, `MttVDD`, `Parsec Virtual Display`,
-    /// `Virtual Display Driver`, `Indirect Display`) is installed on this host.
+    /// Scans Windows display devices and the `Parsec Virtual Display Adapter` kernel device
+    /// interface (`VDD_ADAPTER_GUID`) to detect whether a Virtual Display Driver is installed.
     pub fn has_virtual_display_driver() -> bool {
+        if probe_parsec_vdd_adapter_interface() {
+            return true;
+        }
+        scan_enumerated_virtual_display_devices()
+    }
+
+    /// Returns `true` if `Parsec Virtual Display Adapter` (`VDD_ADAPTER_GUID`) can be opened via
+    /// SetupAPI OR if an existing virtual display driver is already enumerated.
+    pub fn is_virtual_display_adapter_installed() -> bool {
+        has_virtual_display_driver()
+    }
+
+    fn scan_enumerated_virtual_display_devices() -> bool {
         for dev_idx in 0..64u32 {
             let mut dd = DISPLAY_DEVICEW {
                 cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
@@ -835,6 +868,558 @@ mod platform {
             self.restore();
         }
     }
+
+    /// Applies the closest supported `>= 60 Hz` display mode matching `(req_width, req_height)`
+    /// and `preferred_fps` on `display_index` without registering an auto-restore guard (ideal for
+    /// freshly attached virtual displays managed by [`VirtualDisplaySession`]).
+    pub fn try_match_display_resolution_with_fps(
+        display_index: u8,
+        req_width: u16,
+        req_height: u16,
+        preferred_fps: u32,
+    ) -> Result<(u16, u16), String> {
+        let mut guard = DisplayResolutionGuard::apply_resolution_with_fps(
+            display_index,
+            req_width,
+            req_height,
+            preferred_fps,
+        )?;
+        let dims = guard.applied_dimensions();
+        // Disarm restore so dropping `guard` keeps the newly selected mode active on the display.
+        guard.needs_restore = false;
+        Ok(dims)
+    }
+
+    // -------------------------------------------------------------------------
+    // Automatic Extended Virtual Display (`Parsec Virtual Display Adapter` IOCTL)
+    // -------------------------------------------------------------------------
+
+    pub const VDD_ADAPTER_GUID: windows::core::GUID =
+        windows::core::GUID::from_u128(super::VDD_ADAPTER_GUID_U128);
+
+    const VDD_IOCTL_TIMEOUT_MS: u32 = 2_000;
+    const VDD_PING_INTERVAL_MS: u32 = 80;
+    const VDD_ATTACH_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_500);
+    const VDD_ATTACH_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(75);
+
+    struct VddDevInfoGuard(windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO);
+
+    impl Drop for VddDevInfoGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = windows::Win32::Devices::DeviceAndDriverInstallation::SetupDiDestroyDeviceInfoList(
+                        self.0,
+                    );
+                }
+            }
+        }
+    }
+
+    struct VddKernelHandle(windows::Win32::Foundation::HANDLE);
+
+    // SAFETY: Win32 kernel device and event handles opened with `FILE_FLAG_OVERLAPPED` are safe to
+    // share across threads when each overlapped I/O operation owns a distinct `OVERLAPPED` + event.
+    unsafe impl Send for VddKernelHandle {}
+    unsafe impl Sync for VddKernelHandle {}
+
+    impl VddKernelHandle {
+        fn new(h: windows::Win32::Foundation::HANDLE) -> Result<Self, String> {
+            if h.is_invalid() || h.0.is_null() {
+                Err("invalid VDD kernel handle".to_owned())
+            } else {
+                Ok(Self(h))
+            }
+        }
+
+        fn raw(&self) -> windows::Win32::Foundation::HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for VddKernelHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && !self.0.0.is_null() {
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn create_vdd_event() -> Result<VddKernelHandle, String> {
+        let h = unsafe {
+            windows::Win32::System::Threading::CreateEventW(None, true, false, PCWSTR::null())
+        }
+        .map_err(|e| format!("CreateEventW(VDD) failed: {e}"))?;
+        VddKernelHandle::new(h)
+    }
+
+    fn find_parsec_vdd_device_path() -> Result<Vec<u16>, String> {
+        use windows::Win32::Devices::DeviceAndDriverInstallation::{
+            SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+            DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
+            SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+        };
+        use windows::Win32::Foundation::HWND;
+
+        let dev_info = unsafe {
+            SetupDiGetClassDevsW(
+                Some(&VDD_ADAPTER_GUID),
+                PCWSTR::null(),
+                HWND::default(),
+                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+            )
+        }
+        .map_err(|e| format!("SetupDiGetClassDevsW(VDD) failed: {e}"))?;
+        let _guard = VddDevInfoGuard(dev_info);
+
+        let mut if_data = SP_DEVICE_INTERFACE_DATA {
+            cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            SetupDiEnumDeviceInterfaces(dev_info, None, &VDD_ADAPTER_GUID, 0, &mut if_data)
+        }
+        .map_err(|e| format!("Parsec Virtual Display Adapter interface not present: {e}"))?;
+
+        let mut required_bytes = 0u32;
+        let _ = unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &if_data,
+                None,
+                0,
+                Some(&mut required_bytes),
+                None,
+            )
+        };
+        let min_bytes = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+        if required_bytes < min_bytes || required_bytes > 8_192 {
+            return Err(format!(
+                "unexpected VDD SetupDiGetDeviceInterfaceDetailW size {required_bytes}"
+            ));
+        }
+
+        let word_len = (required_bytes as usize).div_ceil(8);
+        let mut backing = vec![0u64; word_len];
+        let detail_ptr = backing.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+        unsafe {
+            (*detail_ptr).cbSize = min_bytes;
+            SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &if_data,
+                Some(detail_ptr),
+                required_bytes,
+                None,
+                None,
+            )
+            .map_err(|e| format!("SetupDiGetDeviceInterfaceDetailW(VDD) failed: {e}"))?;
+
+            let path_start = std::ptr::addr_of!((*detail_ptr).DevicePath).cast::<u16>();
+            let path_offset = (path_start as usize).saturating_sub(detail_ptr as usize);
+            let max_u16 = (required_bytes as usize).saturating_sub(path_offset) / 2;
+            if max_u16 == 0 {
+                return Err("empty VDD device interface path".to_owned());
+            }
+            let raw_slice = std::slice::from_raw_parts(path_start, max_u16);
+            let nul_pos = raw_slice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(raw_slice.len());
+            if nul_pos == 0 {
+                return Err("blank VDD device interface path".to_owned());
+            }
+            let mut out = Vec::with_capacity(nul_pos + 1);
+            out.extend_from_slice(&raw_slice[..nul_pos]);
+            out.push(0);
+            Ok(out)
+        }
+    }
+
+    fn open_parsec_vdd_handle() -> Result<std::sync::Arc<VddKernelHandle>, String> {
+        use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+
+        let path_w = find_parsec_vdd_device_path()?;
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR::from_raw(path_w.as_ptr()),
+                (GENERIC_READ | GENERIC_WRITE).0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                None,
+            )
+        }
+        .map_err(|e| format!("CreateFileW(Parsec VDD) failed: {e}"))?;
+        Ok(std::sync::Arc::new(VddKernelHandle::new(handle)?))
+    }
+
+    fn probe_parsec_vdd_adapter_interface() -> bool {
+        open_parsec_vdd_handle().is_ok()
+    }
+
+    /// Bounded overlapped `DeviceIoControl` using `GetOverlappedResultEx` with mandatory
+    /// `CancelIoEx` + blocking `GetOverlappedResult(..., true)` drain on timeout/error so the
+    /// kernel NEVER writes into a popped stack `OVERLAPPED` or output buffer!
+    fn vdd_ioctl_overlapped(
+        device: windows::Win32::Foundation::HANDLE,
+        event: windows::Win32::Foundation::HANDLE,
+        ioctl_code: u32,
+        in_buf: Option<&[u8]>,
+        out_buf: Option<&mut [u8]>,
+        timeout_ms: u32,
+    ) -> Result<u32, String> {
+        use std::ffi::c_void;
+        use windows::Win32::Foundation::ERROR_IO_PENDING;
+        use windows::Win32::System::IO::{
+            CancelIoEx, DeviceIoControl, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
+        };
+        use windows::Win32::System::Threading::ResetEvent;
+
+        unsafe {
+            ResetEvent(event).map_err(|e| format!("ResetEvent(VDD) failed: {e}"))?;
+        }
+        let mut overlapped = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+        let (in_ptr, in_len) = match in_buf {
+            Some(b) => (Some(b.as_ptr().cast::<c_void>()), b.len() as u32),
+            None => (None, 0),
+        };
+        let (out_ptr, out_len) = match out_buf {
+            Some(b) => (Some(b.as_mut_ptr().cast::<c_void>()), b.len() as u32),
+            None => (None, 0),
+        };
+
+        let mut transferred = 0u32;
+        let res = unsafe {
+            DeviceIoControl(
+                device,
+                ioctl_code,
+                in_ptr,
+                in_len,
+                out_ptr,
+                out_len,
+                None,
+                Some(&mut overlapped),
+            )
+        };
+
+        match res {
+            Ok(()) => {
+                unsafe {
+                    GetOverlappedResult(device, &overlapped, &mut transferred, false)
+                        .map_err(|e| format!("VDD IOCTL 0x{ioctl_code:08x} failed: {e}"))?;
+                }
+                Ok(transferred)
+            }
+            Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+                let wait_res = unsafe {
+                    GetOverlappedResultEx(device, &overlapped, &mut transferred, timeout_ms, false)
+                };
+                if let Err(wait_err) = wait_res {
+                    // Cancel pending IRP and block until kernel completes cancellation BEFORE
+                    // stack `overlapped` / `out_buf` leave scope!
+                    unsafe {
+                        let _ = CancelIoEx(device, Some(&overlapped));
+                        let _ = GetOverlappedResult(device, &overlapped, &mut transferred, true);
+                    }
+                    return Err(format!(
+                        "VDD IOCTL 0x{ioctl_code:08x} timed out or failed ({wait_err})"
+                    ));
+                }
+                Ok(transferred)
+            }
+            Err(err) => Err(format!("VDD IOCTL 0x{ioctl_code:08x} failed: {err}")),
+        }
+    }
+
+    fn has_unattached_gdi_display(known_attached_upper: &[String]) -> bool {
+        for dev_idx in 0..64u32 {
+            let mut dd = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), dev_idx, &mut dd, 0) }.as_bool() {
+                break;
+            }
+            let name_upper = utf16_z_to_string(&dd.DeviceName).to_ascii_uppercase();
+            if name_upper.is_empty() || known_attached_upper.contains(&name_upper) {
+                continue;
+            }
+            if (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0
+                && is_virtual_display_driver_name(
+                    &utf16_z_to_string(&dd.DeviceString),
+                    &utf16_z_to_string(&dd.DeviceID),
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// RAII handle managing an on-demand extended virtual display backed by
+    /// `Parsec Virtual Display Adapter` (`VDD_ADAPTER_GUID`).
+    ///
+    /// - Pings `VDD_IOCTL_UPDATE` every `80ms` on a lightweight `velox-vdd-ping` wait thread
+    ///   (`0%` CPU; if the process crashes, the kernel driver auto-unplugs the virtual monitor
+    ///   within ~1 second).
+    /// - Cleanly unplugs the virtual monitor via `VDD_IOCTL_REMOVE` + `VDD_IOCTL_UPDATE` on `Drop`.
+    pub struct VirtualDisplaySession {
+        vdd_handle: std::sync::Arc<VddKernelHandle>,
+        vdd_index: u32,
+        display_index: u8,
+        stop_event: std::sync::Arc<VddKernelHandle>,
+        keepalive_thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl VirtualDisplaySession {
+        /// Plugs in a new extended virtual monitor via `Parsec Virtual Display Adapter`, ensures
+        /// Windows extends the desktop onto it (`SDC_TOPOLOGY_EXTEND | SDC_APPLY`), and matches
+        /// `(target_w, target_h, target_fps)`.
+        pub fn create_extended(
+            target_w: u16,
+            target_h: u16,
+            target_fps: u16,
+        ) -> Result<Self, String> {
+            use std::sync::Arc;
+            use std::time::Instant;
+            use windows::Win32::Devices::Display::{
+                SetDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_EXTEND,
+            };
+            use windows::Win32::Foundation::WAIT_TIMEOUT;
+            use windows::Win32::System::Threading::WaitForSingleObject;
+
+            // 1. Snapshot display device names BEFORE adding the virtual monitor.
+            let before_names: Vec<String> = enumerate_displays_internal()
+                .into_iter()
+                .map(|d| utf16_z_to_string(&d.device_name).to_ascii_uppercase())
+                .collect();
+
+            // 2. Open `VDD_ADAPTER_GUID` handle (`FILE_FLAG_OVERLAPPED`), send `VDD_IOCTL_ADD`
+            //    (32-byte zeroed input -> 4-byte `u32` `vdd_index`), then `VDD_IOCTL_UPDATE`.
+            let vdd_handle = open_parsec_vdd_handle()?;
+            let ctrl_event = create_vdd_event()?;
+            let add_in = [0u8; 32];
+            let mut add_out = [0u8; 4];
+            let bytes = vdd_ioctl_overlapped(
+                vdd_handle.raw(),
+                ctrl_event.raw(),
+                super::VDD_IOCTL_ADD,
+                Some(&add_in),
+                Some(&mut add_out),
+                VDD_IOCTL_TIMEOUT_MS,
+            )?;
+            if bytes < 4 {
+                return Err(format!(
+                    "VDD_IOCTL_ADD returned {bytes} bytes (expected 4-byte vdd_index)"
+                ));
+            }
+            let vdd_index = u32::from_ne_bytes(add_out);
+            let _ = vdd_ioctl_overlapped(
+                vdd_handle.raw(),
+                ctrl_event.raw(),
+                super::VDD_IOCTL_UPDATE,
+                None,
+                None,
+                VDD_IOCTL_TIMEOUT_MS,
+            );
+
+            // 3. Spawn background keepalive thread (`velox-vdd-ping`) BEFORE waiting for desktop
+            //    attachment, and wrap in `VirtualDisplaySession` immediately so any error below
+            //    automatically triggers `Drop` (`VDD_IOCTL_REMOVE`) without leaking a monitor!
+            let stop_event = Arc::new(create_vdd_event()?);
+            let ping_handle = Arc::clone(&vdd_handle);
+            let ping_stop = Arc::clone(&stop_event);
+            let keepalive_thread = std::thread::Builder::new()
+                .name("velox-vdd-ping".to_owned())
+                .spawn(move || {
+                    let Ok(ping_ev) = create_vdd_event() else {
+                        return;
+                    };
+                    loop {
+                        let wait =
+                            unsafe { WaitForSingleObject(ping_stop.raw(), VDD_PING_INTERVAL_MS) };
+                        if wait != WAIT_TIMEOUT {
+                            break;
+                        }
+                        let _ = vdd_ioctl_overlapped(
+                            ping_handle.raw(),
+                            ping_ev.raw(),
+                            super::VDD_IOCTL_UPDATE,
+                            None,
+                            None,
+                            500,
+                        );
+                    }
+                })
+                .map_err(|e| format!("failed to spawn velox-vdd-ping thread: {e}"))?;
+
+            let mut session = Self {
+                vdd_handle,
+                vdd_index,
+                display_index: 0,
+                stop_event,
+                keepalive_thread: Some(keepalive_thread),
+            };
+
+            // 4. Poll up to `1500ms` (every `75ms`) for the newly attached display to appear;
+            //    apply `SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY)` if Windows
+            //    leaves the new output unattached.
+            let deadline = Instant::now() + VDD_ATTACH_WAIT_BUDGET;
+            let mut extend_applied = false;
+            let mut poll_num = 0u32;
+            let mut attached: Option<(u8, String)> = None;
+
+            loop {
+                let current = enumerate_displays_internal();
+                if let Some(found) = current
+                    .iter()
+                    .find(|d| {
+                        let name = utf16_z_to_string(&d.device_name).to_ascii_uppercase();
+                        !before_names.contains(&name) && d.is_virtual
+                    })
+                    .or_else(|| {
+                        current.iter().find(|d| {
+                            let name = utf16_z_to_string(&d.device_name).to_ascii_uppercase();
+                            !before_names.contains(&name)
+                        })
+                    })
+                {
+                    attached = Some((
+                        found.index,
+                        utf16_z_to_string(&found.device_name).to_ascii_uppercase(),
+                    ));
+                    break;
+                }
+
+                if !extend_applied
+                    && (poll_num >= 2 || has_unattached_gdi_display(&before_names))
+                {
+                    extend_applied = true;
+                    let sdc_rc = unsafe {
+                        SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY)
+                    };
+                    tracing::debug!(
+                        vdd_index,
+                        sdc_rc,
+                        "requested SDC_TOPOLOGY_EXTEND | SDC_APPLY for newly plugged virtual display"
+                    );
+                }
+
+                if Instant::now() >= deadline {
+                    break;
+                }
+                poll_num = poll_num.saturating_add(1);
+                std::thread::sleep(VDD_ATTACH_POLL_STEP);
+            }
+
+            let Some((mut new_idx, new_dev_name)) = attached else {
+                // `session` drops here -> sends `VDD_IOCTL_REMOVE` automatically!
+                return Err(
+                    "virtual display added in kernel but did not attach to Windows desktop within 1500ms"
+                        .to_owned(),
+                );
+            };
+
+            if target_w >= super::MIN_VALID_RES_W && target_h >= super::MIN_VALID_RES_H {
+                match try_match_display_resolution_with_fps(
+                    new_idx,
+                    target_w,
+                    target_h,
+                    u32::from(target_fps),
+                ) {
+                    Ok((aw, ah)) => {
+                        tracing::info!(
+                            vdd_index,
+                            display_index = new_idx,
+                            width = aw,
+                            height = ah,
+                            target_fps,
+                            "configured extended virtual display resolution"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            vdd_index,
+                            display_index = new_idx,
+                            error = %err,
+                            "virtual display using default driver mode"
+                        );
+                    }
+                }
+                // Re-confirm `display_index` by `new_dev_name` in case mode apply re-ordered outputs.
+                if let Some(confirmed) = enumerate_displays_internal()
+                    .into_iter()
+                    .find(|d| utf16_z_to_string(&d.device_name).eq_ignore_ascii_case(&new_dev_name))
+                {
+                    new_idx = confirmed.index;
+                }
+            }
+
+            session.display_index = new_idx;
+            tracing::info!(
+                vdd_index,
+                display_index = new_idx,
+                device = %new_dev_name,
+                "Parsec Virtual Display session active in extended desktop mode"
+            );
+            Ok(session)
+        }
+
+        /// Index of the extended virtual monitor inside [`enumerate_displays`].
+        pub const fn display_index(&self) -> u8 {
+            self.display_index
+        }
+
+        /// Kernel adapter slot index returned by `VDD_IOCTL_ADD`.
+        pub const fn vdd_index(&self) -> u32 {
+            self.vdd_index
+        }
+    }
+
+    impl Drop for VirtualDisplaySession {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetEvent(self.stop_event.raw());
+            }
+            if let Some(jh) = self.keepalive_thread.take() {
+                let _ = jh.join();
+            }
+            if let Ok(rm_event) = create_vdd_event() {
+                let payload = super::encode_vdd_remove_payload(self.vdd_index);
+                let _ = vdd_ioctl_overlapped(
+                    self.vdd_handle.raw(),
+                    rm_event.raw(),
+                    super::VDD_IOCTL_REMOVE,
+                    Some(&payload),
+                    None,
+                    1_000,
+                );
+                let _ = vdd_ioctl_overlapped(
+                    self.vdd_handle.raw(),
+                    rm_event.raw(),
+                    super::VDD_IOCTL_UPDATE,
+                    None,
+                    None,
+                    1_000,
+                );
+            }
+            tracing::info!(
+                vdd_index = self.vdd_index,
+                display_index = self.display_index,
+                "unplugged virtual display session cleanly"
+            );
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -853,6 +1438,42 @@ mod platform {
 
     pub fn has_virtual_display_driver() -> bool {
         false
+    }
+
+    pub fn is_virtual_display_adapter_installed() -> bool {
+        false
+    }
+
+    pub fn try_match_display_resolution_with_fps(
+        _display_index: u8,
+        _req_width: u16,
+        _req_height: u16,
+        _preferred_fps: u32,
+    ) -> Result<(u16, u16), String> {
+        Err("display resolution switching is only supported on Windows".to_owned())
+    }
+
+    pub struct VirtualDisplaySession {
+        display_index: u8,
+        vdd_index: u32,
+    }
+
+    impl VirtualDisplaySession {
+        pub fn create_extended(
+            _target_w: u16,
+            _target_h: u16,
+            _target_fps: u16,
+        ) -> Result<Self, String> {
+            Err("VirtualDisplaySession is only supported on Windows".to_owned())
+        }
+
+        pub const fn display_index(&self) -> u8 {
+            self.display_index
+        }
+
+        pub const fn vdd_index(&self) -> u32 {
+            self.vdd_index
+        }
     }
 
     pub fn display_rect_for_index(_display_index: u8) -> Option<DisplayRect> {
@@ -915,7 +1536,8 @@ mod platform {
 
 pub use platform::{
     display_rect_for_index, enumerate_displays, enumerate_displays_detailed,
-    has_virtual_display_driver, DisplayResolutionGuard,
+    has_virtual_display_driver, is_virtual_display_adapter_installed,
+    try_match_display_resolution_with_fps, DisplayResolutionGuard, VirtualDisplaySession,
 };
 #[cfg(windows)]
 pub(crate) use platform::resolve_dxgi_output;
@@ -1115,5 +1737,29 @@ mod tests {
         let detailed = enumerate_displays_detailed();
         assert_eq!(detailed.len(), displays.len());
         let _has_vdd = has_virtual_display_driver();
+        let _adapter_installed = is_virtual_display_adapter_installed();
+    }
+
+    #[test]
+    fn parsec_vdd_ioctl_constants_and_remove_big_endian_payload_match_spec() {
+        assert_eq!(
+            VDD_ADAPTER_GUID_U128,
+            0x00b41627_04c4_429e_a26e_0265cf50c8fa
+        );
+        assert_eq!(VDD_IOCTL_ADD, 0x0022_E004);
+        assert_eq!(VDD_IOCTL_REMOVE, 0x0022_A008);
+        assert_eq!(VDD_IOCTL_UPDATE, 0x0022_A00C);
+
+        assert_eq!(encode_vdd_remove_payload(0), [0x00, 0x00]);
+        assert_eq!(encode_vdd_remove_payload(1), [0x00, 0x01]);
+        assert_eq!(encode_vdd_remove_payload(3), [0x00, 0x03]);
+        assert_eq!(encode_vdd_remove_payload(0x0102), [0x01, 0x02]);
+        assert_eq!(encode_vdd_remove_payload(0xFFFF), [0xFF, 0xFF]);
+
+        #[cfg(windows)]
+        assert_eq!(
+            platform::VDD_ADAPTER_GUID,
+            windows::core::GUID::from_u128(0x00b41627_04c4_429e_a26e_0265cf50c8fa)
+        );
     }
 }

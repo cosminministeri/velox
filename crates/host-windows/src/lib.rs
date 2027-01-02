@@ -9,10 +9,13 @@ pub mod file_sync_host;
 #[allow(dead_code)]
 mod i18n;
 pub mod input;
+pub mod ios_ancs;
 pub mod kvm;
 pub mod laser_overlay;
 pub mod media_control;
 pub mod notchie;
+#[cfg(windows)]
+mod phone_hub;
 pub mod privacy;
 mod probe;
 pub mod service;
@@ -22,6 +25,7 @@ mod tray;
 #[cfg(windows)]
 mod ui_d2d;
 pub mod updater;
+pub mod webcam_window;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -54,24 +58,27 @@ use velox_core::nat::{
 };
 use velox_core::packetizer::{packetize_frame, FrameReassembler, PacketizerError};
 use velox_core::protocol::{
-    validate_safe_http_url, AetherCallState, AetherDeviceTelemetry, AetherDropKind,
-    AetherDropMessage, AetherFileTransferAction, AetherFileTransferControl, AetherKvmAction,
-    AetherKvmControl, AetherKvmEdge, AetherMediaControl, AetherNotificationAction,
-    AetherNotificationBridge, AetherPhoneAction, AetherPhoneControl, AetherPhoneDataPayload,
-    AetherRezumeHandoff, AetherRezumeKind, ChromaMode, ClipboardPayload, CodecId,
-    DeviceCapabilities, DisplayInfo, InputEvent, MediaKind, MouseButton, PairingPayload,
+    validate_safe_http_url, AetherCallState, AetherCompanionPacket, AetherCompanionPayload,
+    AetherDeviceTelemetry, AetherDriveEntry, AetherDropKind, AetherDropMessage,
+    AetherFileTransferAction, AetherFileTransferControl, AetherKvmAction, AetherKvmControl,
+    AetherKvmEdge, AetherMediaControl, AetherNotificationAction, AetherNotificationBridge,
+    AetherPhoneAction, AetherPhoneControl, AetherPhoneData, AetherPhoneDataPayload,
+    AetherRemoteInputMode, AetherRezumeHandoff, AetherRezumeKind, ChromaMode, ClipboardPayload,
+    CodecId, DeviceCapabilities, DisplayInfo, InputEvent, MediaKind, MouseButton, PairingPayload,
     PlatformKind, RemoteMediaAction, RemotePowerAction, ResolutionRequestMode,
-    AETHER_CONTROL_SCHEMA_VERSION, MAX_AETHER_APP_NAME_BYTES, MAX_AETHER_DROP_TEXT_BYTES,
-    MAX_AETHER_ID_BYTES, MAX_AETHER_KVM_MONITORS, MAX_AETHER_NOTIFICATION_BODY_BYTES,
-    MAX_AETHER_PACKAGE_NAME_BYTES, MAX_AETHER_PHOTO_FULL_TOTAL_BYTES,
-    MAX_AETHER_REPLY_TEXT_BYTES, MAX_AETHER_REZUME_PAYLOAD_BYTES, MAX_AETHER_ROOT_NAME_BYTES,
+    AETHER_COMPANION_V3_SCHEMA_VERSION, AETHER_CONTROL_SCHEMA_VERSION, MAX_AETHER_APP_NAME_BYTES,
+    MAX_AETHER_CONTACTS_LIMIT,
+    MAX_AETHER_DROP_TEXT_BYTES, MAX_AETHER_ID_BYTES, MAX_AETHER_KVM_MONITORS,
+    MAX_AETHER_NOTIFICATION_BODY_BYTES, MAX_AETHER_PACKAGE_NAME_BYTES,
+    MAX_AETHER_PHOTO_FULL_TOTAL_BYTES, MAX_AETHER_PHOTO_LIST_ITEMS, MAX_AETHER_REPLY_TEXT_BYTES,
+    MAX_AETHER_REZUME_PAYLOAD_BYTES, MAX_AETHER_ROOT_NAME_BYTES, MAX_AETHER_SMS_THREADS,
     MAX_AETHER_TITLE_BYTES, MAX_DISPLAYS,
 };
 use velox_core::web_portal::{
     WebPortalHostBridge, WebPortalHostStatus, MAX_WEB_PORTAL_UPLOAD_BYTES,
 };
 use velox_core::security::{encode_pairing_uri, sha256_hex, HostIdentity};
-use velox_core::settings::{ResolutionMode, VeloxSettings, SETTINGS_FILENAME};
+use velox_core::settings::{ResolutionMode, ShareDisplayMode, VeloxSettings, SETTINGS_FILENAME};
 use velox_core::transport::{
     normalize_persistent_access_key, resolve_canonical_relay_token, AccessLevel,
     ConnectedClientInfo, FriendRequestDecision, HostAuthDecision, HostAuthHook, HostEvent,
@@ -2573,6 +2580,207 @@ async fn kick_matching_connected_clients(
         }
     }
     kicked
+}
+
+const fn make_companion_v3(payload: AetherCompanionPayload) -> AetherCompanionPacket {
+    AetherCompanionPacket {
+        schema_version: AETHER_COMPANION_V3_SCHEMA_VERSION,
+        payload,
+    }
+}
+
+fn constant_time_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= std::hint::black_box(a[i] ^ b[i]);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn generate_csprng_16() -> Result<[u8; 16], String> {
+    let mut out = [0u8; 16];
+    #[cfg(windows)]
+    {
+        use windows::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        // SAFETY: `out` is a valid 16-byte mutable stack buffer; system-preferred CSPRNG requires no handle.
+        let status = unsafe {
+            BCryptGenRandom(
+                BCRYPT_ALG_HANDLE::default(),
+                &mut out,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status.is_err() {
+            return Err(format!("BCryptGenRandom failed: {status:?}"));
+        }
+        Ok(out)
+    }
+    #[cfg(not(windows))]
+    {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos());
+        let mut hasher = Sha256::new();
+        hasher.update(nanos.to_le_bytes());
+        hasher.update(std::process::id().to_le_bytes());
+        let digest = hasher.finalize();
+        out.copy_from_slice(&digest[..16]);
+        Ok(out)
+    }
+}
+
+/// Resolves the active user's `Velox Drive` directory via [`file_sync_host::resolve_velox_drive_dir`]
+/// under active console user impersonation with full anti-reparse verification and returns
+/// `(drive_root, scanned_manifest)`.
+fn resolve_and_scan_user_velox_drive() -> Result<(PathBuf, Vec<AetherDriveEntry>), String> {
+    let drive_dir = file_sync_host::resolve_velox_drive_dir()
+        .ok_or_else(|| "Velox Drive directory unavailable".to_owned())?;
+    let _imp = service::impersonate_active_console_user()
+        .map_err(|e| format!("VeloxDrive user impersonation failed: {e}"))?;
+    if let Some(parent) = drive_dir.parent() {
+        ensure_no_reparse_in_path_chain(parent)
+            .map_err(|e| format!("unsafe Velox Drive parent directory: {e}"))?;
+    }
+    let entries = velox_core::velox_drive::scan_drive_directory(&drive_dir)?;
+    ensure_no_reparse_in_path_chain(&drive_dir)
+        .map_err(|e| format!("unsafe Velox Drive directory: {e}"))?;
+    Ok((drive_dir, entries))
+}
+
+/// Validates and streams a single requested `VeloxDrive` file (`rel_path`) to `client_id`
+/// over `open_file_transfer_stream_to(client_id)` under active-user impersonation, preserving
+/// full nested subfolder `rel_path` inside a collision-free `VeloxDriveSync-{tid}` bundle.
+async fn push_velox_drive_file_to_client(
+    server: Arc<QuicHostServer>,
+    client_id: u64,
+    rel_path: String,
+    shutdown: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let clean_rel = velox_core::velox_drive::validate_drive_rel_path(&rel_path)?;
+    let tid = generate_transfer_id();
+    let clean_for_scan = clean_rel.clone();
+
+    let bundle = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let drive_root = file_sync_host::resolve_velox_drive_dir()
+            .ok_or_else(|| "Velox Drive directory unavailable".to_owned())?;
+        let _imp = service::impersonate_active_console_user()
+            .map_err(|e| format!("VeloxDrive pull impersonation failed: {e}"))?;
+        ensure_no_reparse_in_path_chain(&drive_root)
+            .map_err(|e| format!("unsafe Velox Drive root: {e}"))?;
+        let mut target_path = drive_root;
+        for seg in clean_for_scan.split('/') {
+            target_path.push(seg);
+            velox_core::file_sync::ensure_no_reparse_or_symlink(&target_path)
+                .map_err(|e| format!("unsafe Velox Drive segment: {e}"))?;
+        }
+        ensure_no_reparse_in_path_chain(&target_path)
+            .map_err(|e| format!("unsafe Velox Drive file path: {e}"))?;
+        if is_forbidden_sensitive_transfer_path(&target_path)
+            || file_sync_host::is_forbidden_nested_browse_or_pull_path(&target_path)
+        {
+            return Err("requested Velox Drive file path is forbidden".to_owned());
+        }
+        let meta = std::fs::symlink_metadata(&target_path)
+            .map_err(|e| format!("requested Velox Drive file does not exist: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("requested Velox Drive entry is not a regular file".to_owned());
+        }
+        let size = meta.len();
+        Ok(velox_core::file_sync::ScannedBundle {
+            root_name: format!("VeloxDriveSync-{tid}"),
+            is_project: true,
+            files: vec![velox_core::file_sync::ScannedFile {
+                abs_path: target_path,
+                rel_path: clean_for_scan,
+                size,
+            }],
+            total_bytes: size,
+            excluded_dirs_count: 0,
+        })
+    })
+    .await
+    .map_err(|e| format!("Velox Drive scan join error: {e}"))??;
+
+    if bundle.files.is_empty() {
+        return Err("Velox Drive bundle empty".to_owned());
+    }
+
+    let (send, recv) = server
+        .open_file_transfer_stream_to(client_id)
+        .await
+        .map_err(|e| format!("open_file_transfer_stream_to failed: {e}"))?;
+    let scope: Arc<dyn FsSecurityScope> = Arc::new(HostFilePushFsScope);
+    match send_push_stream_with_scope(
+        send,
+        recv,
+        tid,
+        &bundle,
+        false,
+        false,
+        Some(Arc::clone(&shutdown)),
+        None,
+        Some(Arc::clone(&scope)),
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(FileSyncError::ResumeHandshakeUnsupported) => {
+            let (send2, recv2) = server
+                .open_file_transfer_stream_to(client_id)
+                .await
+                .map_err(|e| format!("fallback open_file_transfer_stream_to failed: {e}"))?;
+            send_push_stream_legacy(
+                send2,
+                recv2,
+                tid,
+                &bundle,
+                false,
+                false,
+                Some(shutdown),
+                None,
+                Some(scope),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("legacy Velox Drive push failed: {e}"))
+        }
+        Err(err) => Err(format!("Velox Drive push failed: {err}")),
+    }
+}
+
+async fn send_pc_notification_to_connected_phones(
+    server: &QuicHostServer,
+    notif_id: String,
+    title: String,
+    body: String,
+) {
+    let clients = server.connected_clients_info().await;
+    let clean_title = sanitize_aether_single_line(&title, MAX_AETHER_TITLE_BYTES);
+    let clean_body = sanitize_aether_single_line(&body, MAX_AETHER_NOTIFICATION_BODY_BYTES);
+    if clean_title.is_empty() && clean_body.is_empty() {
+        return;
+    }
+    let pkt = make_companion_v3(AetherCompanionPayload::PcNotification {
+        id: sanitize_aether_single_line(&notif_id, MAX_AETHER_ID_BYTES),
+        app_name: "Velox PC".to_owned(),
+        title: if clean_title.is_empty() {
+            "Velox".to_owned()
+        } else {
+            clean_title
+        },
+        body: clean_body,
+        timestamp_unix: current_unix_ms_u64() / 1000,
+    });
+    if pkt.validate().is_err() {
+        return;
+    }
+    for c in clients {
+        if c.platform == PlatformKind::Android && c.access_level == AccessLevel::FullControl {
+            let _ = server.send_companion_v3_to(c.client_id, pkt.clone()).await;
+        }
+    }
 }
 
 /// Classifies a peer's origin respecting the `is_relayed` trust boundary.
@@ -8447,8 +8655,14 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         );
 
         let server_for_disconnect = Arc::clone(&server);
+        let manual_kick_tracker: Arc<Mutex<(Option<Instant>, std::collections::HashSet<u64>)>> =
+            Arc::new(Mutex::new((None, std::collections::HashSet::new())));
+        let kick_tracker_for_badge = Arc::clone(&manual_kick_tracker);
         let rt_for_disconnect = tokio::runtime::Handle::current();
         let on_disconnect_client: crate::tray::DisconnectClientCallback = Arc::new(move |mode| {
+            if let Ok(mut guard) = kick_tracker_for_badge.lock() {
+                guard.0 = Some(Instant::now());
+            }
             let srv = Arc::clone(&server_for_disconnect);
             rt_for_disconnect.spawn(async move {
                 match mode {
@@ -8468,10 +8682,23 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         });
 
         let server_for_target_disconnect = Arc::clone(&server);
+        let kick_tracker_for_target = Arc::clone(&manual_kick_tracker);
         let rt_for_target_disconnect = tokio::runtime::Handle::current();
         let on_disconnect_target: crate::tray::DisconnectTargetCallback = Arc::new(move |req| {
+            if let Some(cid) = req.target_client_id {
+                if let Ok(mut guard) = kick_tracker_for_target.lock() {
+                    guard.1.insert(cid);
+                }
+            }
+            let tracker_async = Arc::clone(&kick_tracker_for_target);
             let srv = Arc::clone(&server_for_target_disconnect);
             rt_for_target_disconnect.spawn(async move {
+                let clients = srv.connected_clients_info().await;
+                for cid in select_matching_client_ids(&clients, &req) {
+                    if let Ok(mut guard) = tracker_async.lock() {
+                        guard.1.insert(cid);
+                    }
+                }
                 let kicked = kick_matching_connected_clients(&srv, &req).await;
                 tracing::info!(
                     target_client_id = ?req.target_client_id,
@@ -8850,10 +9077,29 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
             }
         };
 
+        let velox_drive_enabled_flag =
+            Arc::new(AtomicBool::new(current_settings.velox_drive_enabled));
+        let (drive_sync_done_tx, mut drive_sync_done_rx) =
+            mpsc::unbounded_channel::<(u32, String)>();
+        let drive_merged_tx = drive_sync_done_tx.clone();
+        let on_velox_drive_merged: Option<Arc<dyn Fn(u32) + Send + Sync>> =
+            Some(Arc::new(move |merged_count: u32| {
+                if merged_count > 0 {
+                    let msg = crate::i18n::pick(
+                        format!("Velox Drive aggiornato (+{merged_count} file)"),
+                        format!("Velox Drive updated (+{merged_count} files)"),
+                    );
+                    let _ = drive_merged_tx.send((merged_count, msg));
+                }
+            }));
+
         // Register bidirectional Ag-Sync QUIC 0x05 handler (Push -> desktop receive dir + CF_HDROP,
-        // ListDir/Pull -> active user's safe folders excluding ProgramData\Velox and AppData).
+        // VeloxDrive -> additive per-file merge into Velox Drive, ListDir/Pull -> active user's safe
+        // folders excluding ProgramData\Velox and AppData).
         server.set_file_sync_handler(Some(file_sync_host::build_host_file_sync_handler(
             clipboard_handle.clone(),
+            Arc::clone(&velox_drive_enabled_flag),
+            on_velox_drive_merged,
             Arc::clone(&shutdown),
         )));
 
@@ -8979,6 +9225,29 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let mic_renderer =
             HostMicRenderer::spawn_with_loopback_exclusion(Arc::clone(&self_pid_loopback_excluded));
         let laser_overlay = laser_overlay::LaserOverlayController::new();
+        let mut active_virtual_display: Option<display_mgr::VirtualDisplaySession> = None;
+        let mut prev_display_before_vdd: Option<u8> = None;
+        let mut companion_v3_state = service::CompanionV3StateIpc {
+            vigem_available: crate::input::gamepad::is_vigem_available(),
+            virtual_display_installed: display_mgr::is_virtual_display_adapter_installed(),
+            updated_unix: current_unix_ms_u64() / 1000,
+            ..Default::default()
+        };
+        let _ = service::ensure_companion_v3_cmd_file_initialized(&id_dir);
+        let _ = service::write_companion_v3_state_ipc(&id_dir, &companion_v3_state);
+        let vigem_install_in_flight = Arc::new(AtomicBool::new(false));
+        let (vigem_install_tx, mut vigem_install_rx) =
+            mpsc::unbounded_channel::<(Result<(), String>, Option<u64>, bool)>();
+        let mut requested_app_icons: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut gamepad_active_clients: std::collections::HashSet<u64> =
+            std::collections::HashSet::new();
+        let mut connected_android_clients: std::collections::HashSet<u64> =
+            std::collections::HashSet::new();
+        let mut webcam_active_client_id: Option<u64> = None;
+        let mut webcam_shm_publisher: Option<service::WebcamShmPublisher> = None;
+        let mut pending_biometric_challenge: Option<([u8; 16], Instant, u64)> = None;
+        let mut near_lock_deadline: Option<Instant> = None;
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
 
@@ -8988,6 +9257,88 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                     tracing::info!("Ctrl+C received; shutting down Velox Host");
                     shutdown.store(true, Ordering::SeqCst);
                     break;
+                }
+                _ = async {
+                    if let Some(dl) = near_lock_deadline {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await;
+                    }
+                }, if near_lock_deadline.is_some() => {
+                    near_lock_deadline = None;
+                    if connected_android_clients.is_empty()
+                        && current_settings.near_lock_on_phone_disconnect
+                        && current_settings.host_accepting_connections
+                        && !shutdown.load(Ordering::Relaxed)
+                    {
+                        companion_v3_state.near_lock_trigger_seq =
+                            companion_v3_state.near_lock_trigger_seq.saturating_add(1);
+                        companion_v3_state.updated_unix = current_unix_ms_u64() / 1000;
+                        let _ = service::write_companion_v3_state_ipc(&id_dir, &companion_v3_state);
+                        tracing::info!(
+                            seq = companion_v3_state.near_lock_trigger_seq,
+                            "Near-Lock 5s grace expired with zero connected Android phones; triggering Near-Lock"
+                        );
+                    }
+                }
+                Some((install_res, req_cid, auto_plug_after)) = vigem_install_rx.recv() => {
+                    companion_v3_state.vigem_installing = false;
+                    companion_v3_state.vigem_available = crate::input::gamepad::is_vigem_available();
+                    match install_res {
+                        Ok(()) if companion_v3_state.vigem_available => {
+                            if auto_plug_after {
+                                match vigem_manager.plug_controller(0) {
+                                    Ok(()) => {
+                                        if let Some(cid) = req_cid.or(phone_state_client_id) {
+                                            gamepad_active_clients.insert(cid);
+                                            let _ = server
+                                                .send_companion_v3_to(
+                                                    cid,
+                                                    make_companion_v3(
+                                                        AetherCompanionPayload::GamepadModeRequest {
+                                                            enabled: true,
+                                                            controller_idx: 0,
+                                                        },
+                                                    ),
+                                                )
+                                                .await;
+                                        }
+                                        companion_v3_state.gamepad_plugged =
+                                            vigem_manager.is_controller_plugged(0);
+                                        companion_v3_state.gamepad_mode_active = true;
+                                        companion_v3_state.last_gamepad_status = Some(
+                                            crate::i18n::tr("Controller Xbox 360 attivo")
+                                                .to_owned(),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        companion_v3_state.gamepad_plugged = false;
+                                        companion_v3_state.last_gamepad_status = Some(err);
+                                    }
+                                }
+                            } else {
+                                companion_v3_state.last_gamepad_status = Some(
+                                    crate::i18n::tr("Driver Xbox (ViGEmBus) pronto").to_owned(),
+                                );
+                            }
+                        }
+                        Ok(()) => {
+                            companion_v3_state.last_gamepad_status = Some(
+                                crate::i18n::tr("Driver Xbox installato, riavvio richiesto")
+                                    .to_owned(),
+                            );
+                        }
+                        Err(err) => {
+                            companion_v3_state.last_gamepad_status = Some(err);
+                        }
+                    }
+                    companion_v3_state.updated_unix = current_unix_ms_u64() / 1000;
+                    let _ = service::write_companion_v3_state_ipc(&id_dir, &companion_v3_state);
+                }
+                Some((synced_count, status_msg)) = drive_sync_done_rx.recv() => {
+                    companion_v3_state.drive_last_sync_unix = Some(current_unix_ms_u64() / 1000);
+                    companion_v3_state.drive_synced_files = synced_count;
+                    companion_v3_state.drive_status = Some(status_msg);
+                    companion_v3_state.updated_unix = current_unix_ms_u64() / 1000;
+                    let _ = service::write_companion_v3_state_ipc(&id_dir, &companion_v3_state);
                 }
                 _ = telemetry_poll.tick() => {
                     if client_active.load(Ordering::Relaxed) && server.has_client().await {
@@ -9019,6 +9370,276 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                     // Clean up Privacy Curtain handle immediately if dismissed locally via Ctrl+Alt+P.
                     if privacy_curtain.as_ref().is_some_and(|c| !c.is_active()) {
                         privacy_curtain = None;
+                    }
+
+                    // Event-driven CompanionV3 IPC commands (zero disk I/O when idle unless signaled,
+                    // plus periodic fallback while a session is active). Works even with 0 clients
+                    // so 1-click `InstallVigemDriver` executes immediately from Settings/Phone view.
+                    let active_session_now = client_active.load(Ordering::Relaxed);
+                    let companion_cmd_signaled = service::poll_companion_v3_cmd_event();
+                    if companion_cmd_signaled
+                        || (active_session_now
+                            && last_ipc_request_poll.elapsed() >= Duration::from_millis(300))
+                    {
+                        let cmds = service::take_companion_v3_commands(&id_dir);
+                        if !cmds.is_empty() {
+                            let mut state_dirty = false;
+                            let connected_snapshot = server.connected_clients_info().await;
+                            let resolve_phone_cid = |preferred: Option<u64>| -> Option<u64> {
+                                let is_android_full_control = |c: &velox_core::transport::ConnectedClientInfo| {
+                                    c.access_level == AccessLevel::FullControl
+                                        && (connected_android_clients.contains(&c.client_id)
+                                            || c.platform == PlatformKind::Android)
+                                };
+                                preferred
+                                    .filter(|cid| {
+                                        connected_snapshot
+                                            .iter()
+                                            .any(|c| c.client_id == *cid && is_android_full_control(c))
+                                    })
+                                    .or_else(|| {
+                                        phone_state_client_id.filter(|cid| {
+                                            connected_snapshot
+                                                .iter()
+                                                .any(|c| c.client_id == *cid && is_android_full_control(c))
+                                        })
+                                    })
+                                    .or_else(|| {
+                                        connected_snapshot
+                                            .iter()
+                                            .find(|c| is_android_full_control(c))
+                                            .map(|c| c.client_id)
+                                    })
+                            };
+
+                            for env in cmds {
+                                let target_cid = resolve_phone_cid(env.target_client_id);
+                                match env.command {
+                                    service::IpcCompanionV3Command::SetGamepadMode { enabled } => {
+                                        if enabled {
+                                            let avail = crate::input::gamepad::is_vigem_available();
+                                            companion_v3_state.vigem_available = avail;
+                                            if avail {
+                                                match vigem_manager.plug_controller(0) {
+                                                    Ok(()) => {
+                                                        if let Some(cid) = target_cid {
+                                                            gamepad_active_clients.insert(cid);
+                                                            let _ = server
+                                                                .send_companion_v3_to(
+                                                                    cid,
+                                                                    make_companion_v3(
+                                                                        AetherCompanionPayload::GamepadModeRequest {
+                                                                            enabled: true,
+                                                                            controller_idx: 0,
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .await;
+                                                        }
+                                                        companion_v3_state.gamepad_plugged =
+                                                            vigem_manager.is_controller_plugged(0);
+                                                        companion_v3_state.gamepad_mode_active = true;
+                                                        companion_v3_state.last_gamepad_status = Some(
+                                                            crate::i18n::tr(
+                                                                "Controller Xbox 360 attivo",
+                                                            )
+                                                            .to_owned(),
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        companion_v3_state.gamepad_plugged = false;
+                                                        companion_v3_state.gamepad_mode_active =
+                                                            false;
+                                                        companion_v3_state.last_gamepad_status =
+                                                            Some(err);
+                                                    }
+                                                }
+                                                state_dirty = true;
+                                            } else if !vigem_install_in_flight
+                                                .swap(true, Ordering::AcqRel)
+                                            {
+                                                companion_v3_state.vigem_installing = true;
+                                                companion_v3_state.last_gamepad_status = Some(
+                                                    crate::i18n::tr(
+                                                        "Installazione driver Xbox (ViGEmBus)…",
+                                                    )
+                                                    .to_owned(),
+                                                );
+                                                state_dirty = true;
+                                                let tx = vigem_install_tx.clone();
+                                                let flag = Arc::clone(&vigem_install_in_flight);
+                                                drop(tokio::task::spawn_blocking(move || {
+                                                    let res = crate::input::gamepad::install_vigem_bus_driver_verified();
+                                                    flag.store(false, Ordering::Release);
+                                                    let _ = tx.send((res, target_cid, true));
+                                                }));
+                                            }
+                                        } else {
+                                            gamepad_active_clients.clear();
+                                            vigem_manager.unplug_controller(0);
+                                            if let Some(cid) = target_cid {
+                                                let _ = server
+                                                    .send_companion_v3_to(
+                                                        cid,
+                                                        make_companion_v3(
+                                                            AetherCompanionPayload::GamepadModeRequest {
+                                                                enabled: false,
+                                                                controller_idx: 0,
+                                                            },
+                                                        ),
+                                                    )
+                                                    .await;
+                                            }
+                                            companion_v3_state.gamepad_plugged = false;
+                                            companion_v3_state.gamepad_mode_active = false;
+                                            companion_v3_state.last_gamepad_status = None;
+                                            state_dirty = true;
+                                        }
+                                    }
+                                    service::IpcCompanionV3Command::InstallVigemDriver => {
+                                        let avail = crate::input::gamepad::is_vigem_available();
+                                        companion_v3_state.vigem_available = avail;
+                                        if avail {
+                                            companion_v3_state.last_gamepad_status = Some(
+                                                crate::i18n::tr("Driver Xbox (ViGEmBus) già attivo")
+                                                    .to_owned(),
+                                            );
+                                            state_dirty = true;
+                                        } else if !vigem_install_in_flight
+                                            .swap(true, Ordering::AcqRel)
+                                        {
+                                            companion_v3_state.vigem_installing = true;
+                                            companion_v3_state.last_gamepad_status = Some(
+                                                crate::i18n::tr(
+                                                    "Installazione driver Xbox (ViGEmBus)…",
+                                                )
+                                                .to_owned(),
+                                            );
+                                            state_dirty = true;
+                                            let tx = vigem_install_tx.clone();
+                                            let flag = Arc::clone(&vigem_install_in_flight);
+                                            drop(tokio::task::spawn_blocking(move || {
+                                                let res = crate::input::gamepad::install_vigem_bus_driver_verified();
+                                                flag.store(false, Ordering::Release);
+                                                let _ = tx.send((res, target_cid, false));
+                                            }));
+                                        }
+                                    }
+                                    service::IpcCompanionV3Command::SetWebcamMode {
+                                        enabled,
+                                        front_camera,
+                                    } => {
+                                        if let Some(cid) = target_cid {
+                                            if enabled && webcam_shm_publisher.is_none() {
+                                                if let Ok(pub_handle) =
+                                                    service::WebcamShmPublisher::open_or_create()
+                                                {
+                                                    webcam_shm_publisher = Some(pub_handle);
+                                                }
+                                            }
+                                            let pkt = make_companion_v3(
+                                                AetherCompanionPayload::WebcamControl {
+                                                    enabled,
+                                                    front_camera,
+                                                    max_dim: 1280,
+                                                    fps: 24,
+                                                },
+                                            );
+                                            let _ = server.send_companion_v3_to(cid, pkt).await;
+                                            webcam_active_client_id = enabled.then_some(cid);
+                                            companion_v3_state.webcam_active = enabled;
+                                            companion_v3_state.webcam_front = front_camera;
+                                        } else {
+                                            webcam_active_client_id = None;
+                                            companion_v3_state.webcam_active = false;
+                                        }
+                                        state_dirty = true;
+                                    }
+                                    service::IpcCompanionV3Command::CallControl { action } => {
+                                        if let Some(cid) = target_cid {
+                                            let pkt = make_companion_v3(
+                                                AetherCompanionPayload::CallControl { action },
+                                            );
+                                            let _ = server.send_companion_v3_to(cid, pkt).await;
+                                        }
+                                    }
+                                    service::IpcCompanionV3Command::RequestPhoneApps => {
+                                        if let Some(cid) = target_cid {
+                                            let pkt = make_companion_v3(
+                                                AetherCompanionPayload::PhoneAppsRequest,
+                                            );
+                                            let _ = server.send_companion_v3_to(cid, pkt).await;
+                                        }
+                                    }
+                                    service::IpcCompanionV3Command::LaunchPhoneApp {
+                                        package_name,
+                                    } => {
+                                        if let Some(cid) = target_cid {
+                                            let pkt = make_companion_v3(
+                                                AetherCompanionPayload::LaunchPhoneApp {
+                                                    package_name,
+                                                    mirror_window: false,
+                                                },
+                                            );
+                                            if pkt.validate().is_ok() {
+                                                let _ = server.send_companion_v3_to(cid, pkt).await;
+                                            }
+                                        }
+                                    }
+                                    service::IpcCompanionV3Command::RequestBiometricVerify {
+                                        reason,
+                                    } => {
+                                        if let Some(cid) = target_cid {
+                                            if let Ok(nonce) = generate_csprng_16() {
+                                                let pkt = make_companion_v3(
+                                                    AetherCompanionPayload::BiometricUnlockRequest {
+                                                        challenge_nonce: nonce,
+                                                        reason,
+                                                    },
+                                                );
+                                                if pkt.validate().is_ok() {
+                                                    pending_biometric_challenge =
+                                                        Some((nonce, Instant::now(), cid));
+                                                    companion_v3_state.biometric_status = Some(
+                                                        format!(
+                                                            "pending:{}",
+                                                            current_unix_ms_u64() / 1000
+                                                        ),
+                                                    );
+                                                    state_dirty = true;
+                                                    let _ =
+                                                        server.send_companion_v3_to(cid, pkt).await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    service::IpcCompanionV3Command::TriggerVeloxDriveSync => {
+                                        if let Some(cid) = target_cid {
+                                            companion_v3_state.drive_status = Some(
+                                                crate::i18n::tr("Sincronizzazione in corso…")
+                                                    .to_owned(),
+                                            );
+                                            state_dirty = true;
+                                            let _ = server
+                                                .send_companion_v3_to(
+                                                    cid,
+                                                    make_companion_v3(
+                                                        AetherCompanionPayload::DriveManifestRequest,
+                                                    ),
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                }
+                            }
+                            if state_dirty {
+                                companion_v3_state.updated_unix = current_unix_ms_u64() / 1000;
+                                let _ = service::write_companion_v3_state_ipc(
+                                    &id_dir,
+                                    &companion_v3_state,
+                                );
+                            }
+                        }
                     }
 
                     // Active-session-only (Quiet-When-Idle: 0% CPU and 0 I/O when 0 clients):
@@ -9149,6 +9770,20 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                             );
                                         }
                                     }
+                                    if current_settings.pc_to_phone_notifications
+                                        && drop_msg.kind == AetherDropKind::FileNotice
+                                        && drop_msg.sender_device == "Velox Web"
+                                    {
+                                        if let Some(ref fname) = drop_msg.file_name {
+                                            send_pc_notification_to_connected_phones(
+                                                &server,
+                                                drop_msg.message_id.clone(),
+                                                crate::i18n::tr("File ricevuto su PC").to_owned(),
+                                                fname.clone(),
+                                            )
+                                            .await;
+                                        }
+                                    }
                                     let send_res = if let Some(ref target_name) =
                                         drop_msg.target_device
                                     {
@@ -9182,8 +9817,20 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
 
                         if service::poll_kick_client_req_event() || periodic_ipc {
                             if let Some(req) = service::take_kick_client_request(&id_dir) {
+                                if let Some(cid) = req.target_client_id {
+                                    if let Ok(mut guard) = manual_kick_tracker.lock() {
+                                        guard.1.insert(cid);
+                                    }
+                                }
+                                let tracker_async = Arc::clone(&manual_kick_tracker);
                                 let srv = Arc::clone(&server);
                                 tokio::spawn(async move {
+                                    let clients = srv.connected_clients_info().await;
+                                    for cid in select_matching_client_ids(&clients, &req) {
+                                        if let Ok(mut guard) = tracker_async.lock() {
+                                            guard.1.insert(cid);
+                                        }
+                                    }
                                     let kicked = kick_matching_connected_clients(&srv, &req).await;
                                     tracing::info!(
                                         target_client_id = ?req.target_client_id,
@@ -9474,6 +10121,13 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 new_settings.host_accepting_connections,
                                 Ordering::AcqRel,
                             );
+                            velox_drive_enabled_flag
+                                .store(new_settings.velox_drive_enabled, Ordering::Release);
+                            if !new_settings.near_lock_on_phone_disconnect
+                                || !new_settings.host_accepting_connections
+                            {
+                                near_lock_deadline = None;
+                            }
                             let new_effective_name =
                                 new_settings.effective_device_name(&host_name);
                             let name_changed = active_device_name
@@ -9545,10 +10199,81 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 != current_settings.host_display_index;
                             let res_mode_changed = new_settings.host_resolution_mode
                                 != current_settings.host_resolution_mode;
+                            let share_mode_changed = new_settings.share_display_mode
+                                != current_settings.share_display_mode;
                             let new_user_tag = new_settings.current_user_tag();
                             let prev_user_tag = current_settings.current_user_tag();
 
                             current_settings = new_settings;
+
+                            if share_mode_changed {
+                                companion_v3_state.virtual_display_installed =
+                                    display_mgr::is_virtual_display_adapter_installed();
+                                if current_settings.share_display_mode == ShareDisplayMode::Mirror {
+                                    if active_virtual_display.take().is_some() {
+                                        displays_cache = enumerate_displays();
+                                        let restored = clamp_display_index(
+                                            prev_display_before_vdd
+                                                .take()
+                                                .unwrap_or(current_settings.host_display_index),
+                                            &displays_cache,
+                                        );
+                                        active_display_index.store(restored, Ordering::Release);
+                                        active_display_rect = display_rect_for_index(restored);
+                                        force_keyframe.store(true, Ordering::Release);
+                                        if client_active.load(Ordering::Relaxed)
+                                            && !displays_cache.is_empty()
+                                        {
+                                            let _ = server
+                                                .send_display_list(
+                                                    displays_cache.clone(),
+                                                    restored,
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                    companion_v3_state.virtual_display_active = false;
+                                } else if client_active.load(Ordering::Relaxed)
+                                    && !kvm_only_mode.load(Ordering::Acquire)
+                                    && active_virtual_display.is_none()
+                                    && companion_v3_state.virtual_display_installed
+                                {
+                                    let (cw, ch) = connected_client_max_dims.unwrap_or((1920, 1080));
+                                    let vw = if cw >= 640 { cw } else { 1920 };
+                                    let vh = if ch >= 480 { ch } else { 1080 };
+                                    let vfps = u16::from(target_fps.load(Ordering::Acquire).max(60));
+                                    if let Ok(vdd_sess) =
+                                        display_mgr::VirtualDisplaySession::create_extended(
+                                            vw, vh, vfps,
+                                        )
+                                    {
+                                        prev_display_before_vdd =
+                                            Some(active_display_index.load(Ordering::Acquire));
+                                        let new_disp = vdd_sess.display_index();
+                                        active_virtual_display = Some(vdd_sess);
+                                        displays_cache = enumerate_displays();
+                                        let safe_disp =
+                                            clamp_display_index(new_disp, &displays_cache);
+                                        active_display_index.store(safe_disp, Ordering::Release);
+                                        active_display_rect = display_rect_for_index(safe_disp);
+                                        force_keyframe.store(true, Ordering::Release);
+                                        companion_v3_state.virtual_display_active = true;
+                                        if !displays_cache.is_empty() {
+                                            let _ = server
+                                                .send_display_list(
+                                                    displays_cache.clone(),
+                                                    safe_disp,
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                }
+                                companion_v3_state.updated_unix = current_unix_ms_u64() / 1000;
+                                let _ = service::write_companion_v3_state_ipc(
+                                    &id_dir,
+                                    &companion_v3_state,
+                                );
+                            }
 
                             if let Ok(mut cloud_slot) = cloud_signaling_url_cfg.lock() {
                                 *cloud_slot = current_settings
@@ -9655,6 +10380,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             let _ = service::take_kick_client_request(&id_dir);
                         }
                         if kick_block {
+                            if let Ok(mut guard) = manual_kick_tracker.lock() {
+                                guard.0 = Some(Instant::now());
+                            }
                             // Failsafe: immediately disable Privacy Curtain, gamepads & mic on kick.
                             privacy_curtain = None;
                             vigem_manager.release_all();
@@ -9670,6 +10398,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                     .await;
                             });
                         } else if kick_only {
+                            if let Ok(mut guard) = manual_kick_tracker.lock() {
+                                guard.0 = Some(Instant::now());
+                            }
                             privacy_curtain = None;
                             vigem_manager.release_all();
                             mic_renderer.reset();
@@ -9828,10 +10559,51 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 };
 
                                 displays_cache = enumerate_displays();
-                                let active_disp = clamp_display_index(
+                                let mut active_disp = clamp_display_index(
                                     current_settings.host_display_index,
                                     &displays_cache,
                                 );
+                                // Auto-Extend Virtual Display (`ShareDisplayMode::Extend`): when a
+                                // video-streaming client connects (`max_width > 0 && max_height > 0`)
+                                // and Parsec VDD is installed, plug a 2nd extended virtual monitor.
+                                let vdd_installed =
+                                    display_mgr::is_virtual_display_adapter_installed();
+                                companion_v3_state.virtual_display_installed = vdd_installed;
+                                if current_settings.share_display_mode == ShareDisplayMode::Extend
+                                    && vdd_installed
+                                    && active_virtual_display.is_none()
+                                    && peer.max_width >= 640
+                                    && peer.max_height >= 480
+                                    && peer.max_fps > 0
+                                {
+                                    match display_mgr::VirtualDisplaySession::create_extended(
+                                        peer.max_width,
+                                        peer.max_height,
+                                        u16::from(negotiated_fps),
+                                    ) {
+                                        Ok(vdd_sess) => {
+                                            prev_display_before_vdd = Some(active_disp);
+                                            active_disp = vdd_sess.display_index();
+                                            active_virtual_display = Some(vdd_sess);
+                                            displays_cache = enumerate_displays();
+                                            active_disp =
+                                                clamp_display_index(active_disp, &displays_cache);
+                                            companion_v3_state.virtual_display_active = true;
+                                            companion_v3_state.updated_unix =
+                                                current_unix_ms_u64() / 1000;
+                                            let _ = service::write_companion_v3_state_ipc(
+                                                &id_dir,
+                                                &companion_v3_state,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "auto-extend VirtualDisplaySession unavailable; falling back to Mirror"
+                                            );
+                                        }
+                                    }
+                                }
                                 active_display_index.store(active_disp, Ordering::Release);
 
                                 // Apply configured host resolution adaptation (restored cleanly on disconnect).
@@ -9976,6 +10748,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
 
                             force_keyframe.store(true, Ordering::Release);
                             client_active.store(true, Ordering::SeqCst);
+                            if peer.client_platform == PlatformKind::Android {
+                                near_lock_deadline = None;
+                            }
                             if let Some(ref clip) = clipboard_handle {
                                 clip.sync_baseline();
                             }
@@ -10020,17 +10795,86 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                             Some(cid),
                                         )
                                         .await;
+                                    // Instant `t = 0 ms` Phone Link Auto-Sync on `ClientConnected`
+                                    // strictly for `PlatformKind::Android` clients (NEVER sent to
+                                    // `PlatformKind::Windows` desktop viewers!).
                                     if peer.client_platform == PlatformKind::Android {
+                                        connected_android_clients.insert(cid);
+                                        near_lock_deadline = None;
+                                        let now_ms = current_unix_ms_u64();
+                                        let now_secs = now_ms / 1000;
                                         let _ = server
                                             .send_phone_control_v2_to(
                                                 cid,
                                                 AetherPhoneControl {
                                                     schema_version: AETHER_CONTROL_SCHEMA_VERSION,
                                                     action: AetherPhoneAction::RequestState,
-                                                    timestamp_unix: current_unix_ms_u64() / 1000,
+                                                    timestamp_unix: now_secs,
                                                 },
                                             )
                                             .await;
+                                        let _ = server
+                                            .send_phone_data_v2_to(
+                                                cid,
+                                                AetherPhoneData {
+                                                    schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                                    request_id: format!("autosync-photos-{cid}"),
+                                                    payload: AetherPhoneDataPayload::RequestPhotoList {
+                                                        album: None,
+                                                        offset: 0,
+                                                        limit: 40.min(MAX_AETHER_PHOTO_LIST_ITEMS) as u8,
+                                                    },
+                                                    timestamp_unix: now_secs,
+                                                },
+                                            )
+                                            .await;
+                                        let _ = server
+                                            .send_phone_data_v2_to(
+                                                cid,
+                                                AetherPhoneData {
+                                                    schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                                    request_id: format!("autosync-sms-{cid}"),
+                                                    payload: AetherPhoneDataPayload::RequestSmsThreads {
+                                                        limit: 30.min(MAX_AETHER_SMS_THREADS) as u8,
+                                                    },
+                                                    timestamp_unix: now_secs,
+                                                },
+                                            )
+                                            .await;
+                                        let _ = server
+                                            .send_phone_data_v2_to(
+                                                cid,
+                                                AetherPhoneData {
+                                                    schema_version: AETHER_CONTROL_SCHEMA_VERSION,
+                                                    request_id: format!("autosync-contacts-{cid}"),
+                                                    payload: AetherPhoneDataPayload::RequestContacts {
+                                                        query: String::new(),
+                                                        limit: 150.min(MAX_AETHER_CONTACTS_LIMIT) as u8,
+                                                    },
+                                                    timestamp_unix: now_secs,
+                                                },
+                                            )
+                                            .await;
+                                        let _ = server
+                                            .send_companion_v3_to(
+                                                cid,
+                                                make_companion_v3(
+                                                    AetherCompanionPayload::PhoneAppsRequest,
+                                                ),
+                                            )
+                                            .await;
+                                        if current_settings.velox_drive_enabled
+                                            && current_settings.velox_drive_auto_sync
+                                        {
+                                            let _ = server
+                                                .send_companion_v3_to(
+                                                    cid,
+                                                    make_companion_v3(
+                                                        AetherCompanionPayload::DriveManifestRequest,
+                                                    ),
+                                                )
+                                                .await;
+                                        }
                                     }
                                 }
                                 let srv = Arc::clone(&server);
@@ -10268,6 +11112,98 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             tracing::info!(reason = %reason, "client disconnected");
                             release_all_modifiers();
                             let remaining_clients = server.connected_clients_info().await;
+                            let mut companion_state_changed = false;
+
+                            // Near-Lock detection (`5s` grace window, `0%` idle polling): arm
+                            // `near_lock_deadline` ONLY when the last authenticated Android phone
+                            // disconnects unexpectedly while `near_lock_on_phone_disconnect` and
+                            // `host_accepting_connections` are both `true` — NEVER on manual kick
+                            // or service/host shutdown!
+                            let lost_android_cids: Vec<u64> = connected_android_clients
+                                .iter()
+                                .copied()
+                                .filter(|cid| !remaining_clients.iter().any(|c| c.client_id == *cid))
+                                .collect();
+                            let was_android_phone = !lost_android_cids.is_empty();
+                            if was_android_phone {
+                                let mut was_manual_kick = reason.contains("Espulso");
+                                if let Ok(mut guard) = manual_kick_tracker.lock() {
+                                    if guard
+                                        .0
+                                        .is_some_and(|t| t.elapsed() < Duration::from_secs(6))
+                                    {
+                                        was_manual_kick = true;
+                                    }
+                                    for cid in &lost_android_cids {
+                                        if guard.1.remove(cid) {
+                                            was_manual_kick = true;
+                                        }
+                                    }
+                                }
+                                for cid in &lost_android_cids {
+                                    connected_android_clients.remove(cid);
+                                    gamepad_active_clients.remove(cid);
+                                }
+                                let host_stopping = shutdown.load(Ordering::Relaxed);
+                                if connected_android_clients.is_empty()
+                                    && current_settings.near_lock_on_phone_disconnect
+                                    && current_settings.host_accepting_connections
+                                    && !was_manual_kick
+                                    && !host_stopping
+                                {
+                                    near_lock_deadline =
+                                        Some(Instant::now() + Duration::from_secs(5));
+                                    tracing::info!(
+                                        "last authenticated Android phone disconnected; arming 5s Near-Lock grace window"
+                                    );
+                                }
+                            }
+
+                            // Clean up virtual Xbox 360 gamepad & webcam if their owning client left.
+                            gamepad_active_clients
+                                .retain(|cid| remaining_clients.iter().any(|c| c.client_id == *cid));
+                            if gamepad_active_clients.is_empty()
+                                && (companion_v3_state.gamepad_plugged
+                                    || companion_v3_state.gamepad_mode_active
+                                    || vigem_manager.is_controller_plugged(0))
+                            {
+                                vigem_manager.unplug_controller(0);
+                                companion_v3_state.gamepad_plugged = false;
+                                companion_v3_state.gamepad_mode_active = false;
+                                companion_v3_state.last_gamepad_status = None;
+                                companion_state_changed = true;
+                            }
+                            if webcam_active_client_id.is_some_and(|wcid| {
+                                !remaining_clients.iter().any(|c| c.client_id == wcid)
+                            }) {
+                                webcam_active_client_id = None;
+                                companion_v3_state.webcam_active = false;
+                                companion_state_changed = true;
+                            }
+                            if pending_biometric_challenge.is_some_and(|(_, _, bcid)| {
+                                !remaining_clients.iter().any(|c| c.client_id == bcid)
+                            }) {
+                                pending_biometric_challenge = None;
+                            }
+                            // Multi-client CompanionV3 state isolation: when zero Android phones
+                            // remain connected (even if a Windows desktop viewer is still active),
+                            // always clear phone-only app list, icon request cache, and webcam state.
+                            if connected_android_clients.is_empty() {
+                                if !companion_v3_state.phone_apps.is_empty() {
+                                    companion_v3_state.phone_apps.clear();
+                                    companion_state_changed = true;
+                                }
+                                requested_app_icons.clear();
+                                if companion_v3_state.webcam_active
+                                    || webcam_active_client_id.is_some()
+                                {
+                                    companion_v3_state.webcam_active = false;
+                                    webcam_active_client_id = None;
+                                    companion_state_changed = true;
+                                }
+                                pending_biometric_challenge = None;
+                            }
+
                             let has_full_control = has_full_control_client(&remaining_clients);
                             if !has_full_control {
                                 // MANDATORY MULTI-CLIENT FAILSAFE: whenever NO FullControl client
@@ -10276,6 +11212,9 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 // and exit KVM-only mode.
                                 privacy_curtain = None;
                                 vigem_manager.release_all();
+                                gamepad_active_clients.clear();
+                                companion_v3_state.gamepad_plugged = false;
+                                companion_v3_state.gamepad_mode_active = false;
                                 mic_renderer.reset();
                                 let prev_kvm = kvm_only_mode.swap(false, Ordering::AcqRel);
                                 if prev_kvm && !remaining_clients.is_empty() {
@@ -10338,7 +11277,20 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 bridged_notification_owners.clear();
                                 rezume_inbox.clear();
                                 drop_inbox.clear();
+                                requested_app_icons.clear();
+                                active_virtual_display = None;
+                                prev_display_before_vdd = None;
+                                companion_v3_state.virtual_display_active = false;
+                                companion_v3_state.phone_apps.clear();
+                                companion_v3_state.webcam_active = false;
+                                companion_v3_state.gamepad_plugged = false;
+                                companion_v3_state.gamepad_mode_active = false;
                                 service::clear_pending_session_ipc_files(&id_dir);
+                                companion_v3_state.updated_unix = current_unix_ms_u64() / 1000;
+                                let _ = service::write_companion_v3_state_ipc(
+                                    &id_dir,
+                                    &companion_v3_state,
+                                );
                                 server.set_live_video_codec(None);
                                 active_chroma.store(
                                     chroma_to_u8(ChromaMode::Standard420),
@@ -10433,6 +11385,13 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                     if let Some(ref tray) = tray_handle {
                                         tray.set_connected_session(Some(updated_badge));
                                     }
+                                }
+                                if companion_state_changed {
+                                    companion_v3_state.updated_unix = current_unix_ms_u64() / 1000;
+                                    let _ = service::write_companion_v3_state_ipc(
+                                        &id_dir,
+                                        &companion_v3_state,
+                                    );
                                 }
                             }
                         }
@@ -10893,6 +11852,25 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                         }
                                     }
                                 }
+                            } else if control.action == AetherFileTransferAction::Completed
+                                && current_settings.pc_to_phone_notifications
+                                && !file_sync_host::is_velox_drive_root_name(&control.root_name)
+                            {
+                                let is_our_outbound = active_host_file_push
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.as_ref().map(|(tid, _)| tid.clone()))
+                                    .is_some_and(|tid| tid == control.transfer_id);
+                                if !is_our_outbound {
+                                    send_pc_notification_to_connected_phones(
+                                        &server,
+                                        format!("ft-{}", control.transfer_id),
+                                        crate::i18n::tr("Trasferimento completato su PC")
+                                            .to_owned(),
+                                        control.root_name.clone(),
+                                    )
+                                    .await;
+                                }
                             }
                         }
                         HostEvent::TelemetryV2 {
@@ -10963,6 +11941,131 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                             let prev = kvm_only_mode.swap(all_video_paused, Ordering::AcqRel);
                             if prev && !all_video_paused {
                                 force_keyframe.store(true, Ordering::Release);
+                            }
+                            // Manage Auto-Extend Virtual Display across 0% video Companion <-> Stream transitions.
+                            if all_video_paused {
+                                if active_virtual_display.take().is_some() {
+                                    displays_cache = enumerate_displays();
+                                    let restored = clamp_display_index(
+                                        prev_display_before_vdd
+                                            .take()
+                                            .unwrap_or(current_settings.host_display_index),
+                                        &displays_cache,
+                                    );
+                                    active_display_index.store(restored, Ordering::Release);
+                                    active_display_rect = display_rect_for_index(restored);
+                                    companion_v3_state.virtual_display_active = false;
+                                    companion_v3_state.updated_unix = current_unix_ms_u64() / 1000;
+                                    let _ = service::write_companion_v3_state_ipc(
+                                        &id_dir,
+                                        &companion_v3_state,
+                                    );
+                                }
+                            } else if current_settings.share_display_mode == ShareDisplayMode::Extend
+                                && active_virtual_display.is_none()
+                                && display_mgr::is_virtual_display_adapter_installed()
+                            {
+                                let (cw, ch) = connected_client_max_dims.unwrap_or((1920, 1080));
+                                let vw = if cw >= 640 { cw } else { 1920 };
+                                let vh = if ch >= 480 { ch } else { 1080 };
+                                let vfps = u16::from(target_fps.load(Ordering::Acquire).max(60));
+                                if let Ok(vdd_sess) =
+                                    display_mgr::VirtualDisplaySession::create_extended(vw, vh, vfps)
+                                {
+                                    prev_display_before_vdd =
+                                        Some(active_display_index.load(Ordering::Acquire));
+                                    let new_disp = vdd_sess.display_index();
+                                    active_virtual_display = Some(vdd_sess);
+                                    displays_cache = enumerate_displays();
+                                    let safe_disp = clamp_display_index(new_disp, &displays_cache);
+                                    active_display_index.store(safe_disp, Ordering::Release);
+                                    active_display_rect = display_rect_for_index(safe_disp);
+                                    force_keyframe.store(true, Ordering::Release);
+                                    companion_v3_state.virtual_display_installed = true;
+                                    companion_v3_state.virtual_display_active = true;
+                                    companion_v3_state.updated_unix = current_unix_ms_u64() / 1000;
+                                    let _ = service::write_companion_v3_state_ipc(
+                                        &id_dir,
+                                        &companion_v3_state,
+                                    );
+                                    if !displays_cache.is_empty() {
+                                        let _ = server
+                                            .send_display_list(displays_cache.clone(), safe_disp)
+                                            .await;
+                                    }
+                                }
+                            }
+
+                            // True Windows Gamepad/Joystick Recognition: plug virtual Xbox 360
+                            // controller (`0`) immediately on `GamepadOnly`, or auto-install ViGEmBus!
+                            if control.mode == AetherRemoteInputMode::GamepadOnly {
+                                let avail = crate::input::gamepad::is_vigem_available();
+                                companion_v3_state.vigem_available = avail;
+                                if avail {
+                                    match vigem_manager.plug_controller(0) {
+                                        Ok(()) => {
+                                            gamepad_active_clients.insert(client_id);
+                                            companion_v3_state.gamepad_plugged =
+                                                vigem_manager.is_controller_plugged(0);
+                                            companion_v3_state.gamepad_mode_active = true;
+                                            companion_v3_state.last_gamepad_status = Some(
+                                                crate::i18n::tr("Controller Xbox 360 attivo")
+                                                    .to_owned(),
+                                            );
+                                            let _ = server
+                                                .send_companion_v3_to(
+                                                    client_id,
+                                                    make_companion_v3(
+                                                        AetherCompanionPayload::GamepadModeRequest {
+                                                            enabled: true,
+                                                            controller_idx: 0,
+                                                        },
+                                                    ),
+                                                )
+                                                .await;
+                                        }
+                                        Err(err) => {
+                                            companion_v3_state.gamepad_plugged = false;
+                                            companion_v3_state.last_gamepad_status = Some(err);
+                                        }
+                                    }
+                                    companion_v3_state.updated_unix = current_unix_ms_u64() / 1000;
+                                    let _ = service::write_companion_v3_state_ipc(
+                                        &id_dir,
+                                        &companion_v3_state,
+                                    );
+                                } else if !vigem_install_in_flight.swap(true, Ordering::AcqRel) {
+                                    companion_v3_state.vigem_installing = true;
+                                    companion_v3_state.last_gamepad_status = Some(
+                                        crate::i18n::tr("Installazione driver Xbox (ViGEmBus)…")
+                                            .to_owned(),
+                                    );
+                                    companion_v3_state.updated_unix = current_unix_ms_u64() / 1000;
+                                    let _ = service::write_companion_v3_state_ipc(
+                                        &id_dir,
+                                        &companion_v3_state,
+                                    );
+                                    let tx = vigem_install_tx.clone();
+                                    let flag = Arc::clone(&vigem_install_in_flight);
+                                    drop(tokio::task::spawn_blocking(move || {
+                                        let res =
+                                            crate::input::gamepad::install_vigem_bus_driver_verified();
+                                        flag.store(false, Ordering::Release);
+                                        let _ = tx.send((res, Some(client_id), true));
+                                    }));
+                                }
+                            } else if gamepad_active_clients.remove(&client_id)
+                                && gamepad_active_clients.is_empty()
+                            {
+                                vigem_manager.unplug_controller(0);
+                                companion_v3_state.gamepad_plugged = false;
+                                companion_v3_state.gamepad_mode_active = false;
+                                companion_v3_state.last_gamepad_status = None;
+                                companion_v3_state.updated_unix = current_unix_ms_u64() / 1000;
+                                let _ = service::write_companion_v3_state_ipc(
+                                    &id_dir,
+                                    &companion_v3_state,
+                                );
                             }
                             tracing::info!(
                                 client_id,
@@ -11428,6 +12531,27 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                         error = %err,
                                         "failed to persist notifications_inbox.json"
                                     );
+                                }
+                            }
+                            // Automatic App Icon Fetch on `NotificationV2(Posted)`:
+                            if notification.action == AetherNotificationAction::Posted {
+                                let pkg = notification.package_name.trim();
+                                if !pkg.is_empty()
+                                    && service::sanitize_phone_icon_filename(pkg).is_some()
+                                    && !service::has_cached_phone_icon(&id_dir, pkg)
+                                    && !requested_app_icons.contains(pkg)
+                                {
+                                    if requested_app_icons.len() >= 256 {
+                                        requested_app_icons.clear();
+                                    }
+                                    requested_app_icons.insert(pkg.to_owned());
+                                    let pkt =
+                                        make_companion_v3(AetherCompanionPayload::RequestAppIcon {
+                                            package_name: pkg.to_owned(),
+                                        });
+                                    if pkt.validate().is_ok() {
+                                        let _ = server.send_companion_v3_to(client_id, pkt).await;
+                                    }
                                 }
                             }
                             // Auto-OTP 2FA: extract one-time codes from incoming `Posted` notifications
@@ -12102,6 +13226,311 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
                                 }
                             }
                         }
+                        HostEvent::CompanionV3 {
+                            client_id,
+                            device_name,
+                            packet,
+                        } => {
+                            if !connected_android_clients.contains(&client_id) {
+                                tracing::debug!(
+                                    client_id,
+                                    "ignoring CompanionV3 packet from non-Android client"
+                                );
+                                continue;
+                            }
+                            if packet.validate().is_err() {
+                                tracing::debug!(client_id, "ignoring invalid CompanionV3 packet");
+                                continue;
+                            }
+                            match packet.payload {
+                                AetherCompanionPayload::AppIconReport {
+                                    package_name,
+                                    png_bytes,
+                                } => {
+                                    match service::save_phone_app_icon_png(
+                                        &id_dir,
+                                        &package_name,
+                                        &png_bytes,
+                                    ) {
+                                        Ok(_) => {
+                                            // Signal UI state refresh so Notifications / Phone Hub / Apps
+                                            // decode the newly cached 36x36 WIC PNG immediately.
+                                            companion_v3_state.updated_unix =
+                                                current_unix_ms_u64() / 1000;
+                                            let _ = service::write_companion_v3_state_ipc(
+                                                &id_dir,
+                                                &companion_v3_state,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            tracing::debug!(
+                                                client_id,
+                                                package = %package_name,
+                                                error = %err,
+                                                "rejected invalid AppIconReport PNG"
+                                            );
+                                        }
+                                    }
+                                }
+                                AetherCompanionPayload::WebcamJpegFrame {
+                                    seq: _,
+                                    width: _,
+                                    height: _,
+                                    jpeg_bytes,
+                                } => {
+                                    if !companion_v3_state.webcam_active
+                                        || webcam_active_client_id != Some(client_id)
+                                    {
+                                        tracing::trace!(
+                                            client_id,
+                                            active = companion_v3_state.webcam_active,
+                                            owner = ?webcam_active_client_id,
+                                            "dropping unsolicited WebcamJpegFrame from non-active client"
+                                        );
+                                        continue;
+                                    }
+                                    if webcam_shm_publisher.is_none() {
+                                        match service::WebcamShmPublisher::open_or_create() {
+                                            Ok(pub_handle) => {
+                                                webcam_shm_publisher = Some(pub_handle);
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    error = %err,
+                                                    "failed to initialize VeloxWebcamShm publisher"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if let Some(ref pub_handle) = webcam_shm_publisher {
+                                        let _ = pub_handle.publish_frame(
+                                            &jpeg_bytes,
+                                            0,
+                                            companion_v3_state.webcam_front,
+                                            current_unix_ms_u64(),
+                                        );
+                                    }
+                                }
+                                AetherCompanionPayload::PhoneAppsReport { apps } => {
+                                    tracing::info!(
+                                        client_id,
+                                        phone = %device_name,
+                                        app_count = apps.len(),
+                                        "received PhoneAppsReport from Companion phone"
+                                    );
+                                    let mut missing_pkgs = Vec::new();
+                                    for app in &apps {
+                                        if missing_pkgs.len() >= 40 {
+                                            break;
+                                        }
+                                        let pkg = app.package_name.trim();
+                                        if !pkg.is_empty()
+                                            && service::sanitize_phone_icon_filename(pkg).is_some()
+                                            && !service::has_cached_phone_icon(&id_dir, pkg)
+                                            && !requested_app_icons.contains(pkg)
+                                        {
+                                            if requested_app_icons.len() >= 256 {
+                                                requested_app_icons.clear();
+                                            }
+                                            requested_app_icons.insert(pkg.to_owned());
+                                            missing_pkgs.push(pkg.to_owned());
+                                        }
+                                    }
+                                    companion_v3_state.phone_apps = apps;
+                                    companion_v3_state.updated_unix = current_unix_ms_u64() / 1000;
+                                    let _ = service::write_companion_v3_state_ipc(
+                                        &id_dir,
+                                        &companion_v3_state,
+                                    );
+                                    if !missing_pkgs.is_empty() {
+                                        let srv = Arc::clone(&server);
+                                        tokio::spawn(async move {
+                                            for pkg in missing_pkgs {
+                                                let pkt = make_companion_v3(
+                                                    AetherCompanionPayload::RequestAppIcon {
+                                                        package_name: pkg,
+                                                    },
+                                                );
+                                                if pkt.validate().is_ok() {
+                                                    let _ =
+                                                        srv.send_companion_v3_to(client_id, pkt)
+                                                            .await;
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                AetherCompanionPayload::BiometricUnlockResponse {
+                                    challenge_nonce,
+                                    approved,
+                                } => {
+                                    let Some((_, _, expected_cid)) =
+                                        pending_biometric_challenge.as_ref()
+                                    else {
+                                        continue;
+                                    };
+                                    if *expected_cid != client_id {
+                                        tracing::debug!(
+                                            client_id,
+                                            expected_cid = *expected_cid,
+                                            "ignoring BiometricUnlockResponse from non-challenged client"
+                                        );
+                                        continue;
+                                    }
+                                    let now_secs = current_unix_ms_u64() / 1000;
+                                    let matched = pending_biometric_challenge
+                                        .take()
+                                        .is_some_and(|(expected, issued_at, exp_cid)| {
+                                            exp_cid == client_id
+                                                && issued_at.elapsed() <= Duration::from_secs(60)
+                                                && constant_time_eq_16(&expected, &challenge_nonce)
+                                        });
+                                    companion_v3_state.biometric_status = Some(if matched && approved {
+                                        format!("verified:{now_secs}")
+                                    } else {
+                                        format!("rejected:{now_secs}")
+                                    });
+                                    companion_v3_state.updated_unix = now_secs;
+                                    let _ = service::write_companion_v3_state_ipc(
+                                        &id_dir,
+                                        &companion_v3_state,
+                                    );
+                                }
+                                AetherCompanionPayload::DriveManifestRequest => {
+                                    if current_settings.velox_drive_enabled {
+                                        let srv = Arc::clone(&server);
+                                        tokio::spawn(async move {
+                                            let res = tokio::task::spawn_blocking(
+                                                resolve_and_scan_user_velox_drive,
+                                            )
+                                            .await;
+                                            if let Ok(Ok((_, entries))) = res {
+                                                let pkt = make_companion_v3(
+                                                    AetherCompanionPayload::DriveManifestReport {
+                                                        entries,
+                                                    },
+                                                );
+                                                if pkt.validate().is_ok() {
+                                                    let _ =
+                                                        srv.send_companion_v3_to(client_id, pkt)
+                                                            .await;
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                AetherCompanionPayload::DriveManifestReport {
+                                    entries: remote_entries,
+                                } => {
+                                    if current_settings.velox_drive_enabled {
+                                        let srv = Arc::clone(&server);
+                                        let sd = Arc::clone(&shutdown);
+                                        let done_tx = drive_sync_done_tx.clone();
+                                        tokio::spawn(async move {
+                                            let scan_res = tokio::task::spawn_blocking(
+                                                resolve_and_scan_user_velox_drive,
+                                            )
+                                            .await;
+                                            let Ok(Ok((_, local_entries))) = scan_res else {
+                                                let _ = done_tx.send((
+                                                    0,
+                                                    crate::i18n::tr(
+                                                        "Cartella Velox Drive non disponibile",
+                                                    )
+                                                    .to_owned(),
+                                                ));
+                                                return;
+                                            };
+                                            let plan =
+                                                velox_core::velox_drive::compute_drive_sync_plan(
+                                                    &local_entries,
+                                                    &remote_entries,
+                                                );
+                                            let mut actions_count = 0u32;
+                                            for (idx, rel_pull) in plan
+                                                .files_to_pull
+                                                .into_iter()
+                                                .take(64)
+                                                .enumerate()
+                                            {
+                                                if sd.load(Ordering::Relaxed) {
+                                                    break;
+                                                }
+                                                if idx >= 32 {
+                                                    tokio::time::sleep(Duration::from_millis(85))
+                                                        .await;
+                                                }
+                                                let pkt = make_companion_v3(
+                                                    AetherCompanionPayload::DrivePullFile {
+                                                        rel_path: rel_pull,
+                                                    },
+                                                );
+                                                if pkt.validate().is_ok()
+                                                    && srv
+                                                        .send_companion_v3_to(client_id, pkt)
+                                                        .await
+                                                        .is_ok()
+                                                {
+                                                    actions_count =
+                                                        actions_count.saturating_add(1);
+                                                }
+                                            }
+                                            for rel_push in plan.files_to_push.into_iter().take(64)
+                                            {
+                                                if push_velox_drive_file_to_client(
+                                                    Arc::clone(&srv),
+                                                    client_id,
+                                                    rel_push,
+                                                    Arc::clone(&sd),
+                                                )
+                                                .await
+                                                .is_ok()
+                                                {
+                                                    actions_count =
+                                                        actions_count.saturating_add(1);
+                                                }
+                                            }
+                                            let total_synced =
+                                                (local_entries.len() as u32).max(actions_count);
+                                            let msg = crate::i18n::pick(
+                                                format!(
+                                                    "Velox Drive allineato ({total_synced} file)"
+                                                ),
+                                                format!(
+                                                    "Velox Drive synced ({total_synced} files)"
+                                                ),
+                                            );
+                                            let _ = done_tx.send((total_synced, msg));
+                                        });
+                                    }
+                                }
+                                AetherCompanionPayload::DrivePullFile { rel_path } => {
+                                    if current_settings.velox_drive_enabled {
+                                        let srv = Arc::clone(&server);
+                                        let sd = Arc::clone(&shutdown);
+                                        tokio::spawn(async move {
+                                            if let Err(err) = push_velox_drive_file_to_client(
+                                                srv, client_id, rel_path, sd,
+                                            )
+                                            .await
+                                            {
+                                                tracing::debug!(
+                                                    client_id,
+                                                    error = %err,
+                                                    "VeloxDrive pull file transfer ended"
+                                                );
+                                            }
+                                        });
+                                    }
+                                }
+                                _ => {
+                                    tracing::trace!(
+                                        client_id,
+                                        "ignoring host-directed CompanionV3 variant from client"
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -12125,6 +13554,7 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         service::clear_pending_session_ipc_files(&id_dir);
         drop(privacy_curtain);
         drop(laser_overlay);
+        drop(active_virtual_display);
         vigem_manager.release_all();
         drop(mic_renderer);
         drop(resolution_guard);

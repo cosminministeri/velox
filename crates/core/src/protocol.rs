@@ -113,7 +113,25 @@ pub const MAX_AETHER_CONTACTS_LIMIT: usize = 50;
 /// Maximum byte length for `AetherContactEntry::phone_number` and `DialPhone::phone_number`.
 pub const MAX_AETHER_PHONE_NUMBER_BYTES: usize = 48;
 
+/// Schema version for `ControlMessage::CompanionV3` (`tag 37`) payloads.
+pub const AETHER_COMPANION_V3_SCHEMA_VERSION: u8 = 1;
+/// Maximum PNG payload size for `AetherCompanionPayload::AppIconReport` (`24 KiB`).
+pub const MAX_APP_ICON_PNG_BYTES: usize = 24 * 1024;
+/// Maximum JPEG frame size for `AetherCompanionPayload::WebcamJpegFrame` (`384 KiB`).
+pub const MAX_WEBCAM_JPEG_BYTES: usize = 384 * 1024;
+/// Maximum number of launchable Android apps in `AetherCompanionPayload::PhoneAppsReport`.
+pub const MAX_PHONE_APPS_LIST: usize = 250;
+/// Maximum number of entries in `AetherCompanionPayload::DriveManifestReport`.
+pub const MAX_DRIVE_MANIFEST_ENTRIES: usize = 500;
+/// Maximum UTF-8 byte length of a relative path in `VeloxDrive` (`AetherDriveEntry::rel_path`).
+pub const MAX_DRIVE_REL_PATH_BYTES: usize = 240;
+
 const _: () = assert!(MAX_PREAUTH_CONTROL_MESSAGE_BYTES <= MAX_CONTROL_MESSAGE_BYTES);
+const _: () = assert!(MAX_APP_ICON_PNG_BYTES + 4096 <= MAX_CONTROL_MESSAGE_BYTES);
+const _: () = assert!(MAX_WEBCAM_JPEG_BYTES + 4096 <= MAX_CONTROL_MESSAGE_BYTES);
+const _: () = assert!(
+    MAX_DRIVE_MANIFEST_ENTRIES * (MAX_DRIVE_REL_PATH_BYTES + 128) <= MAX_CONTROL_MESSAGE_BYTES
+);
 const _: () = assert!(MAX_CONTROL_MESSAGE_BYTES >= 20_480);
 const _: () = assert!(MAX_AETHER_CLIPBOARD_UTF8_BYTES + 4096 <= MAX_CONTROL_MESSAGE_BYTES);
 const _: () = assert!(MAX_AETHER_DROP_TEXT_BYTES + 4096 <= MAX_CONTROL_MESSAGE_BYTES);
@@ -879,6 +897,8 @@ pub enum ControlMessage {
         mac_address: String,
         lan_ip: Option<String>,
     },
+    /// Bidirectional Aether Companion v3 RPC & media control channel (append-only wire tag `37`).
+    CompanionV3(AetherCompanionPacket),
 }
 
 /// Sentinel value for `ControlMessage::SetHostVolume::level_percent` meaning
@@ -1287,6 +1307,98 @@ pub struct AetherPhoneData {
     pub request_id: String,
     pub payload: AetherPhoneDataPayload,
     pub timestamp_unix: u64,
+}
+
+/// Call control action dispatched from PC to Android phone (`ControlMessage::CompanionV3`, tag `37`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AetherCallControlAction {
+    Answer,
+    Reject,
+    SilenceRinger,
+}
+
+/// Launchable Android app summary reported in `AetherCompanionPayload::PhoneAppsReport`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherPhoneAppEntry {
+    pub package_name: String,
+    pub label: String,
+}
+
+/// Single file manifest entry inside `VeloxDrive` (`AetherCompanionPayload::DriveManifestReport`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherDriveEntry {
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub mtime_unix: u64,
+    pub sha256_hex: String,
+}
+
+/// Typed payload carried by [`AetherCompanionPacket`] (`ControlMessage::CompanionV3`, wire tag `37`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AetherCompanionPayload {
+    RequestAppIcon {
+        package_name: String,
+    },
+    AppIconReport {
+        package_name: String,
+        png_bytes: Vec<u8>,
+    },
+    CallControl {
+        action: AetherCallControlAction,
+    },
+    PcNotification {
+        id: String,
+        app_name: String,
+        title: String,
+        body: String,
+        timestamp_unix: u64,
+    },
+    GamepadModeRequest {
+        enabled: bool,
+        controller_idx: u8,
+    },
+    PhoneAppsRequest,
+    PhoneAppsReport {
+        apps: Vec<AetherPhoneAppEntry>,
+    },
+    LaunchPhoneApp {
+        package_name: String,
+        mirror_window: bool,
+    },
+    WebcamControl {
+        enabled: bool,
+        front_camera: bool,
+        max_dim: u16,
+        fps: u8,
+    },
+    WebcamJpegFrame {
+        seq: u32,
+        width: u16,
+        height: u16,
+        jpeg_bytes: Vec<u8>,
+    },
+    BiometricUnlockRequest {
+        challenge_nonce: [u8; 16],
+        reason: String,
+    },
+    BiometricUnlockResponse {
+        challenge_nonce: [u8; 16],
+        approved: bool,
+    },
+    DriveManifestRequest,
+    DriveManifestReport {
+        entries: Vec<AetherDriveEntry>,
+    },
+    DrivePullFile {
+        rel_path: String,
+    },
+}
+
+/// Versioned envelope for Aether Companion v3 (`ControlMessage::CompanionV3`, wire tag `37`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherCompanionPacket {
+    pub schema_version: u8,
+    pub payload: AetherCompanionPayload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2297,6 +2409,219 @@ impl AetherPhoneData {
     }
 }
 
+fn validate_companion_package_name(
+    package_name: &str,
+    field: &'static str,
+) -> Result<(), ProtocolError> {
+    if package_name.is_empty()
+        || package_name.len() > MAX_AETHER_PACKAGE_NAME_BYTES
+        || package_name.starts_with('.')
+        || package_name.ends_with('.')
+        || package_name.contains("..")
+        || !package_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+    {
+        return Err(ProtocolError::InvalidField(field));
+    }
+    Ok(())
+}
+
+impl AetherPhoneAppEntry {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_companion_package_name(
+            &self.package_name,
+            "aether_companion_v3 app package_name",
+        )?;
+        if self.label.trim().is_empty() {
+            return Err(ProtocolError::InvalidField(
+                "aether_companion_v3 app label",
+            ));
+        }
+        validate_aether_text(
+            &self.label,
+            MAX_AETHER_APP_NAME_BYTES,
+            false,
+            "aether_companion_v3 app label",
+        )?;
+        Ok(())
+    }
+}
+
+impl AetherDriveEntry {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if crate::velox_drive::validate_drive_rel_path(&self.rel_path).is_err() {
+            return Err(ProtocolError::InvalidField(
+                "aether_companion_v3 drive rel_path",
+            ));
+        }
+        if self.sha256_hex.len() != 64
+            || !self
+                .sha256_hex
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(ProtocolError::InvalidField(
+                "aether_companion_v3 drive sha256_hex",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl AetherCompanionPayload {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        match self {
+            Self::RequestAppIcon { package_name } => {
+                validate_companion_package_name(
+                    package_name,
+                    "aether_companion_v3 request_app_icon package_name",
+                )?;
+            }
+            Self::AppIconReport {
+                package_name,
+                png_bytes,
+            } => {
+                validate_companion_package_name(
+                    package_name,
+                    "aether_companion_v3 app_icon_report package_name",
+                )?;
+                if png_bytes.len() < 16
+                    || png_bytes.len() > MAX_APP_ICON_PNG_BYTES
+                    || !png_bytes.starts_with(PNG_MAGIC)
+                {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_companion_v3 app_icon_report png_bytes",
+                    ));
+                }
+            }
+            Self::CallControl { .. } => {}
+            Self::PcNotification {
+                id,
+                app_name,
+                title,
+                body,
+                ..
+            } => {
+                validate_aether_required_id(id, "aether_companion_v3 pc_notification id")?;
+                validate_aether_text(
+                    app_name,
+                    MAX_AETHER_APP_NAME_BYTES,
+                    false,
+                    "aether_companion_v3 pc_notification app_name",
+                )?;
+                validate_aether_text(
+                    title,
+                    MAX_AETHER_TITLE_BYTES,
+                    false,
+                    "aether_companion_v3 pc_notification title",
+                )?;
+                validate_aether_text(
+                    body,
+                    MAX_AETHER_NOTIFICATION_BODY_BYTES,
+                    true,
+                    "aether_companion_v3 pc_notification body",
+                )?;
+            }
+            Self::GamepadModeRequest { controller_idx, .. } => {
+                if *controller_idx >= MAX_GAMEPAD_CONTROLLERS {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_companion_v3 gamepad controller_idx",
+                    ));
+                }
+            }
+            Self::PhoneAppsRequest => {}
+            Self::PhoneAppsReport { apps } => {
+                if apps.len() > MAX_PHONE_APPS_LIST {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_companion_v3 phone_apps_report count",
+                    ));
+                }
+                for app in apps {
+                    app.validate()?;
+                }
+            }
+            Self::LaunchPhoneApp { package_name, .. } => {
+                validate_companion_package_name(
+                    package_name,
+                    "aether_companion_v3 launch_phone_app package_name",
+                )?;
+            }
+            Self::WebcamControl {
+                enabled,
+                max_dim,
+                fps,
+                ..
+            } => {
+                if *enabled && (!(240..=1920).contains(max_dim) || !(1..=30).contains(fps)) {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_companion_v3 webcam_control bounds",
+                    ));
+                }
+            }
+            Self::WebcamJpegFrame {
+                width,
+                height,
+                jpeg_bytes,
+                ..
+            } => {
+                if !(64..=1920).contains(width) || !(64..=1920).contains(height) {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_companion_v3 webcam_jpeg_frame dimensions",
+                    ));
+                }
+                if jpeg_bytes.len() < 2
+                    || jpeg_bytes.len() > MAX_WEBCAM_JPEG_BYTES
+                    || !jpeg_bytes.starts_with(&[0xFF, 0xD8])
+                {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_companion_v3 webcam_jpeg_frame jpeg_bytes",
+                    ));
+                }
+            }
+            Self::BiometricUnlockRequest { reason, .. } => {
+                validate_aether_text(
+                    reason,
+                    MAX_DISCONNECT_REASON_BYTES,
+                    false,
+                    "aether_companion_v3 biometric_unlock_request reason",
+                )?;
+            }
+            Self::BiometricUnlockResponse { .. } => {}
+            Self::DriveManifestRequest => {}
+            Self::DriveManifestReport { entries } => {
+                if entries.len() > MAX_DRIVE_MANIFEST_ENTRIES {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_companion_v3 drive_manifest_report count",
+                    ));
+                }
+                for entry in entries {
+                    entry.validate()?;
+                }
+            }
+            Self::DrivePullFile { rel_path } => {
+                if crate::velox_drive::validate_drive_rel_path(rel_path).is_err() {
+                    return Err(ProtocolError::InvalidField(
+                        "aether_companion_v3 drive_pull_file rel_path",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl AetherCompanionPacket {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.schema_version != AETHER_COMPANION_V3_SCHEMA_VERSION {
+            return Err(ProtocolError::InvalidField(
+                "aether_companion_v3 schema_version",
+            ));
+        }
+        self.payload.validate()
+    }
+}
+
 impl ControlMessage {
     pub fn validate(&self) -> Result<(), ProtocolError> {
         match self {
@@ -2588,6 +2913,9 @@ impl ControlMessage {
                         return Err(ProtocolError::InvalidField("host_wol_info lan_ip"));
                     }
                 }
+            }
+            Self::CompanionV3(packet) => {
+                packet.validate()?;
             }
             Self::RequestKeyframe
             | Self::Ping { .. }
@@ -5627,6 +5955,251 @@ mod tests {
             assert!(
                 msg.validate().is_err(),
                 "HostWolInfo must reject invalid lan_ip {bad_ip:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn companion_v3_tag_37_discriminant_roundtrip_and_strict_validation() {
+        // Confirm tag 36 remains HostWolInfo and tag 37 is strictly CompanionV3.
+        let prev_wol = encode_message(&ControlMessage::HostWolInfo {
+            mac_address: "D8:BB:C1:12:34:56".to_owned(),
+            lan_ip: Some("192.168.1.44".to_owned()),
+        })
+        .expect("encode HostWolInfo");
+        assert_eq!(prev_wol[0], 36u8, "HostWolInfo wire tag must remain 36");
+
+        let mut valid_png = PNG_MAGIC.to_vec();
+        valid_png.extend_from_slice(&[0u8; 16]);
+        let valid_jpeg = vec![0xFF, 0xD8, 0xFF, 0xD9];
+        let valid_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        let valid_payloads = vec![
+            AetherCompanionPayload::RequestAppIcon {
+                package_name: "com.whatsapp".to_owned(),
+            },
+            AetherCompanionPayload::AppIconReport {
+                package_name: "org.telegram.messenger_v2".to_owned(),
+                png_bytes: valid_png.clone(),
+            },
+            AetherCompanionPayload::CallControl {
+                action: AetherCallControlAction::Answer,
+            },
+            AetherCompanionPayload::CallControl {
+                action: AetherCallControlAction::Reject,
+            },
+            AetherCompanionPayload::CallControl {
+                action: AetherCallControlAction::SilenceRinger,
+            },
+            AetherCompanionPayload::PcNotification {
+                id: "notif-101".to_owned(),
+                app_name: "Visual Studio Code".to_owned(),
+                title: "Build completata".to_owned(),
+                body: "Tutti i test sono verdi\n0 errori".to_owned(),
+                timestamp_unix: 1_760_000_000,
+            },
+            AetherCompanionPayload::GamepadModeRequest {
+                enabled: true,
+                controller_idx: 3,
+            },
+            AetherCompanionPayload::PhoneAppsRequest,
+            AetherCompanionPayload::PhoneAppsReport {
+                apps: vec![AetherPhoneAppEntry {
+                    package_name: "com.spotify.music".to_owned(),
+                    label: "Spotify".to_owned(),
+                }],
+            },
+            AetherCompanionPayload::LaunchPhoneApp {
+                package_name: "com.spotify.music".to_owned(),
+                mirror_window: true,
+            },
+            AetherCompanionPayload::WebcamControl {
+                enabled: true,
+                front_camera: false,
+                max_dim: 1280,
+                fps: 30,
+            },
+            AetherCompanionPayload::WebcamControl {
+                enabled: false,
+                front_camera: false,
+                max_dim: 0,
+                fps: 0,
+            },
+            AetherCompanionPayload::WebcamJpegFrame {
+                seq: 42,
+                width: 1280,
+                height: 720,
+                jpeg_bytes: valid_jpeg.clone(),
+            },
+            AetherCompanionPayload::BiometricUnlockRequest {
+                challenge_nonce: [0xA5; 16],
+                reason: "Sblocca PC-Fisso".to_owned(),
+            },
+            AetherCompanionPayload::BiometricUnlockResponse {
+                challenge_nonce: [0xA5; 16],
+                approved: true,
+            },
+            AetherCompanionPayload::DriveManifestRequest,
+            AetherCompanionPayload::DriveManifestReport {
+                entries: vec![AetherDriveEntry {
+                    rel_path: "docs/spec.pdf".to_owned(),
+                    size_bytes: 4096,
+                    mtime_unix: 1_760_000_123,
+                    sha256_hex: valid_sha.to_owned(),
+                }],
+            },
+            AetherCompanionPayload::DrivePullFile {
+                rel_path: "docs/spec.pdf".to_owned(),
+            },
+        ];
+
+        for payload in valid_payloads {
+            let msg = ControlMessage::CompanionV3(AetherCompanionPacket {
+                schema_version: AETHER_COMPANION_V3_SCHEMA_VERSION,
+                payload,
+            });
+            msg.validate().expect("valid CompanionV3");
+            let wire = encode_message(&msg).expect("encode CompanionV3");
+            assert_eq!(wire[0], 37u8, "CompanionV3 wire tag must be strictly 37");
+            let decoded: ControlMessage = decode_message(&wire).expect("decode CompanionV3");
+            decoded.validate().expect("decoded CompanionV3 valid");
+            assert_eq!(decoded, msg);
+        }
+
+        // Negative validation checks.
+        let bad_schema = ControlMessage::CompanionV3(AetherCompanionPacket {
+            schema_version: 2,
+            payload: AetherCompanionPayload::PhoneAppsRequest,
+        });
+        assert!(bad_schema.validate().is_err());
+
+        let invalid_payloads = vec![
+            // Bad package names
+            AetherCompanionPayload::RequestAppIcon {
+                package_name: String::new(),
+            },
+            AetherCompanionPayload::RequestAppIcon {
+                package_name: "../evil.pkg".to_owned(),
+            },
+            AetherCompanionPayload::RequestAppIcon {
+                package_name: "com..double".to_owned(),
+            },
+            AetherCompanionPayload::RequestAppIcon {
+                package_name: "a".repeat(129),
+            },
+            // Bad PNG magic / size
+            AetherCompanionPayload::AppIconReport {
+                package_name: "com.valid.app".to_owned(),
+                png_bytes: vec![0u8; 20],
+            },
+            AetherCompanionPayload::AppIconReport {
+                package_name: "com.valid.app".to_owned(),
+                png_bytes: PNG_MAGIC.to_vec(), // < 16 bytes
+            },
+            AetherCompanionPayload::AppIconReport {
+                package_name: "com.valid.app".to_owned(),
+                png_bytes: {
+                    let mut over = PNG_MAGIC.to_vec();
+                    over.resize(MAX_APP_ICON_PNG_BYTES + 1, 0);
+                    over
+                },
+            },
+            // PcNotification with Bidi override or NUL
+            AetherCompanionPayload::PcNotification {
+                id: "n-1".to_owned(),
+                app_name: "App".to_owned(),
+                title: "Spoof\u{202E}gpj.exe".to_owned(),
+                body: "ok".to_owned(),
+                timestamp_unix: 1,
+            },
+            AetherCompanionPayload::PcNotification {
+                id: "n-1".to_owned(),
+                app_name: "App".to_owned(),
+                title: "Title".to_owned(),
+                body: "has\0nul".to_owned(),
+                timestamp_unix: 1,
+            },
+            // Gamepad index out of range
+            AetherCompanionPayload::GamepadModeRequest {
+                enabled: true,
+                controller_idx: MAX_GAMEPAD_CONTROLLERS,
+            },
+            // PhoneAppsReport > 250
+            AetherCompanionPayload::PhoneAppsReport {
+                apps: (0..=MAX_PHONE_APPS_LIST)
+                    .map(|i| AetherPhoneAppEntry {
+                        package_name: format!("com.app.item_{i}"),
+                        label: "App".to_owned(),
+                    })
+                    .collect(),
+            },
+            // WebcamControl enabled with invalid bounds
+            AetherCompanionPayload::WebcamControl {
+                enabled: true,
+                front_camera: true,
+                max_dim: 120,
+                fps: 15,
+            },
+            AetherCompanionPayload::WebcamControl {
+                enabled: true,
+                front_camera: true,
+                max_dim: 720,
+                fps: 60,
+            },
+            // WebcamJpegFrame bad magic, dim, or size
+            AetherCompanionPayload::WebcamJpegFrame {
+                seq: 1,
+                width: 640,
+                height: 480,
+                jpeg_bytes: vec![0x89, 0x50, 0x4E, 0x47],
+            },
+            AetherCompanionPayload::WebcamJpegFrame {
+                seq: 1,
+                width: 32,
+                height: 480,
+                jpeg_bytes: valid_jpeg.clone(),
+            },
+            AetherCompanionPayload::WebcamJpegFrame {
+                seq: 1,
+                width: 640,
+                height: 480,
+                jpeg_bytes: {
+                    let mut over = vec![0xFF, 0xD8];
+                    over.resize(MAX_WEBCAM_JPEG_BYTES + 1, 0);
+                    over
+                },
+            },
+            // Drive traversal, Windows reserved names, uppercase SHA-256
+            AetherCompanionPayload::DrivePullFile {
+                rel_path: "../secret.txt".to_owned(),
+            },
+            AetherCompanionPayload::DrivePullFile {
+                rel_path: "docs/CON.txt".to_owned(),
+            },
+            AetherCompanionPayload::DrivePullFile {
+                rel_path: "/etc/passwd".to_owned(),
+            },
+            AetherCompanionPayload::DrivePullFile {
+                rel_path: "C:secret.txt".to_owned(),
+            },
+            AetherCompanionPayload::DriveManifestReport {
+                entries: vec![AetherDriveEntry {
+                    rel_path: "docs/spec.pdf".to_owned(),
+                    size_bytes: 10,
+                    mtime_unix: 1,
+                    sha256_hex: valid_sha.to_ascii_uppercase(),
+                }],
+            },
+        ];
+
+        for bad in invalid_payloads {
+            let pkt = AetherCompanionPacket {
+                schema_version: AETHER_COMPANION_V3_SCHEMA_VERSION,
+                payload: bad,
+            };
+            assert!(
+                pkt.validate().is_err(),
+                "expected CompanionV3 validation to reject invalid payload: {pkt:?}"
             );
         }
     }

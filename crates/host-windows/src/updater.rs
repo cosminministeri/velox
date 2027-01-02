@@ -16,13 +16,13 @@ use sha2::{Digest, Sha256};
 use crate::discovery::is_tailscale_or_loopback_source;
 
 /// Current Velox application semantic version advertised across discovery, UI, and updates.
-pub const APP_VERSION: &str = "0.25.0";
+pub const APP_VERSION: &str = "0.26.0";
 
 /// Tagged release version string corresponding to `APP_VERSION`.
-pub const APP_VERSION_TAG: &str = "v0.25.0";
+pub const APP_VERSION_TAG: &str = "v0.26.0";
 
-/// Default Android `versionCode` paired with `APP_VERSION` (`0.25.0` -> `34`).
-pub const DEFAULT_ANDROID_VERSION_CODE: u32 = 34;
+/// Default Android `versionCode` paired with `APP_VERSION` (`0.26.0` -> `35`).
+pub const DEFAULT_ANDROID_VERSION_CODE: u32 = 35;
 
 /// TCP port for the built-in Tailscale-only peer-to-peer update HTTP server.
 pub const UPDATE_HTTP_PORT: u16 = 47987;
@@ -39,7 +39,7 @@ const ALLOWED_CLOUD_WINDOWS_DOWNLOAD_PREFIX: &str =
 const GITHUB_API_HOST: &str = "api.github.com";
 #[cfg(windows)]
 const GITHUB_LATEST_API_PATH: &str = "/repos/cosminministeri/velox/releases/latest";
-const USER_AGENT: &str = "Velox-Updater/0.25.0";
+const USER_AGENT: &str = "Velox-Updater/0.26.0";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -4114,5 +4114,13 @@ mod tests {
         assert!(parse_cloud_latest_release_update(&android_only_ws)
             .expect("whitespace windows_url must return Ok(None)")
             .is_none());
+    }
+
+    #[test]
+    fn app_version_constants_match_v0_26_0_and_android_version_code_35() {
+        assert_eq!(APP_VERSION, "0.26.0");
+        assert_eq!(APP_VERSION_TAG, "v0.26.0");
+        assert_eq!(DEFAULT_ANDROID_VERSION_CODE, 35);
+        assert_eq!(USER_AGENT, "Velox-Updater/0.26.0");
     }
 }

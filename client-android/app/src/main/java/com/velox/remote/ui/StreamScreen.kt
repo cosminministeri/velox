@@ -250,6 +250,27 @@ fun StreamScreen(
     var showDisconnectConfirm by remember { mutableStateOf(false) }
     var laserModeEnabled by remember(session) { mutableStateOf(false) }
     var showGamepadOverlay by remember(session) { mutableStateOf(false) }
+    val pcRequestedGamepad by session.pcRequestedGamepadMode.collectAsState()
+
+    LaunchedEffect(session, pcRequestedGamepad) {
+        when (pcRequestedGamepad) {
+            true -> {
+                showGamepadOverlay = true
+                showImeBar = false
+                laserModeEnabled = false
+                session.sendNeutralGamepadState(0)
+                session.clearPcRequestedGamepadMode()
+            }
+
+            false -> {
+                showGamepadOverlay = false
+                session.sendNeutralGamepadState(0)
+                session.clearPcRequestedGamepadMode()
+            }
+
+            null -> Unit
+        }
+    }
     var ctrlSticky by remember(session) { mutableStateOf(false) }
     var altSticky by remember(session) { mutableStateOf(false) }
     var toolbarExpanded by remember(session) { mutableStateOf(true) }
@@ -1082,6 +1103,7 @@ fun StreamScreen(
                         showImeBar = false
                         laserModeEnabled = false
                     }
+                    session.sendNeutralGamepadState(0)
                 },
                 onEnterPip = {
                     toolbarExpanded = false
@@ -1278,6 +1300,7 @@ fun StreamScreen(
                                     showImeBar = false
                                     laserModeEnabled = false
                                 }
+                                session.sendNeutralGamepadState(0)
                             },
                             onEnterPip = onEnterPip,
                             onDisconnectClick = {

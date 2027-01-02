@@ -15,8 +15,8 @@ android {
         applicationId = "com.velox.remote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 34
-        versionName = "0.25.0"
+        versionCode = 35
+        versionName = "0.26.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -71,5 +71,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
     implementation("com.google.zxing:core:3.5.3")
 
+    testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

@@ -22,6 +22,8 @@ pub const MAX_RELAY_SERVER_BYTES: usize = 256;
 pub const MAX_RETIRED_TAGS: usize = 32;
 pub const MAX_MUTED_NOTIFICATION_APPS: usize = 64;
 pub const MAX_MUTED_NOTIFICATION_APP_BYTES: usize = 64;
+pub const MAX_FAVORITE_DEVICES: usize = 64;
+pub const MAX_FAVORITE_DEVICE_ID_BYTES: usize = 96;
 pub const MIN_HOST_MAX_CLIENTS: u8 = 1;
 pub const MAX_HOST_MAX_CLIENTS: u8 = 4;
 pub const DEFAULT_HOST_MAX_CLIENTS: u8 = 4;
@@ -255,6 +257,34 @@ impl UiAccentColor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareDisplayMode {
+    #[default]
+    Mirror,
+    Extend,
+}
+
+impl ShareDisplayMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Mirror => "mirror",
+            Self::Extend => "extend",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mirror" => Some(Self::Mirror),
+            "extend" => Some(Self::Extend),
+            _ => None,
+        }
+    }
+}
+
+/// Alias for [`VeloxSettings`] supporting callers referring to `AppSettings`.
+pub type AppSettings = VeloxSettings;
+
 /// Persistent shared Host + Client settings stored atomically as JSON (`settings.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VeloxSettings {
@@ -350,6 +380,20 @@ pub struct VeloxSettings {
     pub notchie_enabled: bool,
     #[serde(default)]
     pub muted_notification_apps: Vec<String>,
+
+    // v0.26.0 Companion V3, Display Share Mode & VeloxDrive preferences.
+    #[serde(default)]
+    pub share_display_mode: ShareDisplayMode,
+    #[serde(default = "default_true")]
+    pub pc_to_phone_notifications: bool,
+    #[serde(default)]
+    pub near_lock_on_phone_disconnect: bool,
+    #[serde(default)]
+    pub velox_drive_enabled: bool,
+    #[serde(default = "default_true")]
+    pub velox_drive_auto_sync: bool,
+    #[serde(default)]
+    pub favorite_device_ids: Vec<String>,
 }
 
 impl Default for VeloxSettings {
@@ -401,6 +445,12 @@ impl Default for VeloxSettings {
             follow_phone_dnd: false,
             notchie_enabled: false,
             muted_notification_apps: Vec::new(),
+            share_display_mode: ShareDisplayMode::Mirror,
+            pc_to_phone_notifications: true,
+            near_lock_on_phone_disconnect: false,
+            velox_drive_enabled: false,
+            velox_drive_auto_sync: true,
+            favorite_device_ids: Vec::new(),
         }
     }
 }
@@ -529,6 +579,61 @@ fn sanitize_muted_notification_apps(raw: &[String]) -> Vec<String> {
             if seen.insert(key) {
                 cleaned.push(clean);
                 if cleaned.len() >= MAX_MUTED_NOTIFICATION_APPS {
+                    break;
+                }
+            }
+        }
+    }
+    cleaned
+}
+
+/// Sanitizes a favorite device identifier (`VLX-...`, `INV-...`, tag, or peer key):
+/// strips control/Bidi/invisible characters, collapses internal whitespace, trims edges,
+/// and caps at 96 UTF-8 bytes.
+pub fn sanitize_favorite_device_id(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len().min(MAX_FAVORITE_DEVICE_ID_BYTES));
+    let mut last_was_space = false;
+
+    for ch in raw.chars() {
+        if ch == '\t' || (!is_forbidden_display_char(ch) && ch.is_whitespace()) {
+            if !out.is_empty() && !last_was_space {
+                if out.len() + 1 > MAX_FAVORITE_DEVICE_ID_BYTES {
+                    break;
+                }
+                out.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+        if is_forbidden_display_char(ch) {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_FAVORITE_DEVICE_ID_BYTES {
+            break;
+        }
+        out.push(ch);
+        last_was_space = false;
+    }
+
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn sanitize_favorite_device_ids(raw: &[String]) -> Vec<String> {
+    let mut cleaned = Vec::with_capacity(raw.len().min(MAX_FAVORITE_DEVICES));
+    let mut seen: HashSet<String> = HashSet::new();
+    for entry in raw {
+        if let Some(clean) = sanitize_favorite_device_id(entry) {
+            let key = clean.to_lowercase();
+            if seen.insert(key) {
+                cleaned.push(clean);
+                if cleaned.len() >= MAX_FAVORITE_DEVICES {
                     break;
                 }
             }
@@ -696,6 +801,43 @@ impl VeloxSettings {
         self.relay_server = sanitize_relay_server(self.relay_server.as_deref());
         self.muted_notification_apps =
             sanitize_muted_notification_apps(&self.muted_notification_apps);
+        self.favorite_device_ids = sanitize_favorite_device_ids(&self.favorite_device_ids);
+    }
+
+    /// Returns `true` if `device_id` is marked as a favorite (case-insensitive).
+    pub fn is_device_favorite(&self, device_id: &str) -> bool {
+        let Some(target) = sanitize_favorite_device_id(device_id) else {
+            return false;
+        };
+        let target_lower = target.to_lowercase();
+        self.favorite_device_ids.iter().any(|entry| {
+            sanitize_favorite_device_id(entry)
+                .is_some_and(|clean| clean.to_lowercase() == target_lower)
+        })
+    }
+
+    /// Toggles favorite state for `device_id` in `favorite_device_ids`, enforcing sanitization,
+    /// case-insensitive deduplication, and the 64-entry cap.
+    ///
+    /// Returns `true` if the device is now favorited, or `false` if removed (or empty/invalid).
+    pub fn toggle_favorite_device(&mut self, device_id: &str) -> bool {
+        let Some(clean) = sanitize_favorite_device_id(device_id) else {
+            return false;
+        };
+        self.favorite_device_ids = sanitize_favorite_device_ids(&self.favorite_device_ids);
+        let target_lower = clean.to_lowercase();
+        let prev_len = self.favorite_device_ids.len();
+        self.favorite_device_ids
+            .retain(|entry| entry.to_lowercase() != target_lower);
+        if self.favorite_device_ids.len() < prev_len {
+            return false;
+        }
+        if self.favorite_device_ids.len() >= MAX_FAVORITE_DEVICES {
+            let excess = self.favorite_device_ids.len() + 1 - MAX_FAVORITE_DEVICES;
+            self.favorite_device_ids.drain(..excess);
+        }
+        self.favorite_device_ids.push(clean);
+        true
     }
 
     /// Returns `true` if notifications from `app_name` are currently muted (case-insensitive).
@@ -1261,6 +1403,37 @@ fn serialize_settings_json(s: &VeloxSettings) -> String {
         }
         push_json_escaped(&mut out, app);
     }
+    out.push_str("],\n");
+    out.push_str("  \"share_display_mode\": ");
+    push_json_escaped(&mut out, s.share_display_mode.as_str());
+    out.push_str(",\n");
+    let _ = writeln!(
+        &mut out,
+        "  \"pc_to_phone_notifications\": {},",
+        s.pc_to_phone_notifications
+    );
+    let _ = writeln!(
+        &mut out,
+        "  \"near_lock_on_phone_disconnect\": {},",
+        s.near_lock_on_phone_disconnect
+    );
+    let _ = writeln!(
+        &mut out,
+        "  \"velox_drive_enabled\": {},",
+        s.velox_drive_enabled
+    );
+    let _ = writeln!(
+        &mut out,
+        "  \"velox_drive_auto_sync\": {},",
+        s.velox_drive_auto_sync
+    );
+    out.push_str("  \"favorite_device_ids\": [");
+    for (idx, fav_id) in s.favorite_device_ids.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        push_json_escaped(&mut out, fav_id);
+    }
     out.push_str("]\n");
     out.push_str("}\n");
     out
@@ -1683,6 +1856,32 @@ fn parse_settings_json(input: &str) -> Result<VeloxSettings, String> {
                     })
                     .collect();
             }
+            ("share_display_mode", JsonValue::Str(s)) => {
+                if let Some(mode) = ShareDisplayMode::parse_str(&s) {
+                    out.share_display_mode = mode;
+                }
+            }
+            ("pc_to_phone_notifications", JsonValue::Bool(b)) => {
+                out.pc_to_phone_notifications = b;
+            }
+            ("near_lock_on_phone_disconnect", JsonValue::Bool(b)) => {
+                out.near_lock_on_phone_disconnect = b;
+            }
+            ("velox_drive_enabled", JsonValue::Bool(b)) => {
+                out.velox_drive_enabled = b;
+            }
+            ("velox_drive_auto_sync", JsonValue::Bool(b)) => {
+                out.velox_drive_auto_sync = b;
+            }
+            ("favorite_device_ids", JsonValue::Array(items)) => {
+                out.favorite_device_ids = items
+                    .into_iter()
+                    .filter_map(|v| match v {
+                        JsonValue::Str(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect();
+            }
             // Ignore unknown fields (including `"version"`) and mismatched types gracefully.
             _ => {}
         }
@@ -1789,6 +1988,12 @@ mod tests {
             follow_phone_dnd: true,
             notchie_enabled: true,
             muted_notification_apps: vec!["Instagram".to_owned(), "TikTok".to_owned()],
+            share_display_mode: ShareDisplayMode::Extend,
+            pc_to_phone_notifications: false,
+            near_lock_on_phone_disconnect: true,
+            velox_drive_enabled: true,
+            velox_drive_auto_sync: false,
+            favorite_device_ids: vec!["VLX-A1B2-C3D4".to_owned(), "INV-7777".to_owned()],
         };
         custom.save_atomic(&path).expect("save_atomic");
         let loaded = VeloxSettings::load(&path);
@@ -2342,5 +2547,73 @@ mod tests {
         assert_eq!(wrong_types.kvm_arrival_guard_ms, 250);
         assert!(wrong_types.kvm_jump_hotkey_enabled);
         assert!(!wrong_types.notchie_enabled);
+    }
+
+    #[test]
+    fn v026_companion_and_velox_drive_settings_legacy_defaults_and_roundtrip() {
+        let def = AppSettings::default();
+        assert_eq!(def.share_display_mode, ShareDisplayMode::Mirror);
+        assert!(def.pc_to_phone_notifications);
+        assert!(!def.near_lock_on_phone_disconnect);
+        assert!(!def.velox_drive_enabled);
+        assert!(def.velox_drive_auto_sync);
+
+        // Legacy v0.25.0 settings.json without any v0.26.0 fields deserializes cleanly with defaults.
+        let legacy_json = r#"{
+            "version": 1,
+            "host_fps": 60,
+            "host_max_bitrate_kbps": 25000,
+            "notchie_enabled": true
+        }"#;
+        let legacy = AppSettings::from_json_str(legacy_json)
+            .expect("parse legacy settings.json without v0.26.0 fields");
+        assert!(legacy.notchie_enabled);
+        assert_eq!(legacy.share_display_mode, ShareDisplayMode::Mirror);
+        assert!(legacy.pc_to_phone_notifications);
+        assert!(!legacy.near_lock_on_phone_disconnect);
+        assert!(!legacy.velox_drive_enabled);
+        assert!(legacy.velox_drive_auto_sync);
+
+        // Custom v0.26.0 values round-trip via JSON and postcard/serde.
+        let custom = AppSettings {
+            share_display_mode: ShareDisplayMode::Extend,
+            pc_to_phone_notifications: false,
+            near_lock_on_phone_disconnect: true,
+            velox_drive_enabled: true,
+            velox_drive_auto_sync: false,
+            favorite_device_ids: vec!["VLX-ABCD-1234".to_owned(), "INV-9988".to_owned()],
+            ..AppSettings::default()
+        };
+        let encoded = custom.to_json_string();
+        assert!(encoded.contains("\"share_display_mode\": \"extend\""));
+        assert!(encoded.contains("\"pc_to_phone_notifications\": false"));
+        assert!(encoded.contains("\"near_lock_on_phone_disconnect\": true"));
+        assert!(encoded.contains("\"velox_drive_enabled\": true"));
+        assert!(encoded.contains("\"velox_drive_auto_sync\": false"));
+        assert!(encoded.contains("\"favorite_device_ids\": [\"VLX-ABCD-1234\", \"INV-9988\"]"));
+
+        let mut decoded =
+            AppSettings::from_json_str(&encoded).expect("roundtrip v0.26.0 settings");
+        assert_eq!(decoded, custom);
+        assert!(decoded.is_device_favorite("vlx-abcd-1234"));
+        assert!(!decoded.toggle_favorite_device("VLX-ABCD-1234"));
+        assert!(!decoded.is_device_favorite("VLX-ABCD-1234"));
+        assert!(decoded.toggle_favorite_device("VLX-NEW-5555"));
+        assert!(decoded.is_device_favorite("vlx-new-5555"));
+        decoded.favorite_device_ids = custom.favorite_device_ids.clone();
+
+        let serde_bytes = postcard::to_allocvec(&custom).expect("serde serialize AppSettings");
+        let serde_decoded: AppSettings =
+            postcard::from_bytes(&serde_bytes).expect("serde deserialize AppSettings");
+        assert_eq!(serde_decoded, custom);
+
+        // Invalid enum string or mismatched types fall back safely to defaults.
+        let invalid = AppSettings::from_json_str(
+            r#"{"share_display_mode":"triple_head","pc_to_phone_notifications":"no","velox_drive_enabled":123}"#,
+        )
+        .expect("ignore invalid v0.26.0 JSON field types");
+        assert_eq!(invalid.share_display_mode, ShareDisplayMode::Mirror);
+        assert!(invalid.pc_to_phone_notifications);
+        assert!(!invalid.velox_drive_enabled);
     }
 }

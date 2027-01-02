@@ -4,7 +4,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/Release-v0.25.0-6EB5FF?style=for-the-badge&labelColor=151518)](https://github.com/cosminministeri/velox/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.26.0-6EB5FF?style=for-the-badge&labelColor=151518)](https://github.com/cosminministeri/velox/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Native_Core_%26_Windows-F97316?style=for-the-badge&logo=rust&logoColor=white&labelColor=0F172A)](crates/core)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack_Compose_Android-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white&labelColor=0F172A)](client-android)
 [![Transport](https://img.shields.io/badge/Transport-MoQ_%2B_RS--GF256_FEC_%2B_BBR-34D399?style=for-the-badge&labelColor=0F172A)](#architettura-end-to-end)
@@ -27,8 +27,10 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.25.0 (Phone Link Background Companion `0%` Video · TwinDesk × Aether Glass Complete · Velox Web Zero-Install · PhoneData · Notchie · KVM Pro · Portable · Bulletproof WoL)** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.26.0 (`★ Preferiti` Zero-Account · Collegamento al Telefono `t = 0 ms` Full Auto-Sync · Kernel Xbox 360 Gamepad + Giroscopio · Tray `Phone Hub` · `Velox Camera` Webcam `24 fps` · Virtual Display `Estendi` · `Velox Drive` · Biometria & Android TV)** | Client tradizionali (Electron / Cloud) |
 |---|---|---|
+| **Collegamento al Telefono `t = 0 ms` + Tray `Phone Hub` + `Velox Camera`** | **Onboarding guidato 1-tap stile Windows `"Collegamento al Telefono"`** (`PhoneLinkSetupSheet`) con **sincronizzazione istantanea a `t = 0 ms`** di **Galleria/Foto, SMS, Contatti, Chiamate (`Rispondi`/`Rifiuta`/`Silenzia`), Notifiche attive con icone app reali `36×36` e App installate (`Avvia`)** · **Control Center `Phone Hub`** cliccando l'icona Tray (`0%` CPU nascosto) · **Telefono come Webcam PC `24 fps`** (`Velox Camera` Direct2D + stream loopback `127.0.0.1/mjpeg` per OBS/Discord/Zoom/Teams) · **`★ Preferiti` Zero-Account**, **`Velox Drive`** bidirezionale, **Near-Lock** + **Sblocco Biometrico** e **Android TV** | Richiedono account cloud Microsoft/terzi, mirroring video acceso o più app separate |
+| **Vero Gamepad Xbox 360 Kernel (`joy.cpl` / XInput) + Virtual Display `Estendi`** | **Backend pure-Rust Direct Kernel `ViGEmBus` IOCTL** (zero `ViGEmClient.dll` richiesta + installer 1-click verificato SHA-256 & Authenticode): attivando **`🎮 Gamepad`** da PC o telefono, Windows riconosce istantaneamente **`Controller (Xbox 360 For Windows)`** in `joy.cpl`, Steam e giochi, con **sterzo a Giroscopio** + Rumble · **Modalità `Estendi (2° Monitor)`** automatica via `Parsec Virtual Display Adapter` | Gamepad non visti da Windows finché non si installano tool manuali o solo mirroring schermo |
 | **Phone Link / Companion Background (`0%` Video, `0%` GPU)** | **Collegamento smartphone permanente in background (`VeloxPhoneLinkService` + `CompanionSessionManager`)**: resta collegato al PC anche a schermo spento o in altre app per **Foto, SMS, Contatti, Scatto Remoto, Notifiche, Auto-OTP 2FA, Call Pause, Quick Actions, Drop, Appunti e Notchie**, con **QR Companion diretto** nella scheda `Telefono` del PC, promozione `0 ms` a `Schermo PC`/`Controller` e auto-riconnessione intelligente | Richiedono mirroring video acceso o cloud esterni |
 | **Aether Glass UI (Windows Direct2D + Android Jetpack Compose)** | **Estetica flagship unificata `#151518` + doppio bloom radiale `#0A84FF`/`#5E5CE6`**: Frameless Titlebar Windows 11 fusa sul vetro, sidebar ultra-snella a 4 voci (`Dispositivi`, `Appunti`, `Condividi`, `Impostazioni`), card vetro `20dp` con top specular rim `1px`, pillole CTA `#6EB5FF`/`#101114` (AAA 8.8:1), **0% CPU a riposo** e parità totale su Android | Interfacce Electron pesanti o disallineate tra desktop e mobile |
 | **Clipboard V2 + Drag & Drop sulle Card + Media & Volume Live** | **Cronologia Appunti sincronizzata (`Appunti`)** event-driven protetta da password manager · **Drag & Drop UIPI-safe direttamente sulle Card Dispositivi** con progress bar inline e trasferimento `0% GPU` · **Controllo Media & Volume PC live** (WASAPI + WinRT SMTC Now Playing sincronizzato su Android) | Trasferimenti separati o nessun controllo media/volume sincronizzato |
@@ -187,8 +189,8 @@ Misurazioni eseguite su hardware reale (**NVIDIA RTX 3090**, monitor primario **
 | **Latenza Totale Pipeline Host (Cattura + Resize + NV12 + NVENC)** | **`5.75 ms`** | Intera pipeline 100% in VRAM GPU (`dxgi-d3d11-zerocopy`) |
 | **Rendering Client Windows (DirectX 11 / DirectX 12 Zero-Copy)** | **`< 1 ms`** | `IDXGISwapChain1` (DX11) o `IDXGISwapChain3` Waitable 1-frame + `ALLOW_TEARING` + HLSL BT.709 (DX12), VSync ON/OFF |
 | **Dimensione Wizard Windows (`Velox-Setup.exe`)** | **`~5.32 MB`** | Installer grafico unico Inno Setup 6 (scelta Username + `Velox.exe` compresso LZMA2 + Edge-KVM + `fx2` Resume + Modal Approvazione Direct2D + DX11/DX12 + Firewall LAN `LocalSubnet` Public/Private) |
-| **Dimensione APK Android (`Velox-Android.apk`)** | **`~25 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI con Aether Glass, Controller `0% GPU`, ReZume, Bridge Notifiche, IT/EN, AV1, 120 FPS, Gamepad, Mic Opus, E2E Relay `RLY1`, E2E X25519+AES-256-GCM, deep link `velox://`), firmato `v0.23.0` / `versionCode 32` |
-| **Qualità & Verifica automatica** | **`450/450` test Rust OK** | `0` warning `clippy -D warnings` · CI GitHub Actions 3/3 verde (Node 24, Windows MSVC, Android API 35) · `0` warning Inno · `0` errori `lintDebug` · Audit Ostile `PASS` |
+| **Dimensione APK Android (`Velox-Android.apk`)** | **`~25 MB`** | ARM64-v8a nativo (`libvelox_core_ffi.so` via UniFFI con Aether Glass, Phone Link `t=0ms`, `★ Preferiti`, Gamepad + Giroscopio, `Camera2` Webcam, `Velox Drive`, Biometria, Android TV, AV1, 120 FPS, Mic Opus, E2E Relay `RLY1`), firmato `v0.26.0` / `versionCode 35` |
+| **Qualità & Verifica automatica** | **`568+` test Rust + `10` JUnit OK** | `0` warning `clippy -D warnings` · CI GitHub Actions 3/3 verde (Node 24, Windows MSVC, Android API 35) · `0` warning Inno · `0` errori `lintDebug` · Audit Carbon High 3-Round `PASS` |
 
 ---
 
@@ -223,7 +225,7 @@ Nella pagina **[Releases](https://github.com/cosminministeri/velox/releases/late
 3. Per aggiungere un amico clicca **`+ Aggiungi Amico`**, scrivi il suo tag **`Username#12345`** e premi **`Invia Richiesta`** — appena accetta, premi **`Avvia ▶`** sulla sua card!
 
 ### 2. Smartphone Android
-1. Installa **`Velox-Android.apk`** (`v0.24.0`, `versionCode 33`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Username#XXXXX, Chiave Personale o permessi).
+1. Installa **`Velox-Android.apk`** (`v0.26.0`, `versionCode 35`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Preferiti, Username#XXXXX, Chiave Personale o permessi).
 2. **Per controllare il PC:** apri il tab **Connetti**, tocca **`+ Amico`** e scrivi il tag **`Username#12345`** del tuo PC (oppure tocca **`▶`** su una card già salvata), scegli qualità/codec (`Auto`/`Ultra 1440p`, `H.264`/`HEVC`) e premi **Connetti**.
 3. **Per controllare il telefono dal PC (senza root):** apri il tab **Condividi**, salva la stessa **Chiave Personale** (o crea un invito Amico), abilita **Controllo Touch da PC** nelle impostazioni Accessibilità di Android e premi **Avvia Condivisione**.
 

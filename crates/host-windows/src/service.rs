@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -127,6 +127,42 @@ pub const PORTABLE_DATA_DIRNAME: &str = "velox-data";
 pub const EXPLORER_ACTION_FILENAME: &str = "explorer_action.json";
 /// Named kernel auto-reset event signaled by Explorer context-menu CLI to wake the Dashboard.
 pub const EXPLORER_ACTION_EVENT: &str = "Global\\VeloxExplorerAction";
+/// Named `512 KiB` shared-memory section for zero-disk 24fps webcam frames (`SYSTEM+Admins`).
+pub const WEBCAM_SHM_NAME_GLOBAL: &str = "Global\\VeloxWebcamShm";
+/// Session-local shared-memory fallback for portable / non-elevated user mode.
+pub const WEBCAM_SHM_NAME_LOCAL: &str = "Local\\VeloxWebcamShm";
+/// Named kernel auto-reset event signaled whenever a new webcam JPEG frame is committed in SHM.
+pub const WEBCAM_FRAME_EVENT_GLOBAL: &str = "Global\\VeloxWebcamFrame";
+/// Session-local auto-reset event fallback for portable / non-elevated user mode.
+pub const WEBCAM_FRAME_EVENT_LOCAL: &str = "Local\\VeloxWebcamFrame";
+/// Total size of `VeloxWebcamShm` (`512 KiB`).
+pub const WEBCAM_SHM_TOTAL_BYTES: usize = 512 * 1024;
+/// Maximum JPEG payload stored inside `VeloxWebcamShm` (`500_000` bytes).
+pub const WEBCAM_SHM_MAX_JPEG_BYTES: usize = 500_000;
+/// Bitflag inside [`WebcamShmHeader::flags`] indicating front-camera horizontal mirror hint.
+pub const WEBCAM_SHM_FLAG_MIRROR_HINT: u16 = 0x0001;
+/// Runtime IPC file carrying `CompanionV3` commands from Dashboard/Tray/Notchie to Host (`SYSTEM+Admins`).
+pub const COMPANION_V3_CMD_FILENAME: &str = "companion_v3_cmd.json";
+/// Named kernel mutex serializing cross-process read-modify-write & claim on `companion_v3_cmd.json`.
+pub const COMPANION_V3_CMD_LOCK_MUTEX: &str = "Global\\VeloxCompanionV3CmdLock";
+/// Session-local fallback kernel mutex for `companion_v3_cmd.json` in portable/user mode.
+pub const COMPANION_V3_CMD_LOCK_MUTEX_LOCAL: &str = "Local\\VeloxCompanionV3CmdLock";
+/// Named kernel auto-reset event signaled when `companion_v3_cmd.json` has queued commands.
+pub const COMPANION_V3_CMD_EVENT: &str = "Global\\VeloxCompanionV3Cmd";
+/// Session-local fallback event for `companion_v3_cmd.json` in portable/user mode.
+pub const COMPANION_V3_CMD_EVENT_LOCAL: &str = "Local\\VeloxCompanionV3Cmd";
+/// Runtime IPC file carrying `CompanionV3` live state snapshot from Host to UI (`SYSTEM+Admins`).
+pub const COMPANION_V3_STATE_FILENAME: &str = "companion_v3_state.json";
+/// Named kernel auto-reset event signaled when `companion_v3_state.json` is updated.
+pub const COMPANION_V3_STATE_EVENT: &str = "Global\\VeloxCompanionV3State";
+/// Session-local fallback event for `companion_v3_state.json` in portable/user mode.
+pub const COMPANION_V3_STATE_EVENT_LOCAL: &str = "Local\\VeloxCompanionV3State";
+/// Bounded subdirectory under config dir caching validated `36×36` PNG Android app icons (`<= 120` files).
+pub const PHONE_ICONS_DIRNAME: &str = "phone_icons";
+/// Maximum accepted PNG byte size for a cached phone app icon (`24 KiB`).
+pub const MAX_PHONE_ICON_PNG_BYTES: usize = 24 * 1024;
+/// Maximum number of PNG app icons retained in `phone_icons\`.
+pub const MAX_PHONE_ICONS_CACHED: usize = 120;
 
 const LIVE_STATUS_FILENAME: &str = "live_status.json";
 const MAX_LIVE_STATUS_BYTES: usize = 16 * 1024;
@@ -157,6 +193,11 @@ const MAX_PHONE_DATA_REQ_IPC_BYTES: usize = 16 * 1024;
 const MAX_PHONE_THUMBS_CACHED: usize = 24;
 const MAX_OTP_TOAST_IPC_BYTES: usize = 2 * 1024;
 const MAX_EXPLORER_ACTION_IPC_BYTES: usize = 16 * 1024;
+const MAX_COMPANION_V3_CMD_IPC_BYTES: usize = 32 * 1024;
+const MAX_COMPANION_V3_CMD_QUEUE: usize = 16;
+const MAX_COMPANION_V3_STATE_IPC_BYTES: usize = 256 * 1024;
+const WEBCAM_SHM_HEADER_BYTES: usize = 24;
+const PNG_SIGNATURE_BYTES: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const MAX_JSON_SKIP_DEPTH: usize = 8;
 const SENT_FRIEND_REQUEST_TTL_SECS: u64 = 48 * 3600;
 const SENT_FRIEND_REQUEST_CAP: usize = 64;
@@ -176,6 +217,8 @@ static IN_PROCESS_PHONE_ACTION_SIGNAL: AtomicBool = AtomicBool::new(false);
 static IN_PROCESS_PHONE_DATA_REQ_SIGNAL: AtomicBool = AtomicBool::new(false);
 static IN_PROCESS_KICK_CLIENT_REQ_SIGNAL: AtomicBool = AtomicBool::new(false);
 static IN_PROCESS_EXPLORER_ACTION_SIGNAL: AtomicBool = AtomicBool::new(false);
+static IN_PROCESS_COMPANION_V3_CMD_SIGNAL: AtomicBool = AtomicBool::new(false);
+static IN_PROCESS_COMPANION_V3_STATE_SIGNAL: AtomicBool = AtomicBool::new(false);
 
 fn detect_sibling_portable_marker() -> bool {
     let Ok(exe) = std::env::current_exe() else {
@@ -423,6 +466,89 @@ pub struct IpcPhoneActionRequest {
 pub struct IpcOtpToast {
     pub app_name: String,
     pub timestamp_unix: u64,
+}
+
+/// Lock-free 24-byte seqlock header placed at offset `0` of `Global\VeloxWebcamShm` (`512 KiB`).
+///
+/// - `seq` is `0` before the first frame, **odd** while a writer is actively updating the slot,
+///   and **even (`> 0`)** once the JPEG payload and metadata are committed.
+#[repr(C)]
+pub struct WebcamShmHeader {
+    pub seq: AtomicU32,
+    pub jpeg_len: AtomicU32,
+    pub rotation_deg: AtomicU16,
+    pub flags: AtomicU16,
+    pub _reserved: AtomicU32,
+    pub ts_ms: AtomicU64,
+}
+
+/// Validated zero-torn-read webcam JPEG frame read from `VeloxWebcamShm`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebcamShmFrame {
+    pub seq: u32,
+    pub rotation_deg: u16,
+    pub flags: u16,
+    pub ts_ms: u64,
+    pub jpeg_bytes: Vec<u8>,
+}
+
+impl WebcamShmFrame {
+    pub const fn mirror_hint(&self) -> bool {
+        (self.flags & WEBCAM_SHM_FLAG_MIRROR_HINT) != 0
+    }
+}
+
+/// UI-to-Host `CompanionV3` action persisted in `companion_v3_cmd.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcCompanionV3Command {
+    SetGamepadMode {
+        enabled: bool,
+    },
+    InstallVigemDriver,
+    SetWebcamMode {
+        enabled: bool,
+        front_camera: bool,
+    },
+    CallControl {
+        action: velox_core::protocol::AetherCallControlAction,
+    },
+    RequestPhoneApps,
+    LaunchPhoneApp {
+        package_name: String,
+    },
+    RequestBiometricVerify {
+        reason: String,
+    },
+    TriggerVeloxDriveSync,
+}
+
+/// Envelope carrying a queued [`IpcCompanionV3Command`] inside `companion_v3_cmd.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcCompanionV3CmdEnvelope {
+    pub target_client_id: Option<u64>,
+    pub command: IpcCompanionV3Command,
+    pub timestamp_unix: u64,
+}
+
+/// Host-to-UI `CompanionV3` live runtime snapshot persisted in `companion_v3_state.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CompanionV3StateIpc {
+    pub vigem_available: bool,
+    pub vigem_installing: bool,
+    pub gamepad_plugged: bool,
+    pub gamepad_mode_active: bool,
+    pub last_gamepad_status: Option<String>,
+    pub webcam_active: bool,
+    pub webcam_front: bool,
+    pub virtual_display_installed: bool,
+    pub virtual_display_active: bool,
+    pub phone_apps: Vec<velox_core::protocol::AetherPhoneAppEntry>,
+    pub biometric_status: Option<String>,
+    pub drive_last_sync_unix: Option<u64>,
+    pub drive_synced_files: u32,
+    pub drive_status: Option<String>,
+    pub near_lock_trigger_seq: u64,
+    pub updated_unix: u64,
 }
 
 /// Kind of Windows Explorer right-click action forwarded to the Velox Dashboard.
@@ -3067,6 +3193,69 @@ pub fn create_local_manual_event() -> Option<AdminEventHandle> {
     }
 }
 
+/// Creates an unnamed local auto-reset Win32 event for zero-polling (`0%` CPU) thread wakeup.
+pub fn create_local_auto_event() -> Option<AdminEventHandle> {
+    #[cfg(windows)]
+    {
+        win::create_local_auto_event().map(|inner| AdminEventHandle { inner })
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Opens `Global\VeloxWebcamFrame` (or `Local\VeloxWebcamFrame` fallback) strictly read-only with
+/// `SYNCHRONIZE` (`0x00100000`, zero `EVENT_MODIFY_STATE`). Returns `None` if not created yet.
+pub fn try_open_webcam_frame_event_readonly() -> Option<AdminEventHandle> {
+    #[cfg(windows)]
+    {
+        win::WinWebcamShmSubscriber::open_frame_event_readonly()
+            .map(|inner| AdminEventHandle { inner })
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Opens a local directory in Windows Explorer strictly at **Medium Integrity** (de-elevated):
+/// - When running as `NT AUTHORITY\SYSTEM`, launches `{sys_dir}\explorer.exe "{dir}"` under the
+///   active interactive console user's primary Medium-integrity token + user environment block
+///   (NEVER falling back to elevated `Command::new`).
+/// - When running elevated as Administrator, launches `{sys_dir}\explorer.exe "{dir}"` via the
+///   interactive shell (`GetShellWindow`) duplicated Medium-integrity token (`CreateProcessWithTokenW`),
+///   failing closed if de-elevation fails.
+/// - When running as a standard non-elevated user, spawns `Command::new(explorer_exe).arg(dir)`
+///   directly (already Medium Integrity).
+pub fn open_local_folder_medium_integrity(dir: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win::open_local_folder_medium_integrity(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Err("open_local_folder_medium_integrity is only supported on Windows".to_owned())
+    }
+}
+
+/// Prepares and validates the secure driver staging directory for verified installer downloads:
+/// - When `is_running_as_system() || is_running_as_admin()`: `C:\ProgramData\Velox\driver-staging`
+///   with `SYSTEM + Administrators` protected DACL (`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`) and
+///   anti-reparse verification.
+/// - Otherwise: `%LOCALAPPDATA%\Velox\driver-staging` with full path-chain anti-reparse verification.
+pub fn prepare_driver_staging_dir() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        win::prepare_driver_staging_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("prepare_driver_staging_dir is only supported on Windows".to_owned())
+    }
+}
+
 /// Signals a specific `AdminEventHandle`.
 pub fn signal_event_handle(handle: &AdminEventHandle) -> bool {
     #[cfg(windows)]
@@ -3782,8 +3971,14 @@ pub fn clear_pending_session_ipc_files(dir: &Path) {
         PHONE_DATA_REQ_FILENAME,
         KICK_CLIENT_REQ_FILENAME,
         OTP_TOAST_FILENAME,
+        COMPANION_V3_STATE_FILENAME,
     ] {
         remove_ipc_file_safe(&dir.join(name));
+    }
+    // Drain `companion_v3_cmd.json` IN-PLACE (`{"commands":[]}`) rather than unlinking it so its
+    // pre-created `(A;;GRGW;;;IU)` file DACL in `C:\ProgramData\Velox` persists across disconnects!
+    if dir.join(COMPANION_V3_CMD_FILENAME).exists() {
+        let _ = take_companion_v3_commands(dir);
     }
     clean_phone_thumbs_dir_safe(dir);
 }
@@ -6160,6 +6355,1161 @@ pub(crate) fn poll_phone_data_req_event() -> bool {
     local || kernel
 }
 
+// ============================================================================
+// v0.26.0 — Lock-Free Webcam Shared-Memory Seqlock, CompanionV3 IPC & App Icons
+// ============================================================================
+
+/// Writes a validated JPEG frame into an 8-byte-aligned shared-memory buffer using a lock-free
+/// seqlock (`seq` odd during write, even `> 0` on commit) with atomic byte/word operations so
+/// concurrent cross-process readers never observe UB or torn frames.
+///
+/// # Safety
+/// `base_ptr` must be valid for atomic reads and writes of `capacity` bytes and aligned to at
+/// least `align_of::<WebcamShmHeader>()` (`8` bytes).
+pub unsafe fn seqlock_write_webcam_frame(
+    base_ptr: *mut u8,
+    capacity: usize,
+    jpeg_bytes: &[u8],
+    rotation_deg: u16,
+    flags: u16,
+    ts_ms: u64,
+) -> Result<u32, String> {
+    const _: () = assert!(std::mem::size_of::<WebcamShmHeader>() == WEBCAM_SHM_HEADER_BYTES);
+    if base_ptr.is_null() {
+        return Err("webcam SHM pointer is null".to_owned());
+    }
+    if !(base_ptr as usize).is_multiple_of(std::mem::align_of::<WebcamShmHeader>()) {
+        return Err("webcam SHM pointer is not 8-byte aligned".to_owned());
+    }
+    if capacity < WEBCAM_SHM_HEADER_BYTES + WEBCAM_SHM_MAX_JPEG_BYTES {
+        return Err(format!(
+            "webcam SHM capacity {capacity} smaller than required {}",
+            WEBCAM_SHM_HEADER_BYTES + WEBCAM_SHM_MAX_JPEG_BYTES
+        ));
+    }
+    if jpeg_bytes.len() < 4 || jpeg_bytes.len() > WEBCAM_SHM_MAX_JPEG_BYTES {
+        return Err(format!(
+            "webcam JPEG size {} out of range 4..={WEBCAM_SHM_MAX_JPEG_BYTES}",
+            jpeg_bytes.len()
+        ));
+    }
+    if jpeg_bytes[0] != 0xFF || jpeg_bytes[1] != 0xD8 {
+        return Err("invalid webcam JPEG SOI header (expected 0xFFD8)".to_owned());
+    }
+
+    let header = &*(base_ptr as *const WebcamShmHeader);
+    let prev = header.seq.load(Ordering::Acquire);
+    let mut odd_seq = if (prev & 1) == 0 {
+        prev.wrapping_add(1)
+    } else {
+        prev.wrapping_add(2)
+    };
+    if odd_seq.wrapping_add(1) == 0 {
+        odd_seq = 1;
+    }
+
+    // 1. Mark writer active (odd sequence) before mutating metadata or JPEG payload.
+    header.seq.store(odd_seq, Ordering::Release);
+    std::sync::atomic::fence(Ordering::SeqCst);
+
+    // 2. Store frame metadata and copy JPEG bytes via aligned `AtomicU64` + tail `AtomicU8`.
+    header
+        .jpeg_len
+        .store(jpeg_bytes.len() as u32, Ordering::Relaxed);
+    header
+        .rotation_deg
+        .store(rotation_deg % 360, Ordering::Relaxed);
+    header.flags.store(flags, Ordering::Relaxed);
+    header.ts_ms.store(ts_ms, Ordering::Relaxed);
+
+    let payload_ptr = base_ptr.add(WEBCAM_SHM_HEADER_BYTES);
+    let word_count = jpeg_bytes.len() / 8;
+    let words_dst = payload_ptr as *const AtomicU64;
+    for i in 0..word_count {
+        let off = i * 8;
+        let word = u64::from_ne_bytes([
+            jpeg_bytes[off],
+            jpeg_bytes[off + 1],
+            jpeg_bytes[off + 2],
+            jpeg_bytes[off + 3],
+            jpeg_bytes[off + 4],
+            jpeg_bytes[off + 5],
+            jpeg_bytes[off + 6],
+            jpeg_bytes[off + 7],
+        ]);
+        (*words_dst.add(i)).store(word, Ordering::Relaxed);
+    }
+    let tail_start = word_count * 8;
+    let bytes_dst = payload_ptr as *const AtomicU8;
+    for (idx, &b) in jpeg_bytes[tail_start..].iter().enumerate() {
+        (*bytes_dst.add(tail_start + idx)).store(b, Ordering::Relaxed);
+    }
+
+    // 3. Commit frame with even sequence `> 0`.
+    let committed_seq = odd_seq.wrapping_add(1);
+    header.seq.store(committed_seq, Ordering::Release);
+    Ok(committed_seq)
+}
+
+/// Reads the latest committed JPEG frame from an 8-byte-aligned `VeloxWebcamShm` buffer if its
+/// sequence differs from `last_seen_seq`, retrying up to 4 times if a concurrent write is in
+/// flight so torn reads are mathematically impossible.
+///
+/// # Safety
+/// `base_ptr` must be valid for atomic reads of `capacity` bytes and aligned to `8` bytes.
+pub unsafe fn seqlock_read_webcam_frame(
+    base_ptr: *const u8,
+    capacity: usize,
+    last_seen_seq: u32,
+) -> Option<WebcamShmFrame> {
+    if base_ptr.is_null()
+        || !(base_ptr as usize).is_multiple_of(std::mem::align_of::<WebcamShmHeader>())
+        || capacity < WEBCAM_SHM_HEADER_BYTES + 4
+    {
+        return None;
+    }
+    let header = &*(base_ptr as *const WebcamShmHeader);
+    let payload_ptr = base_ptr.add(WEBCAM_SHM_HEADER_BYTES);
+
+    for _attempt in 0..4 {
+        let seq1 = header.seq.load(Ordering::Acquire);
+        if seq1 == 0 || seq1 == last_seen_seq {
+            return None;
+        }
+        if (seq1 & 1) != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+
+        let len = header.jpeg_len.load(Ordering::Relaxed) as usize;
+        let rotation_deg = header.rotation_deg.load(Ordering::Relaxed) % 360;
+        let flags = header.flags.load(Ordering::Relaxed);
+        let ts_ms = header.ts_ms.load(Ordering::Relaxed);
+
+        if !(4..=WEBCAM_SHM_MAX_JPEG_BYTES).contains(&len)
+            || WEBCAM_SHM_HEADER_BYTES.saturating_add(len) > capacity
+        {
+            return None;
+        }
+
+        let mut buf = vec![0u8; len];
+        let word_count = len / 8;
+        let words_src = payload_ptr as *const AtomicU64;
+        for i in 0..word_count {
+            let word = (*words_src.add(i)).load(Ordering::Relaxed).to_ne_bytes();
+            let off = i * 8;
+            buf[off..off + 8].copy_from_slice(&word);
+        }
+        let tail_start = word_count * 8;
+        let bytes_src = payload_ptr as *const AtomicU8;
+        for (i, dst) in buf.iter_mut().enumerate().take(len).skip(tail_start) {
+            *dst = (*bytes_src.add(i)).load(Ordering::Relaxed);
+        }
+
+        std::sync::atomic::fence(Ordering::Acquire);
+        let seq2 = header.seq.load(Ordering::Acquire);
+        if seq1 == seq2 && buf[0] == 0xFF && buf[1] == 0xD8 {
+            return Some(WebcamShmFrame {
+                seq: seq1,
+                rotation_deg,
+                flags,
+                ts_ms,
+                jpeg_bytes: buf,
+            });
+        }
+        std::hint::spin_loop();
+    }
+    None
+}
+
+/// Persistent writer handle to `Global\VeloxWebcamShm` (with `Local\VeloxWebcamShm` fallback)
+/// and its paired `Global\VeloxWebcamFrame` (`Local\` fallback) auto-reset event.
+pub struct WebcamShmPublisher {
+    #[cfg(windows)]
+    inner: win::WinWebcamShmPublisher,
+}
+
+impl WebcamShmPublisher {
+    /// Creates or opens the `512 KiB` shared-memory slot and auto-reset frame wake event.
+    pub fn open_or_create() -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                inner: win::WinWebcamShmPublisher::open_or_create()?,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Err("VeloxWebcamShm is only supported on Windows".to_owned())
+        }
+    }
+
+    /// Commits a JPEG frame into shared memory via the lock-free seqlock and signals
+    /// `Global\VeloxWebcamFrame` (`Local\` fallback) with zero disk I/O.
+    pub fn publish_frame(
+        &self,
+        jpeg_bytes: &[u8],
+        rotation_deg: u16,
+        mirror_hint: bool,
+        ts_ms: u64,
+    ) -> Result<u32, String> {
+        #[cfg(windows)]
+        {
+            let flags = if mirror_hint {
+                WEBCAM_SHM_FLAG_MIRROR_HINT
+            } else {
+                0
+            };
+            self.inner
+                .publish_frame(jpeg_bytes, rotation_deg, flags, ts_ms)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (jpeg_bytes, rotation_deg, mirror_hint, ts_ms);
+            Err("VeloxWebcamShm is only supported on Windows".to_owned())
+        }
+    }
+}
+
+/// Reader handle attached to `Global\VeloxWebcamShm` (or `Local\VeloxWebcamShm` fallback).
+pub struct WebcamShmSubscriber {
+    #[cfg(windows)]
+    inner: Option<win::WinWebcamShmSubscriber>,
+    last_seq: u32,
+}
+
+impl Default for WebcamShmSubscriber {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WebcamShmSubscriber {
+    pub const fn new() -> Self {
+        Self {
+            #[cfg(windows)]
+            inner: None,
+            last_seq: 0,
+        }
+    }
+
+    /// Reads the newest committed JPEG frame if a fresh sequence has been published since the
+    /// previous read. Lazily attaches to `Global\VeloxWebcamShm` / `Local\VeloxWebcamShm`.
+    pub fn read_latest_frame(&mut self) -> Option<WebcamShmFrame> {
+        #[cfg(windows)]
+        {
+            if self.inner.is_none() {
+                self.inner = win::WinWebcamShmSubscriber::open_existing();
+            }
+            let sub = self.inner.as_ref()?;
+            let frame = sub.read_latest(self.last_seq)?;
+            self.last_seq = frame.seq;
+            Some(frame)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self.last_seq;
+            None
+        }
+    }
+}
+
+/// Blocks up to `timeout_ms` waiting on `Global\VeloxWebcamFrame` / `Local\VeloxWebcamFrame`
+/// without polling timers (`0%` CPU while idle). Returns `true` when a frame event fired.
+#[cfg(windows)]
+pub fn wait_for_webcam_frame_event(stop_flag: &AtomicBool, timeout_ms: u32) -> bool {
+    win::wait_for_webcam_frame_event(stop_flag, timeout_ms)
+}
+
+#[cfg(not(windows))]
+fn companion_v3_cmd_fallback_mutex() -> &'static std::sync::Mutex<()> {
+    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn is_valid_companion_pkg_name_for_ipc(pkg: &str) -> bool {
+    !pkg.is_empty()
+        && pkg.len() <= velox_core::protocol::MAX_AETHER_PACKAGE_NAME_BYTES
+        && !pkg.starts_with('.')
+        && !pkg.ends_with('.')
+        && !pkg.contains("..")
+        && pkg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+}
+
+fn serialize_companion_v3_cmd_envelope(env: &IpcCompanionV3CmdEnvelope) -> Result<String, String> {
+    use velox_core::protocol::AetherCallControlAction;
+    let mut out = String::with_capacity(192);
+    out.push('{');
+    push_json_key(&mut out, "target_client_id", true);
+    match env.target_client_id {
+        Some(cid) => out.push_str(&cid.to_string()),
+        None => out.push_str("null"),
+    }
+    push_json_key(&mut out, "timestamp_unix", false);
+    out.push_str(&env.timestamp_unix.to_string());
+    push_json_key(&mut out, "kind", false);
+    match &env.command {
+        IpcCompanionV3Command::SetGamepadMode { enabled } => {
+            push_json_str(&mut out, "set_gamepad_mode");
+            push_json_key(&mut out, "enabled", false);
+            out.push_str(if *enabled { "true" } else { "false" });
+        }
+        IpcCompanionV3Command::InstallVigemDriver => {
+            push_json_str(&mut out, "install_vigem_driver");
+        }
+        IpcCompanionV3Command::SetWebcamMode {
+            enabled,
+            front_camera,
+        } => {
+            push_json_str(&mut out, "set_webcam_mode");
+            push_json_key(&mut out, "enabled", false);
+            out.push_str(if *enabled { "true" } else { "false" });
+            push_json_key(&mut out, "front_camera", false);
+            out.push_str(if *front_camera { "true" } else { "false" });
+        }
+        IpcCompanionV3Command::CallControl { action } => {
+            push_json_str(&mut out, "call_control");
+            push_json_key(&mut out, "action", false);
+            let act_str = match action {
+                AetherCallControlAction::Answer => "answer",
+                AetherCallControlAction::Reject => "reject",
+                AetherCallControlAction::SilenceRinger => "silence_ringer",
+            };
+            push_json_str(&mut out, act_str);
+        }
+        IpcCompanionV3Command::RequestPhoneApps => {
+            push_json_str(&mut out, "request_phone_apps");
+        }
+        IpcCompanionV3Command::LaunchPhoneApp { package_name } => {
+            if !is_valid_companion_pkg_name_for_ipc(package_name) {
+                return Err("invalid package_name in LaunchPhoneApp IPC command".to_owned());
+            }
+            push_json_str(&mut out, "launch_phone_app");
+            push_json_key(&mut out, "package_name", false);
+            push_json_str(&mut out, package_name);
+        }
+        IpcCompanionV3Command::RequestBiometricVerify { reason } => {
+            let clean_reason = sanitize_phone_label(reason, 96);
+            if clean_reason.is_empty() {
+                return Err("biometric verification reason cannot be empty".to_owned());
+            }
+            push_json_str(&mut out, "request_biometric_verify");
+            push_json_key(&mut out, "reason", false);
+            push_json_str(&mut out, &clean_reason);
+        }
+        IpcCompanionV3Command::TriggerVeloxDriveSync => {
+            push_json_str(&mut out, "trigger_velox_drive_sync");
+        }
+    }
+    out.push('}');
+    Ok(out)
+}
+
+fn serialize_companion_v3_cmd_queue(queue: &[IpcCompanionV3CmdEnvelope]) -> Result<String, String> {
+    let mut out = String::with_capacity(256);
+    out.push_str("{\"commands\":[");
+    for (idx, item) in queue.iter().take(MAX_COMPANION_V3_CMD_QUEUE).enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&serialize_companion_v3_cmd_envelope(item)?);
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
+fn parse_companion_v3_cmd_envelope(parser: &mut JsonParser<'_>) -> Option<IpcCompanionV3CmdEnvelope> {
+    use velox_core::protocol::AetherCallControlAction;
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        parser.pos += 1;
+        return None;
+    }
+
+    let mut target_client_id: Option<u64> = None;
+    let mut timestamp_unix = 0u64;
+    let mut kind: Option<String> = None;
+    let mut enabled: Option<bool> = None;
+    let mut front_camera = false;
+    let mut action_str: Option<String> = None;
+    let mut package_name: Option<String> = None;
+    let mut reason: Option<String> = None;
+
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "target_client_id" => target_client_id = parser.parse_opt_u64()?,
+            "timestamp_unix" => timestamp_unix = parser.parse_u64()?,
+            "kind" => kind = Some(parser.parse_string()?),
+            "enabled" => enabled = Some(parser.parse_bool()?),
+            "front_camera" => front_camera = parser.parse_bool()?,
+            "action" => action_str = Some(parser.parse_string()?),
+            "package_name" => package_name = Some(parser.parse_string()?),
+            "reason" => reason = Some(parser.parse_string()?),
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    let command = match kind?.as_str() {
+        "set_gamepad_mode" => IpcCompanionV3Command::SetGamepadMode { enabled: enabled? },
+        "install_vigem_driver" => IpcCompanionV3Command::InstallVigemDriver,
+        "set_webcam_mode" => IpcCompanionV3Command::SetWebcamMode {
+            enabled: enabled?,
+            front_camera,
+        },
+        "call_control" => {
+            let action = match action_str?.as_str() {
+                "answer" => AetherCallControlAction::Answer,
+                "reject" => AetherCallControlAction::Reject,
+                "silence_ringer" => AetherCallControlAction::SilenceRinger,
+                _ => return None,
+            };
+            IpcCompanionV3Command::CallControl { action }
+        }
+        "request_phone_apps" => IpcCompanionV3Command::RequestPhoneApps,
+        "launch_phone_app" => {
+            let pkg = package_name?;
+            if !is_valid_companion_pkg_name_for_ipc(&pkg) {
+                return None;
+            }
+            IpcCompanionV3Command::LaunchPhoneApp { package_name: pkg }
+        }
+        "request_biometric_verify" => {
+            let clean = sanitize_phone_label(&reason?, 96);
+            if clean.is_empty() {
+                return None;
+            }
+            IpcCompanionV3Command::RequestBiometricVerify { reason: clean }
+        }
+        "trigger_velox_drive_sync" => IpcCompanionV3Command::TriggerVeloxDriveSync,
+        _ => return None,
+    };
+
+    Some(IpcCompanionV3CmdEnvelope {
+        target_client_id,
+        command,
+        timestamp_unix,
+    })
+}
+
+fn parse_companion_v3_cmd_queue(raw: &str) -> Option<Vec<IpcCompanionV3CmdEnvelope>> {
+    let mut parser = JsonParser::new(raw);
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    let mut commands = Vec::new();
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        return Some(commands);
+    }
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        if key == "commands" {
+            parser.expect_byte(b'[')?;
+            parser.skip_ws();
+            if parser.peek_byte() == Some(b']') {
+                parser.pos += 1;
+            } else {
+                loop {
+                    let env = parse_companion_v3_cmd_envelope(&mut parser)?;
+                    if commands.len() < MAX_COMPANION_V3_CMD_QUEUE {
+                        commands.push(env);
+                    }
+                    parser.skip_ws();
+                    match parser.peek_byte()? {
+                        b',' => parser.pos += 1,
+                        b']' => {
+                            parser.pos += 1;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        } else {
+            parser.skip_value(0)?;
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    parser.skip_ws();
+    (parser.pos == parser.bytes.len()).then_some(commands)
+}
+
+const EMPTY_COMPANION_V3_CMD_JSON: &str = "{\"commands\":[]}";
+
+/// Pre-creates `<dir>\companion_v3_cmd.json` (`{"commands":[]}`) in-place with DACL
+/// `"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"` so non-admin Interactive Users (`IU`) can
+/// enqueue and Host (`SYSTEM`/Admin) can drain commands in-place under `Global\VeloxCompanionV3CmdLock`
+/// without ever making `C:\ProgramData\Velox` itself writable by `IU`.
+pub fn ensure_companion_v3_cmd_file_initialized(dir: &Path) -> Result<(), String> {
+    if is_symlink_or_reparse_path(dir) {
+        return Err("refusing to initialize companion_v3_cmd.json in reparse directory".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        let _guard = win::acquire_companion_v3_cmd_lock();
+        win::ensure_companion_v3_cmd_file_initialized_in_place(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _guard = companion_v3_cmd_fallback_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let path = dir.join(COMPANION_V3_CMD_FILENAME);
+        if !path.exists() {
+            std::fs::write(&path, EMPTY_COMPANION_V3_CMD_JSON).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+/// Appends a validated `CompanionV3` command into `companion_v3_cmd.json` in-place under
+/// `Global\VeloxCompanionV3CmdLock` (`"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"`, bounded FIFO
+/// queue up to 16 commands, zero unlink/rename) and signals `Global\VeloxCompanionV3Cmd`.
+pub fn enqueue_companion_v3_command(
+    dir: &Path,
+    target_client_id: Option<u64>,
+    command: IpcCompanionV3Command,
+) -> Result<(), String> {
+    let timestamp_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let envelope = IpcCompanionV3CmdEnvelope {
+        target_client_id,
+        command,
+        timestamp_unix,
+    };
+    // Validate serialization upfront before touching existing queue file.
+    let _ = serialize_companion_v3_cmd_envelope(&envelope)?;
+    if is_symlink_or_reparse_path(dir) {
+        return Err("refusing to access companion_v3_cmd.json in reparse directory".to_owned());
+    }
+
+    #[cfg(windows)]
+    {
+        let _guard = win::acquire_companion_v3_cmd_lock();
+        win::update_companion_v3_cmd_file_in_place(dir, true, |raw| {
+            let mut queue = parse_companion_v3_cmd_queue(raw).unwrap_or_default();
+            if queue.len() >= MAX_COMPANION_V3_CMD_QUEUE {
+                let drop_n = queue.len() + 1 - MAX_COMPANION_V3_CMD_QUEUE;
+                queue.drain(0..drop_n);
+            }
+            queue.push(envelope);
+            let json = serialize_companion_v3_cmd_queue(&queue)?;
+            if json.len() > MAX_COMPANION_V3_CMD_IPC_BYTES {
+                return Err(format!(
+                    "companion_v3_cmd.json exceeds {MAX_COMPANION_V3_CMD_IPC_BYTES} bytes"
+                ));
+            }
+            Ok((Some(json), ()))
+        })?;
+        IN_PROCESS_COMPANION_V3_CMD_SIGNAL.store(true, Ordering::Release);
+        win::signal_companion_v3_cmd_event();
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _guard = companion_v3_cmd_fallback_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let existing_path = dir.join(COMPANION_V3_CMD_FILENAME);
+        let mut queue = read_bounded_ipc_file(&existing_path, MAX_COMPANION_V3_CMD_IPC_BYTES)
+            .and_then(|raw| parse_companion_v3_cmd_queue(&raw))
+            .unwrap_or_default();
+        if queue.len() >= MAX_COMPANION_V3_CMD_QUEUE {
+            let drop_n = queue.len() + 1 - MAX_COMPANION_V3_CMD_QUEUE;
+            queue.drain(0..drop_n);
+        }
+        queue.push(envelope);
+        let json = serialize_companion_v3_cmd_queue(&queue)?;
+        if json.len() > MAX_COMPANION_V3_CMD_IPC_BYTES {
+            return Err("companion_v3_cmd.json exceeds max size".to_owned());
+        }
+        std::fs::write(&existing_path, json.as_bytes()).map_err(|e| e.to_string())?;
+        IN_PROCESS_COMPANION_V3_CMD_SIGNAL.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Atomically drains all queued `CompanionV3` commands from `companion_v3_cmd.json` in-place
+/// (truncating back to `{"commands":[]}` without unlinking so its `GRGW` DACL persists).
+pub fn take_companion_v3_commands(dir: &Path) -> Vec<IpcCompanionV3CmdEnvelope> {
+    if is_symlink_or_reparse_path(dir) {
+        return Vec::new();
+    }
+    #[cfg(windows)]
+    {
+        let _guard = win::acquire_companion_v3_cmd_lock();
+        win::update_companion_v3_cmd_file_in_place(dir, false, |raw| {
+            let cmds = parse_companion_v3_cmd_queue(raw).unwrap_or_default();
+            let needs_reset = !cmds.is_empty() || raw.trim() != EMPTY_COMPANION_V3_CMD_JSON;
+            let replacement = needs_reset.then(|| EMPTY_COMPANION_V3_CMD_JSON.to_owned());
+            Ok((replacement, cmds))
+        })
+        .unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        let _guard = companion_v3_cmd_fallback_mutex()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let path = dir.join(COMPANION_V3_CMD_FILENAME);
+        let Some(raw) = read_bounded_ipc_file(&path, MAX_COMPANION_V3_CMD_IPC_BYTES) else {
+            return Vec::new();
+        };
+        let cmds = parse_companion_v3_cmd_queue(&raw).unwrap_or_default();
+        let _ = std::fs::write(&path, EMPTY_COMPANION_V3_CMD_JSON.as_bytes());
+        cmds
+    }
+}
+
+pub(crate) fn poll_companion_v3_cmd_event() -> bool {
+    let local = IN_PROCESS_COMPANION_V3_CMD_SIGNAL.swap(false, Ordering::AcqRel);
+    let kernel_global = poll_existing_admin_event(COMPANION_V3_CMD_EVENT);
+    let kernel_local = poll_existing_admin_event(COMPANION_V3_CMD_EVENT_LOCAL);
+    local || kernel_global || kernel_local
+}
+
+fn serialize_companion_v3_state_json(state: &CompanionV3StateIpc) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push('{');
+    push_json_key(&mut out, "vigem_available", true);
+    out.push_str(if state.vigem_available { "true" } else { "false" });
+    push_json_key(&mut out, "vigem_installing", false);
+    out.push_str(if state.vigem_installing { "true" } else { "false" });
+    push_json_key(&mut out, "gamepad_plugged", false);
+    out.push_str(if state.gamepad_plugged { "true" } else { "false" });
+    push_json_key(&mut out, "gamepad_mode_active", false);
+    out.push_str(if state.gamepad_mode_active { "true" } else { "false" });
+    push_json_key(&mut out, "last_gamepad_status", false);
+    match &state.last_gamepad_status {
+        Some(s) => push_json_str(&mut out, &sanitize_phone_label(s, 160)),
+        None => out.push_str("null"),
+    }
+    push_json_key(&mut out, "webcam_active", false);
+    out.push_str(if state.webcam_active { "true" } else { "false" });
+    push_json_key(&mut out, "webcam_front", false);
+    out.push_str(if state.webcam_front { "true" } else { "false" });
+    push_json_key(&mut out, "virtual_display_installed", false);
+    out.push_str(if state.virtual_display_installed {
+        "true"
+    } else {
+        "false"
+    });
+    push_json_key(&mut out, "virtual_display_active", false);
+    out.push_str(if state.virtual_display_active {
+        "true"
+    } else {
+        "false"
+    });
+    push_json_key(&mut out, "phone_apps", false);
+    out.push('[');
+    let mut written_apps = 0usize;
+    for app in state
+        .phone_apps
+        .iter()
+        .take(velox_core::protocol::MAX_PHONE_APPS_LIST)
+    {
+        if !is_valid_companion_pkg_name_for_ipc(&app.package_name) {
+            continue;
+        }
+        let clean_label = sanitize_phone_label(
+            &app.label,
+            velox_core::protocol::MAX_AETHER_APP_NAME_BYTES,
+        );
+        if clean_label.is_empty() {
+            continue;
+        }
+        if written_apps > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        push_json_key(&mut out, "package_name", true);
+        push_json_str(&mut out, &app.package_name);
+        push_json_key(&mut out, "label", false);
+        push_json_str(&mut out, &clean_label);
+        out.push('}');
+        written_apps += 1;
+    }
+    out.push(']');
+    push_json_key(&mut out, "biometric_status", false);
+    match &state.biometric_status {
+        Some(s) => push_json_str(&mut out, &sanitize_phone_label(s, 160)),
+        None => out.push_str("null"),
+    }
+    push_json_key(&mut out, "drive_last_sync_unix", false);
+    match state.drive_last_sync_unix {
+        Some(ts) => out.push_str(&ts.to_string()),
+        None => out.push_str("null"),
+    }
+    push_json_key(&mut out, "drive_synced_files", false);
+    out.push_str(&state.drive_synced_files.to_string());
+    push_json_key(&mut out, "drive_status", false);
+    match &state.drive_status {
+        Some(s) => push_json_str(&mut out, &sanitize_phone_label(s, 180)),
+        None => out.push_str("null"),
+    }
+    push_json_key(&mut out, "near_lock_trigger_seq", false);
+    out.push_str(&state.near_lock_trigger_seq.to_string());
+    push_json_key(&mut out, "updated_unix", false);
+    out.push_str(&state.updated_unix.to_string());
+    out.push('}');
+    out
+}
+
+fn parse_phone_app_entry_object(
+    parser: &mut JsonParser<'_>,
+) -> Option<velox_core::protocol::AetherPhoneAppEntry> {
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    if parser.peek_byte() == Some(b'}') {
+        parser.pos += 1;
+        return None;
+    }
+    let mut package_name = String::new();
+    let mut label = String::new();
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "package_name" => package_name = parser.parse_string()?,
+            "label" => {
+                label = sanitize_phone_label(
+                    &parser.parse_string()?,
+                    velox_core::protocol::MAX_AETHER_APP_NAME_BYTES,
+                );
+            }
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if !is_valid_companion_pkg_name_for_ipc(&package_name) || label.is_empty() {
+        return None;
+    }
+    Some(velox_core::protocol::AetherPhoneAppEntry {
+        package_name,
+        label,
+    })
+}
+
+fn parse_companion_v3_state_object(parser: &mut JsonParser<'_>) -> Option<CompanionV3StateIpc> {
+    parser.skip_ws();
+    parser.expect_byte(b'{')?;
+    parser.skip_ws();
+    let mut state = CompanionV3StateIpc::default();
+    if parser.peek_byte() == Some(b'}') {
+        parser.pos += 1;
+        return Some(state);
+    }
+    loop {
+        parser.skip_ws();
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        parser.expect_byte(b':')?;
+        parser.skip_ws();
+        match key.as_str() {
+            "vigem_available" => state.vigem_available = parser.parse_bool()?,
+            "vigem_installing" => state.vigem_installing = parser.parse_bool()?,
+            "gamepad_plugged" => state.gamepad_plugged = parser.parse_bool()?,
+            "gamepad_mode_active" => state.gamepad_mode_active = parser.parse_bool()?,
+            "last_gamepad_status" => {
+                state.last_gamepad_status = parser
+                    .parse_opt_string()?
+                    .map(|s| sanitize_phone_label(&s, 160))
+                    .filter(|s| !s.is_empty());
+            }
+            "webcam_active" => state.webcam_active = parser.parse_bool()?,
+            "webcam_front" => state.webcam_front = parser.parse_bool()?,
+            "virtual_display_installed" => {
+                state.virtual_display_installed = parser.parse_bool()?;
+            }
+            "virtual_display_active" => state.virtual_display_active = parser.parse_bool()?,
+            "phone_apps" => {
+                parser.expect_byte(b'[')?;
+                parser.skip_ws();
+                if parser.peek_byte() == Some(b']') {
+                    parser.pos += 1;
+                } else {
+                    loop {
+                        let app = parse_phone_app_entry_object(parser)?;
+                        if state.phone_apps.len() < velox_core::protocol::MAX_PHONE_APPS_LIST {
+                            state.phone_apps.push(app);
+                        }
+                        parser.skip_ws();
+                        match parser.peek_byte()? {
+                            b',' => parser.pos += 1,
+                            b']' => {
+                                parser.pos += 1;
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            "biometric_status" => {
+                state.biometric_status = parser
+                    .parse_opt_string()?
+                    .map(|s| sanitize_phone_label(&s, 160))
+                    .filter(|s| !s.is_empty());
+            }
+            "drive_last_sync_unix" => state.drive_last_sync_unix = parser.parse_opt_u64()?,
+            "drive_synced_files" => {
+                state.drive_synced_files = parser.parse_u64()?.min(u32::MAX as u64) as u32;
+            }
+            "drive_status" => {
+                state.drive_status = parser
+                    .parse_opt_string()?
+                    .map(|s| sanitize_phone_label(&s, 180))
+                    .filter(|s| !s.is_empty());
+            }
+            "near_lock_trigger_seq" => state.near_lock_trigger_seq = parser.parse_u64()?,
+            "updated_unix" => state.updated_unix = parser.parse_u64()?,
+            _ => parser.skip_value(0)?,
+        }
+        parser.skip_ws();
+        match parser.peek_byte()? {
+            b',' => parser.pos += 1,
+            b'}' => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    Some(state)
+}
+
+/// Atomically writes `companion_v3_state.json` with read-only Interactive User access
+/// (`"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;IU)"`) and signals `Global\VeloxCompanionV3State`
+/// (`Local\` fallback).
+pub fn write_companion_v3_state_ipc(
+    dir: &Path,
+    state: &CompanionV3StateIpc,
+) -> Result<(), String> {
+    let json = serialize_companion_v3_state_json(state);
+    if json.len() > MAX_COMPANION_V3_STATE_IPC_BYTES {
+        return Err(format!(
+            "companion_v3_state.json exceeds {MAX_COMPANION_V3_STATE_IPC_BYTES} bytes"
+        ));
+    }
+    if is_symlink_or_reparse_path(dir) {
+        return Err("refusing to write companion_v3_state.json into reparse directory".to_owned());
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create companion_v3_state directory: {e}"))?;
+    let target = dir.join(COMPANION_V3_STATE_FILENAME);
+    if is_symlink_or_reparse_path(&target) {
+        return Err("refusing to overwrite symlink/reparse companion_v3_state.json".to_owned());
+    }
+
+    let seq = LIVE_STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        "{COMPANION_V3_STATE_FILENAME}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    {
+        #[cfg(windows)]
+        let mut f = win::create_companion_v3_state_temp_file(&tmp)?;
+        #[cfg(not(windows))]
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("failed to create temp companion_v3_state file: {e}"))?;
+        if let Err(err) = f.write_all(json.as_bytes()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("failed to write temp companion_v3_state file: {err}"));
+        }
+        if let Err(err) = f.sync_all() {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("failed to flush temp companion_v3_state file: {err}"));
+        }
+    }
+
+    let mut renamed = false;
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        if is_symlink_or_reparse_path(&target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("refusing to rename over symlink/reparse companion_v3_state.json".to_owned());
+        }
+        match std::fs::rename(&tmp, &target) {
+            Ok(()) => {
+                renamed = true;
+                break;
+            }
+            Err(err) if attempt < 2 => {
+                last_err = err.to_string();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                last_err = err.to_string();
+            }
+        }
+    }
+    if !renamed {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to atomically replace {}: {last_err}",
+            target.display()
+        ));
+    }
+
+    #[cfg(windows)]
+    win::enforce_companion_v3_state_file_dacl(&target);
+
+    IN_PROCESS_COMPANION_V3_STATE_SIGNAL.store(true, Ordering::Release);
+    #[cfg(windows)]
+    win::signal_companion_v3_state_event();
+    #[cfg(not(windows))]
+    if !signal_existing_admin_event(COMPANION_V3_STATE_EVENT) {
+        let _ = signal_existing_admin_event(COMPANION_V3_STATE_EVENT_LOCAL);
+    }
+    Ok(())
+}
+
+/// Reads and validates `companion_v3_state.json` without consuming it.
+pub fn read_companion_v3_state_ipc(dir: &Path) -> Option<CompanionV3StateIpc> {
+    let path = dir.join(COMPANION_V3_STATE_FILENAME);
+    let raw = read_bounded_ipc_file(&path, MAX_COMPANION_V3_STATE_IPC_BYTES)?;
+    let mut parser = JsonParser::new(&raw);
+    let state = parse_companion_v3_state_object(&mut parser)?;
+    parser.skip_ws();
+    (parser.pos == parser.bytes.len()).then_some(state)
+}
+
+pub fn poll_companion_v3_state_event() -> bool {
+    let local = IN_PROCESS_COMPANION_V3_STATE_SIGNAL.swap(false, Ordering::AcqRel);
+    let kernel_global = poll_existing_admin_event(COMPANION_V3_STATE_EVENT);
+    let kernel_local = poll_existing_admin_event(COMPANION_V3_STATE_EVENT_LOCAL);
+    local || kernel_global || kernel_local
+}
+
+/// Strict `[A-Za-z0-9._-]` filename sanitizer for cached Android app icon PNGs:
+/// rejects empty strings, lengths `> 128`, leading/trailing dots, `..`, and Windows reserved
+/// device stems (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`, `CLOCK$`, `CONIN$`, `CONOUT$`).
+pub fn sanitize_phone_icon_filename(package_name: &str) -> Option<String> {
+    const RESERVED_STEMS: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "CLOCK$", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3",
+        "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
+        "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if package_name.is_empty()
+        || package_name.len() > velox_core::protocol::MAX_AETHER_PACKAGE_NAME_BYTES
+        || package_name.starts_with('.')
+        || package_name.ends_with('.')
+        || package_name.contains("..")
+        || !package_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    let first_stem = package_name.split('.').next().unwrap_or(package_name);
+    if RESERVED_STEMS
+        .iter()
+        .any(|&res| first_stem.eq_ignore_ascii_case(res))
+    {
+        return None;
+    }
+    let filename = format!("{package_name}.png");
+    velox_core::file_sync::validate_single_name(&filename)
+        .ok()
+        .map(|_| filename)
+}
+
+/// Validates that `png_bytes` (`<= 24 KiB`) carries the exact 8-byte PNG signature
+/// `\x89PNG\r\n\x1a\n` followed by a bounded `IHDR` chunk (`1..=256` width/height, blocking
+/// decompression bombs). Returns `(width, height)`.
+pub fn validate_phone_icon_png(png_bytes: &[u8]) -> Result<(u32, u32), String> {
+    if png_bytes.len() < 33 {
+        return Err("app icon PNG too small (< 33 bytes)".to_owned());
+    }
+    if png_bytes.len() > MAX_PHONE_ICON_PNG_BYTES {
+        return Err(format!(
+            "app icon PNG exceeds {MAX_PHONE_ICON_PNG_BYTES} bytes ({})",
+            png_bytes.len()
+        ));
+    }
+    if png_bytes[..8] != PNG_SIGNATURE_BYTES {
+        return Err("invalid PNG 8-byte magic header".to_owned());
+    }
+    let ihdr_len = u32::from_be_bytes([png_bytes[8], png_bytes[9], png_bytes[10], png_bytes[11]]);
+    if ihdr_len != 13 || &png_bytes[12..16] != b"IHDR" {
+        return Err("invalid PNG IHDR header chunk".to_owned());
+    }
+    let width = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+    let height = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
+    if width == 0 || height == 0 || width > 256 || height > 256 {
+        return Err(format!(
+            "app icon PNG dimensions {width}x{height} out of allowed 1..=256 range"
+        ));
+    }
+    Ok((width, height))
+}
+
+/// Returns the safe on-disk PNG path `<dir>\phone_icons\<sanitized_pkg>.png` iff it exists as a
+/// regular non-reparse file `<= 24 KiB`.
+pub fn phone_icon_cached_path(dir: &Path, package_name: &str) -> Option<PathBuf> {
+    let safe_name = sanitize_phone_icon_filename(package_name)?;
+    if is_symlink_or_reparse_path(dir) {
+        return None;
+    }
+    let icons_dir = dir.join(PHONE_ICONS_DIRNAME);
+    if !icons_dir.exists() || is_symlink_or_reparse_path(&icons_dir) || !icons_dir.is_dir() {
+        return None;
+    }
+    let path = icons_dir.join(safe_name);
+    if is_symlink_or_reparse_path(&path) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.len() < 33 || meta.len() > MAX_PHONE_ICON_PNG_BYTES as u64
+    {
+        return None;
+    }
+    Some(path)
+}
+
+/// Returns `true` iff `package_name` already has a validated cached PNG in `<dir>\phone_icons\`.
+pub fn has_cached_phone_icon(dir: &Path, package_name: &str) -> bool {
+    phone_icon_cached_path(dir, package_name).is_some()
+}
+
+/// Validates and atomically writes `<dir>\phone_icons\<sanitized_pkg>.png` (`<= 24 KiB`, 8-byte
+/// PNG magic + bounded `IHDR`, anti-reparse open, capped at `120` files pruning oldest).
+pub fn save_phone_app_icon_png(
+    dir: &Path,
+    package_name: &str,
+    png_bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let safe_name = sanitize_phone_icon_filename(package_name)
+        .ok_or_else(|| "invalid Android package_name for icon cache".to_owned())?;
+    let _ = validate_phone_icon_png(png_bytes)?;
+
+    velox_core::file_sync::ensure_no_reparse_in_path_chain(dir)
+        .map_err(|e| format!("unsafe config dir for phone_icons: {e}"))?;
+    let icons_dir = dir.join(PHONE_ICONS_DIRNAME);
+    if icons_dir.exists() {
+        if is_symlink_or_reparse_path(&icons_dir) || !icons_dir.is_dir() {
+            return Err("refusing to write into symlink/reparse phone_icons dir".to_owned());
+        }
+    } else {
+        std::fs::create_dir_all(&icons_dir)
+            .map_err(|e| format!("failed to create phone_icons dir: {e}"))?;
+    }
+    velox_core::file_sync::ensure_no_reparse_in_path_chain(&icons_dir)
+        .map_err(|e| format!("unsafe phone_icons dir chain: {e}"))?;
+    #[cfg(windows)]
+    win::enforce_phone_icons_dir_dacl(&icons_dir);
+
+    let target = icons_dir.join(&safe_name);
+    if is_symlink_or_reparse_path(&target) {
+        return Err("refusing to overwrite symlink/reparse icon file".to_owned());
+    }
+
+    let seq = LIVE_STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = icons_dir.join(format!("{safe_name}.tmp.{}.{seq}", std::process::id()));
+    {
+        #[cfg(windows)]
+        let mut f = win::create_phone_icon_temp_file(&tmp)?;
+        #[cfg(not(windows))]
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("create temp icon failed: {e}"))?;
+        f.write_all(png_bytes)
+            .map_err(|e| format!("write temp icon failed: {e}"))?;
+        let _ = f.sync_all();
+    }
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        remove_ipc_file_safe(&tmp);
+        return Err(format!("atomic rename icon failed: {err}"));
+    }
+    #[cfg(windows)]
+    win::enforce_phone_icon_file_dacl(&target);
+
+    // Enforce bounded cache size (<= MAX_PHONE_ICONS_CACHED = 120), pruning oldest `.png` files.
+    if let Ok(entries) = std::fs::read_dir(&icons_dir) {
+        let mut pngs: Vec<(SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.file_name().and_then(|n| n.to_str()) == Some(safe_name.as_str()) {
+                    return None;
+                }
+                if is_symlink_or_reparse_path(&p) {
+                    return None;
+                }
+                let meta = std::fs::symlink_metadata(&p).ok()?;
+                if !meta.file_type().is_file() {
+                    return None;
+                }
+                let name = p.file_name()?.to_str()?;
+                if !name.ends_with(".png") {
+                    return None;
+                }
+                Some((meta.modified().unwrap_or(UNIX_EPOCH), p))
+            })
+            .collect();
+        if pngs.len() >= MAX_PHONE_ICONS_CACHED {
+            pngs.sort_by_key(|(m, _)| *m);
+            let remove_count = pngs.len().saturating_sub(MAX_PHONE_ICONS_CACHED - 1);
+            for (_, stale_path) in pngs.into_iter().take(remove_count) {
+                remove_ipc_file_safe(&stale_path);
+            }
+        }
+    }
+
+    Ok(target)
+}
+
 /// Atomically writes a sanitized non-secret Auto-OTP toast indicator (`otp_toast.json`).
 /// NEVER stores the raw OTP digits.
 pub fn write_otp_toast_ipc(dir: &Path, app_name: &str, timestamp_unix: u64) -> Result<(), String> {
@@ -6758,6 +8108,11 @@ mod win {
         EXPLORER_ACTION_EVENT, OTP_TOAST_FILENAME, PHONE_ACTION_EVENT, PHONE_ACTION_FILENAME,
         PHONE_DATA_REQ_EVENT, PHONE_DATA_REQ_FILENAME, PHONE_DATA_STATE_FILENAME,
         PHONE_STATE_FILENAME,
+        COMPANION_V3_CMD_EVENT, COMPANION_V3_CMD_EVENT_LOCAL, COMPANION_V3_CMD_FILENAME,
+        COMPANION_V3_STATE_EVENT, COMPANION_V3_STATE_EVENT_LOCAL, COMPANION_V3_STATE_FILENAME,
+        EMPTY_COMPANION_V3_CMD_JSON, MAX_COMPANION_V3_CMD_IPC_BYTES, PHONE_ICONS_DIRNAME,
+        WEBCAM_FRAME_EVENT_GLOBAL, WEBCAM_FRAME_EVENT_LOCAL, WEBCAM_SHM_NAME_GLOBAL,
+        WEBCAM_SHM_NAME_LOCAL, WEBCAM_SHM_TOTAL_BYTES,
         SENT_FRIEND_REQUESTS_FILENAME, SERVICE_MODE_MARKER,
         SERVICE_NAME, SYSTEM_HOST_ALIVE_EVENT, SYSTEM_HOST_STOP_EVENT,
         UI_ACTIVE_MUTEX, UI_REQUEST_LAUNCH_EVENT, UI_SHOW_EXISTING_EVENT, UI_WAKE_EVENT,
@@ -6765,7 +8120,7 @@ mod win {
     use std::cell::RefCell;
     use std::ffi::{c_void, OsStr, OsString};
     use std::fs::{self, File, OpenOptions};
-    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
     use std::marker::PhantomData;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::MetadataExt;
@@ -6779,11 +8134,11 @@ mod win {
     use windows::core::{Interface, PCSTR, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_ACCESS_DENIED,
-        ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_NO_TOKEN, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
-        ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, FALSE, GENERIC_READ,
-        GENERIC_WRITE, HANDLE, HLOCAL, HMODULE, HWND, LUID, NO_ERROR, TRUE, WAIT_ABANDONED,
-        WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
+        ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
+        ERROR_INSUFFICIENT_BUFFER, ERROR_NO_TOKEN, ERROR_SERVICE_ALREADY_RUNNING,
+        ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE,
+        FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, HMODULE, HWND, INVALID_HANDLE_VALUE,
+        LUID, NO_ERROR, TRUE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
     };
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -6792,15 +8147,16 @@ mod win {
     use windows::Win32::Security::{
         AdjustTokenPrivileges, CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx,
         EqualSid, GetSecurityDescriptorDacl, GetTokenInformation, ImpersonateLoggedOnUser,
-        LookupPrivilegeValueW, RevertToSelf, SetTokenInformation, SecurityIdentification,
-        TokenElevation, TokenElevationType, TokenElevationTypeFull, TokenElevationTypeLimited,
-        TokenLinkedToken, TokenPrimary, TokenSessionId, TokenUser, WinBuiltinAdministratorsSid,
-        WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED,
-        SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, TOKEN_ACCESS_MASK, TOKEN_ADJUST_PRIVILEGES,
-        TOKEN_ALL_ACCESS, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN,
-        TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
+        LookupPrivilegeValueW, RevertToSelf, SecurityIdentification, SecurityImpersonation,
+        SetTokenInformation, TokenElevation, TokenElevationType, TokenElevationTypeFull,
+        TokenElevationTypeLimited, TokenLinkedToken, TokenPrimary, TokenSessionId, TokenUser,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION,
+        LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_BACKUP_NAME,
+        SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, TOKEN_ACCESS_MASK,
+        TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE,
+        TOKEN_LINKED_TOKEN, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FindClose, FindFirstFileW, GetFileInformationByHandle,
@@ -6816,6 +8172,10 @@ mod win {
     use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
     use windows::Win32::System::LibraryLoader::{
         GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    use windows::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
+        FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
     };
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
@@ -6851,12 +8211,14 @@ mod win {
     };
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows::Win32::System::Threading::{
-        CreateEventW, CreateMutexW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentThreadId,
-        GetExitCodeProcess, OpenEventW, OpenMutexW, OpenProcess, OpenProcessToken,
-        QueryFullProcessImageNameW, ReleaseMutex, ResetEvent, SetEvent, TerminateProcess,
-        WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
-        EVENT_MODIFY_STATE, PROCESS_INFORMATION, PROCESS_NAME_FORMAT, PROCESS_SYNCHRONIZE,
-        STARTUPINFOW, SYNCHRONIZATION_ACCESS_RIGHTS, SYNCHRONIZATION_SYNCHRONIZE,
+        CreateEventW, CreateMutexW, CreateProcessAsUserW, CreateProcessWithTokenW,
+        GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess, OpenEventW, OpenMutexW,
+        OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, ReleaseMutex, ResetEvent,
+        SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW,
+        CREATE_PROCESS_LOGON_FLAGS, CREATE_UNICODE_ENVIRONMENT, EVENT_MODIFY_STATE,
+        PROCESS_INFORMATION, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, STARTUPINFOW, SYNCHRONIZATION_ACCESS_RIGHTS,
+        SYNCHRONIZATION_SYNCHRONIZE,
     };
     use windows::Win32::UI::Shell::{
         FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
@@ -6864,8 +8226,9 @@ mod win {
         KF_FLAG_DEFAULT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, MB_ICONERROR, MB_OK, SW_HIDE, SW_SHOWNORMAL, WTS_CONSOLE_CONNECT,
-        WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOGOFF, WTS_SESSION_LOGON,
+        GetShellWindow, GetWindowThreadProcessId, MessageBoxW, MB_ICONERROR, MB_OK, SW_HIDE,
+        SW_SHOWNORMAL, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOGOFF,
+        WTS_SESSION_LOGON,
     };
 
     /// Full Control for SYSTEM (`SY`) and Built-in Administrators (`BA`),
@@ -6886,6 +8249,41 @@ mod win {
     /// Full Control for SYSTEM (`SY`) & Administrators (`BA`), plus `EVENT_MODIFY_STATE`
     /// (`0x00000002`) exclusively for Interactive Console Users (`IU`).
     const UI_WAKE_EVENT_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00000002;;;IU)";
+    /// Protected DACL (`D:P`) for `Global\VeloxWebcamShm`: Full Control for `SYSTEM` (`SY`) and
+    /// Administrators (`BA`), strictly `FILE_MAP_READ` (`0x0004`, zero write access!) for
+    /// Interactive Users (`IU`).
+    const WEBCAM_SHM_SYSTEM_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0004;;;IU)";
+    /// Protected DACL (`D:P`) for `Global\VeloxWebcamFrame`: Full Control for `SYSTEM` (`SY`) and
+    /// Administrators (`BA`), strictly `SYNCHRONIZE` (`0x00100000`, zero `EVENT_MODIFY_STATE`!)
+    /// for Interactive Users (`IU`).
+    const WEBCAM_FRAME_EVENT_SYSTEM_SDDL: &str =
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;IU)";
+    /// Protected DACL (`D:P`) for `Global\VeloxCompanionV3CmdLock`: Full Control for `SYSTEM`
+    /// (`SY`) and Administrators (`BA`), `SYNCHRONIZE | MUTEX_MODIFY_STATE` (`0x00100001`) for
+    /// Interactive Users (`IU`).
+    const COMPANION_V3_CMD_LOCK_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;IU)";
+    /// Protected DACL (`D:P`) for `Global\VeloxCompanionV3Cmd`: Full Control for `SYSTEM` (`SY`)
+    /// and Administrators (`BA`), write-only `EVENT_MODIFY_STATE` (`0x00000002`, zero `SYNCHRONIZE`)
+    /// for Interactive Users (`IU`).
+    const COMPANION_V3_CMD_EVENT_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00000002;;;IU)";
+    /// Protected DACL (`D:P`) for `Global\VeloxCompanionV3State`: Full Control for `SYSTEM` (`SY`)
+    /// and Administrators (`BA`), read-only `SYNCHRONIZE` (`0x00100000`, zero `EVENT_MODIFY_STATE`)
+    /// for Interactive Users (`IU`).
+    const COMPANION_V3_STATE_EVENT_SDDL: &str =
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;IU)";
+    /// Protected DACL (`D:P`) for pre-created `companion_v3_cmd.json`: Full Control for `SYSTEM`
+    /// and Administrators, in-place `GENERIC_READ | GENERIC_WRITE` (`GRGW`) for Interactive Users (`IU`).
+    const COMPANION_V3_CMD_FILE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+    /// Protected DACL (`D:P`) for `companion_v3_state.json`: Full Control for `SYSTEM` and
+    /// Administrators, read-only (`GR`) for Interactive Users (`IU`).
+    const COMPANION_V3_STATE_FILE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;IU)";
+    /// Protected directory DACL (`D:P`) for `phone_icons\`: Full Control for `SYSTEM` and
+    /// Administrators, Read+Execute/Traverse (`FRFX`) for Interactive Users (`IU`).
+    const PHONE_ICONS_DIR_SDDL: &str =
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;IU)";
+    /// Protected file DACL (`D:P`) for `phone_icons\<pkg>.png`: Full Control for `SYSTEM` and
+    /// Administrators, read-only (`GR`) for Interactive Users (`IU`).
+    const PHONE_ICON_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;IU)";
     const MUTEX_MODIFY_STATE_MASK: u32 = 0x0000_0001;
     /// Protected DACL (`D:P`) granting Full Control ONLY to SYSTEM and Administrators (for secrets).
     const FILE_SYSTEM_AND_ADMINS_ONLY_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
@@ -7413,6 +8811,283 @@ mod win {
         Ok(unsafe { File::from_raw_handle(handle.0) })
     }
 
+    fn create_ipc_temp_file_with_base_sddl(
+        path: &Path,
+        system_sddl: &str,
+        user_rights: &str,
+    ) -> Result<File, String> {
+        let sddl = if is_running_as_system() || is_running_as_admin() {
+            system_sddl.to_owned()
+        } else if let Some(user_sid) = current_process_user_sid_string() {
+            format!("{system_sddl}(A;;{user_rights};;;{user_sid})")
+        } else {
+            system_sddl.to_owned()
+        };
+        let sd = SecurityDescriptorGuard::from_sddl(&sddl)?;
+        let sa = sd.as_security_attributes();
+        let wide = to_wide_null_os(path.as_os_str());
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` points to a valid `SECURITY_DESCRIPTOR`
+        // kept alive across `CreateFileW`.
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR::from_raw(wide.as_ptr()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                Some(&sa),
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                HANDLE::default(),
+            )
+        }
+        .map_err(|e| format!("failed to create protected temp file via CreateFileW: {e}"))?;
+        if handle.is_invalid() {
+            return Err("CreateFileW returned invalid handle for protected temp file".to_owned());
+        }
+        // SAFETY: `handle` is a newly created owned Win32 file handle transferred exclusively to `File`.
+        Ok(unsafe { File::from_raw_handle(handle.0) })
+    }
+
+    pub(super) fn create_companion_v3_state_temp_file(path: &Path) -> Result<File, String> {
+        create_ipc_temp_file_with_base_sddl(path, COMPANION_V3_STATE_FILE_SDDL, "GA")
+    }
+
+    pub(super) fn enforce_companion_v3_state_file_dacl(path: &Path) {
+        if is_running_as_system() || is_running_as_admin() {
+            let _ = apply_protected_file_dacl(path, COMPANION_V3_STATE_FILE_SDDL);
+        }
+    }
+
+    pub(super) fn create_phone_icon_temp_file(path: &Path) -> Result<File, String> {
+        create_ipc_temp_file_with_base_sddl(path, PHONE_ICON_FILE_SDDL, "FA")
+    }
+
+    pub(super) fn enforce_phone_icons_dir_dacl(dir: &Path) {
+        if is_running_as_system() || is_running_as_admin() {
+            let _ = apply_protected_handle_security(dir, PHONE_ICONS_DIR_SDDL, true, false);
+        } else if let Some(user_sid) = current_process_user_sid_string() {
+            let sddl = format!("{PHONE_ICONS_DIR_SDDL}(A;OICI;FA;;;{user_sid})");
+            let _ = apply_protected_handle_security(dir, &sddl, true, false);
+        }
+    }
+
+    pub(super) fn enforce_phone_icon_file_dacl(path: &Path) {
+        if is_running_as_system() || is_running_as_admin() {
+            let _ = apply_protected_file_dacl(path, PHONE_ICON_FILE_SDDL);
+        }
+    }
+
+    pub(super) fn signal_companion_v3_cmd_event() {
+        let sddl = if is_running_as_system() || is_running_as_admin() {
+            COMPANION_V3_CMD_EVENT_SDDL.to_owned()
+        } else if let Some(user_sid) = current_process_user_sid_string() {
+            format!("{COMPANION_V3_CMD_EVENT_SDDL}(A;;GA;;;{user_sid})")
+        } else {
+            COMPANION_V3_CMD_EVENT_SDDL.to_owned()
+        };
+        if !super::is_portable_mode() && signal_existing_admin_event(COMPANION_V3_CMD_EVENT) {
+            return;
+        }
+        if signal_existing_admin_event(COMPANION_V3_CMD_EVENT_LOCAL) {
+            return;
+        }
+        if !super::is_portable_mode() && (is_running_as_system() || is_running_as_admin()) {
+            if let Ok(guard) = create_named_auto_event(COMPANION_V3_CMD_EVENT, &sddl) {
+                let _ = unsafe { SetEvent(guard.raw()) };
+                return;
+            }
+        }
+        if let Ok(guard) = create_named_auto_event(COMPANION_V3_CMD_EVENT_LOCAL, &sddl) {
+            let _ = unsafe { SetEvent(guard.raw()) };
+        }
+    }
+
+    pub(super) fn signal_companion_v3_state_event() {
+        let sddl = if is_running_as_system() || is_running_as_admin() {
+            COMPANION_V3_STATE_EVENT_SDDL.to_owned()
+        } else if let Some(user_sid) = current_process_user_sid_string() {
+            format!("{COMPANION_V3_STATE_EVENT_SDDL}(A;;GA;;;{user_sid})")
+        } else {
+            COMPANION_V3_STATE_EVENT_SDDL.to_owned()
+        };
+        if !super::is_portable_mode() && signal_existing_admin_event(COMPANION_V3_STATE_EVENT) {
+            return;
+        }
+        if signal_existing_admin_event(COMPANION_V3_STATE_EVENT_LOCAL) {
+            return;
+        }
+        if !super::is_portable_mode() && (is_running_as_system() || is_running_as_admin()) {
+            if let Ok(guard) = create_named_auto_event(COMPANION_V3_STATE_EVENT, &sddl) {
+                let _ = unsafe { SetEvent(guard.raw()) };
+                return;
+            }
+        }
+        if let Ok(guard) = create_named_auto_event(COMPANION_V3_STATE_EVENT_LOCAL, &sddl) {
+            let _ = unsafe { SetEvent(guard.raw()) };
+        }
+    }
+
+    fn companion_v3_cmd_file_effective_sddl() -> String {
+        if is_running_as_system() || is_running_as_admin() {
+            COMPANION_V3_CMD_FILE_SDDL.to_owned()
+        } else if let Some(user_sid) = current_process_user_sid_string() {
+            format!("{COMPANION_V3_CMD_FILE_SDDL}(A;;GA;;;{user_sid})")
+        } else {
+            COMPANION_V3_CMD_FILE_SDDL.to_owned()
+        }
+    }
+
+    /// Opens `<dir>\companion_v3_cmd.json` strictly in-place (`GENERIC_READ | GENERIC_WRITE`,
+    /// `FILE_SHARE_READ`, `FILE_FLAG_OPEN_REPARSE_POINT`, anti-reparse/anti-dir `GetFileInformationByHandle`),
+    /// optionally creating it with `COMPANION_V3_CMD_FILE_SDDL` if missing and caller has dir create
+    /// rights. Reads bounded UTF-8 contents, runs `mutate(&raw)`, and if `Some(new_json)` is returned,
+    /// rewinds to `0`, writes `new_json`, truncates via `set_len` (`SetEndOfFile`), and flushes
+    /// (`FlushFileBuffers`) without ever unlinking or renaming the file.
+    pub(super) fn update_companion_v3_cmd_file_in_place<T, F>(
+        dir: &Path,
+        create_if_missing: bool,
+        mutate: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(&str) -> Result<(Option<String>, T), String>,
+    {
+        if super::is_symlink_or_reparse_path(dir) {
+            return Err("refusing companion_v3_cmd.json I/O in reparse directory".to_owned());
+        }
+        let path = dir.join(COMPANION_V3_CMD_FILENAME);
+        let wide = to_wide_null_os(path.as_os_str());
+        let rw_access = (GENERIC_READ | GENERIC_WRITE).0;
+        let flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT;
+
+        let try_open_existing = || {
+            unsafe {
+                CreateFileW(
+                    PCWSTR::from_raw(wide.as_ptr()),
+                    rw_access,
+                    FILE_SHARE_READ,
+                    None,
+                    OPEN_EXISTING,
+                    flags,
+                    HANDLE::default(),
+                )
+            }
+        };
+
+        let handle = match try_open_existing() {
+            Ok(h) => h,
+            Err(open_err) => {
+                if !create_if_missing || open_err.code() != ERROR_FILE_NOT_FOUND.to_hresult() {
+                    return Err(format!(
+                        "open companion_v3_cmd.json failed: {open_err}"
+                    ));
+                }
+                let _ = fs::create_dir_all(dir);
+                let sddl = companion_v3_cmd_file_effective_sddl();
+                let sd = SecurityDescriptorGuard::from_sddl(&sddl)?;
+                let sa = sd.as_security_attributes();
+                match unsafe {
+                    CreateFileW(
+                        PCWSTR::from_raw(wide.as_ptr()),
+                        rw_access,
+                        FILE_SHARE_READ,
+                        Some(&sa),
+                        CREATE_NEW,
+                        flags,
+                        HANDLE::default(),
+                    )
+                } {
+                    Ok(created_h) => created_h,
+                    Err(create_err)
+                        if create_err.code() == ERROR_FILE_EXISTS.to_hresult()
+                            || create_err.code() == ERROR_ALREADY_EXISTS.to_hresult() =>
+                    {
+                        try_open_existing().map_err(|e| {
+                            format!("re-open companion_v3_cmd.json after race failed: {e}")
+                        })?
+                    }
+                    Err(create_err) => {
+                        return Err(format!(
+                            "create companion_v3_cmd.json failed: {create_err}"
+                        ));
+                    }
+                }
+            }
+        };
+        if handle.is_invalid() {
+            return Err("CreateFileW(companion_v3_cmd.json) returned invalid handle".to_owned());
+        }
+        // SAFETY: `handle` is exclusively owned here and transferred to `File` for RAII close.
+        let mut file = unsafe { File::from_raw_handle(handle.0) };
+
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `handle` is valid and alive inside `file`.
+        unsafe { GetFileInformationByHandle(handle, &mut info) }
+            .map_err(|e| format!("GetFileInformationByHandle(companion_v3_cmd.json) failed: {e}"))?;
+        if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0))
+            != 0
+        {
+            return Err(
+                "companion_v3_cmd.json is a directory or NTFS reparse point; refusing I/O"
+                    .to_owned(),
+            );
+        }
+
+        let file_len = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        let mut raw_str = String::new();
+        if file_len > 0 && file_len <= MAX_COMPANION_V3_CMD_IPC_BYTES as u64 {
+            let mut buf = Vec::with_capacity(file_len as usize);
+            if file.read_to_end(&mut buf).is_ok() {
+                if let Ok(s) = String::from_utf8(buf) {
+                    raw_str = s;
+                }
+            }
+        }
+
+        let (replacement_opt, out) = mutate(&raw_str)?;
+        if let Some(new_json) = replacement_opt {
+            if new_json.len() > MAX_COMPANION_V3_CMD_IPC_BYTES {
+                return Err(format!(
+                    "companion_v3_cmd.json payload exceeds {MAX_COMPANION_V3_CMD_IPC_BYTES} bytes"
+                ));
+            }
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("seek(0) on companion_v3_cmd.json failed: {e}"))?;
+            file.write_all(new_json.as_bytes())
+                .map_err(|e| format!("write_all on companion_v3_cmd.json failed: {e}"))?;
+            file.set_len(new_json.len() as u64)
+                .map_err(|e| format!("set_len on companion_v3_cmd.json failed: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("sync_all on companion_v3_cmd.json failed: {e}"))?;
+        }
+        Ok(out)
+    }
+
+    pub(super) fn ensure_companion_v3_cmd_file_initialized_in_place(
+        dir: &Path,
+    ) -> Result<(), String> {
+        if !dir.exists() {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("failed creating config dir {}: {e}", dir.display()))?;
+        }
+        let path = dir.join(COMPANION_V3_CMD_FILENAME);
+        if super::is_symlink_or_reparse_path(&path) {
+            return Err("companion_v3_cmd.json is a symlink or reparse point".to_owned());
+        }
+        update_companion_v3_cmd_file_in_place(dir, true, |raw| {
+            let valid = !raw.trim().is_empty() && super::parse_companion_v3_cmd_queue(raw).is_some();
+            let replacement = (!valid).then(|| EMPTY_COMPANION_V3_CMD_JSON.to_owned());
+            Ok((replacement, ()))
+        })?;
+        if is_running_as_system() || is_running_as_admin() {
+            let _ = apply_protected_handle_security(
+                &path,
+                COMPANION_V3_CMD_FILE_SDDL,
+                false,
+                true,
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn is_running_as_admin() -> bool {
         is_member_of_well_known_sid(WinBuiltinAdministratorsSid)
     }
@@ -7738,6 +9413,254 @@ mod win {
         unsafe { ResetEvent(guard.raw()) }.is_ok()
     }
 
+    fn webcam_shm_sddl() -> String {
+        if is_running_as_system() || is_running_as_admin() {
+            WEBCAM_SHM_SYSTEM_SDDL.to_owned()
+        } else if let Some(user_sid) = current_process_user_sid_string() {
+            format!("{APPROVAL_EVENT_SDDL}(A;;GA;;;{user_sid})")
+        } else {
+            WEBCAM_SHM_SYSTEM_SDDL.to_owned()
+        }
+    }
+
+    fn webcam_frame_event_sddl() -> String {
+        if is_running_as_system() || is_running_as_admin() {
+            WEBCAM_FRAME_EVENT_SYSTEM_SDDL.to_owned()
+        } else if let Some(user_sid) = current_process_user_sid_string() {
+            format!("{APPROVAL_EVENT_SDDL}(A;;GA;;;{user_sid})")
+        } else {
+            WEBCAM_FRAME_EVENT_SYSTEM_SDDL.to_owned()
+        }
+    }
+
+    pub(super) struct WinWebcamShmPublisher {
+        _mapping: HandleGuard,
+        view_ptr: *mut u8,
+        event: HandleGuard,
+    }
+
+    // SAFETY: `view_ptr` points to a kernel page-backed shared-memory section that remains mapped
+    // for the lifetime of `WinWebcamShmPublisher` and is accessed strictly through lock-free
+    // atomics inside `seqlock_write_webcam_frame`.
+    unsafe impl Send for WinWebcamShmPublisher {}
+    unsafe impl Sync for WinWebcamShmPublisher {}
+
+    impl WinWebcamShmPublisher {
+        pub(super) fn open_or_create() -> Result<Self, String> {
+            let shm_sddl = webcam_shm_sddl();
+            let sd = SecurityDescriptorGuard::from_sddl(&shm_sddl)?;
+            let sa = sd.as_security_attributes();
+
+            let try_create_shm = |name: &str| -> Result<HandleGuard, String> {
+                let wide = to_wide_null(name);
+                // SAFETY: Pagefile-backed `INVALID_HANDLE_VALUE` mapping with valid `SECURITY_ATTRIBUTES`.
+                let raw = unsafe {
+                    CreateFileMappingW(
+                        INVALID_HANDLE_VALUE,
+                        Some(&sa),
+                        PAGE_READWRITE,
+                        0,
+                        WEBCAM_SHM_TOTAL_BYTES as u32,
+                        PCWSTR::from_raw(wide.as_ptr()),
+                    )
+                }
+                .map_err(|e| format!("CreateFileMappingW({name}) failed: {e}"))?;
+                HandleGuard::new(raw)
+                    .ok_or_else(|| format!("CreateFileMappingW({name}) returned null handle"))
+            };
+
+            let (mapping, use_local) = if super::is_portable_mode() {
+                (try_create_shm(WEBCAM_SHM_NAME_LOCAL)?, true)
+            } else {
+                match try_create_shm(WEBCAM_SHM_NAME_GLOBAL) {
+                    Ok(m) => (m, false),
+                    Err(_) => (try_create_shm(WEBCAM_SHM_NAME_LOCAL)?, true),
+                }
+            };
+
+            // SAFETY: `mapping.raw()` is a valid `512 KiB` `PAGE_READWRITE` section handle.
+            let view = unsafe {
+                MapViewOfFile(
+                    mapping.raw(),
+                    FILE_MAP_ALL_ACCESS,
+                    0,
+                    0,
+                    WEBCAM_SHM_TOTAL_BYTES,
+                )
+            };
+            if view.Value.is_null() {
+                return Err(format!(
+                    "MapViewOfFile(VeloxWebcamShm) failed: {:?}",
+                    unsafe { GetLastError() }
+                ));
+            }
+
+            let ev_name = if use_local {
+                WEBCAM_FRAME_EVENT_LOCAL
+            } else {
+                WEBCAM_FRAME_EVENT_GLOBAL
+            };
+            let ev_sddl = webcam_frame_event_sddl();
+            let open_modify = |name: &str| -> Option<HandleGuard> {
+                let wide = to_wide_null(name);
+                let access = SYNCHRONIZATION_ACCESS_RIGHTS(
+                    EVENT_MODIFY_STATE.0 | SYNCHRONIZATION_SYNCHRONIZE.0,
+                );
+                let raw =
+                    unsafe { OpenEventW(access, false, PCWSTR::from_raw(wide.as_ptr())) }.ok()?;
+                HandleGuard::new(raw)
+            };
+            let event = match create_named_auto_event(ev_name, &ev_sddl) {
+                Ok(ev) => ev,
+                Err(_) => open_modify(ev_name)
+                    .or_else(|| create_named_auto_event(WEBCAM_FRAME_EVENT_LOCAL, &ev_sddl).ok())
+                    .or_else(|| open_modify(WEBCAM_FRAME_EVENT_LOCAL))
+                    .ok_or_else(|| "failed to create or open VeloxWebcamFrame event".to_owned())?,
+            };
+
+            Ok(Self {
+                _mapping: mapping,
+                view_ptr: view.Value.cast::<u8>(),
+                event,
+            })
+        }
+
+        pub(super) fn publish_frame(
+            &self,
+            jpeg_bytes: &[u8],
+            rotation_deg: u16,
+            flags: u16,
+            ts_ms: u64,
+        ) -> Result<u32, String> {
+            // SAFETY: `self.view_ptr` is page-aligned (`64 KiB` >= 8 bytes) and mapped for
+            // `WEBCAM_SHM_TOTAL_BYTES` for the entire lifetime of `self`.
+            let seq = unsafe {
+                super::seqlock_write_webcam_frame(
+                    self.view_ptr,
+                    WEBCAM_SHM_TOTAL_BYTES,
+                    jpeg_bytes,
+                    rotation_deg,
+                    flags,
+                    ts_ms,
+                )?
+            };
+            // SAFETY: `self.event.raw()` is a valid auto-reset event handle.
+            let _ = unsafe { SetEvent(self.event.raw()) };
+            let _ = signal_existing_admin_event(WEBCAM_FRAME_EVENT_LOCAL);
+            Ok(seq)
+        }
+    }
+
+    impl Drop for WinWebcamShmPublisher {
+        fn drop(&mut self) {
+            if !self.view_ptr.is_null() {
+                // SAFETY: `self.view_ptr` was returned by `MapViewOfFile` in `open_or_create`.
+                unsafe {
+                    let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: self.view_ptr.cast(),
+                    });
+                }
+            }
+        }
+    }
+
+    pub(super) struct WinWebcamShmSubscriber {
+        _mapping: HandleGuard,
+        _frame_event: Option<HandleGuard>,
+        view_ptr: *const u8,
+    }
+
+    // SAFETY: Read-only mapped view accessed exclusively via lock-free atomics in
+    // `seqlock_read_webcam_frame`.
+    unsafe impl Send for WinWebcamShmSubscriber {}
+    unsafe impl Sync for WinWebcamShmSubscriber {}
+
+    impl WinWebcamShmSubscriber {
+        pub(super) fn open_frame_event_readonly() -> Option<HandleGuard> {
+            let open_sync = |name: &str| -> Option<HandleGuard> {
+                let wide = to_wide_null(name);
+                // SAFETY: `wide` is NUL-terminated UTF-16; requests `SYNCHRONIZE` (`0x00100000`) ONLY.
+                let raw = unsafe {
+                    OpenEventW(
+                        SYNCHRONIZATION_SYNCHRONIZE,
+                        false,
+                        PCWSTR::from_raw(wide.as_ptr()),
+                    )
+                }
+                .ok()?;
+                HandleGuard::new(raw)
+            };
+            if super::is_portable_mode() {
+                open_sync(WEBCAM_FRAME_EVENT_LOCAL)
+                    .or_else(|| open_sync(WEBCAM_FRAME_EVENT_GLOBAL))
+            } else {
+                open_sync(WEBCAM_FRAME_EVENT_GLOBAL)
+                    .or_else(|| open_sync(WEBCAM_FRAME_EVENT_LOCAL))
+            }
+        }
+
+        pub(super) fn open_existing() -> Option<Self> {
+            let try_open = |name: &str| -> Option<HandleGuard> {
+                let wide = to_wide_null(name);
+                // SAFETY: `wide` is null-terminated UTF-16; requests read-only (`FILE_MAP_READ`) section access.
+                let raw =
+                    unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR::from_raw(wide.as_ptr())) }
+                        .ok()?;
+                HandleGuard::new(raw)
+            };
+
+            let mapping = if super::is_portable_mode() {
+                try_open(WEBCAM_SHM_NAME_LOCAL).or_else(|| try_open(WEBCAM_SHM_NAME_GLOBAL))?
+            } else {
+                try_open(WEBCAM_SHM_NAME_GLOBAL).or_else(|| try_open(WEBCAM_SHM_NAME_LOCAL))?
+            };
+
+            // SAFETY: `mapping.raw()` is a valid read-only file-mapping handle.
+            let view =
+                unsafe { MapViewOfFile(mapping.raw(), FILE_MAP_READ, 0, 0, WEBCAM_SHM_TOTAL_BYTES) };
+            if view.Value.is_null() {
+                return None;
+            }
+            let frame_event = Self::open_frame_event_readonly();
+            Some(Self {
+                _mapping: mapping,
+                _frame_event: frame_event,
+                view_ptr: view.Value.cast::<u8>(),
+            })
+        }
+
+        pub(super) fn read_latest(&self, last_seq: u32) -> Option<super::WebcamShmFrame> {
+            // SAFETY: `self.view_ptr` is page-aligned and mapped for `WEBCAM_SHM_TOTAL_BYTES`.
+            unsafe {
+                super::seqlock_read_webcam_frame(self.view_ptr, WEBCAM_SHM_TOTAL_BYTES, last_seq)
+            }
+        }
+    }
+
+    impl Drop for WinWebcamShmSubscriber {
+        fn drop(&mut self) {
+            if !self.view_ptr.is_null() {
+                // SAFETY: `self.view_ptr` was returned by `MapViewOfFile` in `open_existing`.
+                unsafe {
+                    let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: self.view_ptr as *mut c_void,
+                    });
+                }
+            }
+        }
+    }
+
+    pub(super) fn wait_for_webcam_frame_event(stop_flag: &AtomicBool, timeout_ms: u32) -> bool {
+        if stop_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(guard) = WinWebcamShmSubscriber::open_frame_event_readonly() else {
+            return false;
+        };
+        // SAFETY: Valid read-only `SYNCHRONIZE` event handle; blocks with 0% CPU until frame signal or timeout.
+        unsafe { WaitForSingleObject(guard.raw(), timeout_ms) == WAIT_OBJECT_0 }
+    }
+
     pub(super) fn signal_event_handle(guard: &HandleGuard) -> bool {
         // SAFETY: `guard.raw()` is a valid event handle owned by caller.
         unsafe { SetEvent(guard.raw()) }.is_ok()
@@ -7751,6 +9674,12 @@ mod win {
     pub(super) fn create_local_manual_event() -> Option<HandleGuard> {
         // SAFETY: Unnamed manual-reset event scoped strictly to the current process.
         let raw = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
+        HandleGuard::new(raw)
+    }
+
+    pub(super) fn create_local_auto_event() -> Option<HandleGuard> {
+        // SAFETY: Unnamed auto-reset event scoped strictly to the current process.
+        let raw = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.ok()?;
         HandleGuard::new(raw)
     }
 
@@ -8983,7 +10912,11 @@ mod win {
                         child
                             .file_name()
                             .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.eq_ignore_ascii_case(allowed))
+                            .is_some_and(|n| {
+                                n.eq_ignore_ascii_case(allowed)
+                                    || (allowed.eq_ignore_ascii_case("updates")
+                                        && n.eq_ignore_ascii_case(PHONE_ICONS_DIRNAME))
+                            })
                     });
                     if !child_trusted || !is_allowed_subdir {
                         tracing::warn!(
@@ -9312,6 +11245,7 @@ mod win {
             velox_core::settings::SETTINGS_FILENAME,
             SERVICE_MODE_MARKER,
         ];
+        const IU_READ_FILES: &[&str] = &[COMPANION_V3_STATE_FILENAME];
 
         if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
             let src_dir = PathBuf::from(appdata).join("Velox");
@@ -9374,6 +11308,43 @@ mod win {
                     false,
                     true,
                 );
+            }
+        }
+        for iu_file in IU_READ_FILES {
+            let p = program_data_dir.join(iu_file);
+            if is_non_reparse_file(&p) {
+                let _ = apply_protected_handle_security(
+                    &p,
+                    COMPANION_V3_STATE_FILE_SDDL,
+                    false,
+                    true,
+                );
+            }
+        }
+        let cmd_p = program_data_dir.join(COMPANION_V3_CMD_FILENAME);
+        if is_non_reparse_file(&cmd_p) {
+            let _ = apply_protected_handle_security(
+                &cmd_p,
+                COMPANION_V3_CMD_FILE_SDDL,
+                false,
+                true,
+            );
+        }
+        let icons_dir = program_data_dir.join(PHONE_ICONS_DIRNAME);
+        if is_non_reparse_dir(&icons_dir) {
+            let _ = apply_protected_handle_security(&icons_dir, PHONE_ICONS_DIR_SDDL, true, true);
+            if let Ok(entries) = fs::read_dir(&icons_dir) {
+                for entry in entries.flatten() {
+                    let child = entry.path();
+                    if is_non_reparse_file(&child) {
+                        let _ = apply_protected_handle_security(
+                            &child,
+                            PHONE_ICON_FILE_SDDL,
+                            false,
+                            true,
+                        );
+                    }
+                }
             }
         }
     }
@@ -10333,6 +12304,8 @@ mod win {
                     PHONE_DATA_REQ_FILENAME,
                     KICK_CLIENT_REQ_FILENAME,
                     OTP_TOAST_FILENAME,
+                    COMPANION_V3_CMD_FILENAME,
+                    COMPANION_V3_STATE_FILENAME,
                 ] {
                     remove_regular_file_if_present(&program_data_dir.join(runtime_file));
                 }
@@ -10452,6 +12425,7 @@ mod win {
             )?;
 
             migrate_user_config_to_program_data(&program_data_dir);
+            let _ = super::ensure_companion_v3_cmd_file_initialized(&program_data_dir);
             write_service_mode_marker_atomically(&program_data_dir)?;
 
             // Ensure TLS identity exists right during installation so we can initialize the
@@ -11010,6 +12984,21 @@ mod win {
             create_named_auto_event(PHONE_DATA_REQ_EVENT, APPROVAL_EVENT_SDDL).ok();
         let _kick_client_req_event =
             create_named_auto_event(KICK_CLIENT_REQ_EVENT, APPROVAL_EVENT_SDDL).ok();
+        let _companion_v3_cmd_event =
+            create_named_auto_event(COMPANION_V3_CMD_EVENT, COMPANION_V3_CMD_EVENT_SDDL).ok();
+        let _companion_v3_cmd_lock = SecurityDescriptorGuard::from_sddl(COMPANION_V3_CMD_LOCK_SDDL)
+            .ok()
+            .and_then(|sd| {
+                let sa = sd.as_security_attributes();
+                let wide = to_wide_null(super::COMPANION_V3_CMD_LOCK_MUTEX);
+                unsafe { CreateMutexW(Some(&sa), false, PCWSTR::from_raw(wide.as_ptr())) }
+                    .ok()
+                    .and_then(HandleGuard::new)
+            });
+        let _companion_v3_state_event =
+            create_named_auto_event(COMPANION_V3_STATE_EVENT, COMPANION_V3_STATE_EVENT_SDDL).ok();
+        let _webcam_frame_event =
+            create_named_auto_event(WEBCAM_FRAME_EVENT_GLOBAL, WEBCAM_FRAME_EVENT_SYSTEM_SDDL).ok();
         let _explorer_action_event =
             create_named_auto_event(EXPLORER_ACTION_EVENT, UI_WAKE_EVENT_SDDL).ok();
 
@@ -11046,6 +13035,9 @@ mod win {
         let mut last_ui_launch_at: Option<Instant> = None;
         let mut pre_login_handoff_until: Option<Instant> = None;
         let config_dir = program_data_velox_dir();
+        if config_dir.exists() {
+            let _ = super::ensure_companion_v3_cmd_file_initialized(&config_dir);
+        }
         const PRE_LOGIN_LOGON_HANDOFF_GRACE: Duration = Duration::from_secs(20);
 
         while !SERVICE_STOP_REQUESTED.load(Ordering::SeqCst) {
@@ -11403,6 +13395,349 @@ mod win {
                 "timed out waiting for Global\\VeloxFriendsLock; proceeding without lock"
             );
             None
+        }
+    }
+
+    pub(super) struct CompanionV3CmdLockGuard {
+        handle: HandleGuard,
+        held: bool,
+    }
+
+    impl Drop for CompanionV3CmdLockGuard {
+        fn drop(&mut self) {
+            if self.held {
+                // SAFETY: `self.handle` is a valid mutex handle acquired via `WaitForSingleObject`
+                // returning `WAIT_OBJECT_0` or `WAIT_ABANDONED`.
+                unsafe {
+                    let _ = ReleaseMutex(self.handle.raw());
+                }
+            }
+        }
+    }
+
+    pub(super) fn acquire_companion_v3_cmd_lock() -> Option<CompanionV3CmdLockGuard> {
+        const CMD_LOCK_TIMEOUT_MS: u32 = 3_000;
+        let access = SYNCHRONIZATION_ACCESS_RIGHTS(
+            SYNCHRONIZATION_SYNCHRONIZE.0 | MUTEX_MODIFY_STATE_MASK,
+        );
+        let try_create_with_sddl = |name: &str| -> Option<HandleGuard> {
+            let wide = to_wide_null(name);
+            let sd = SecurityDescriptorGuard::from_sddl(COMPANION_V3_CMD_LOCK_SDDL).ok()?;
+            let sa = sd.as_security_attributes();
+            // SAFETY: `sa` points to `sd` which outlives `CreateMutexW`; `wide` is NUL-terminated.
+            unsafe { CreateMutexW(Some(&sa), false, PCWSTR::from_raw(wide.as_ptr())) }
+                .ok()
+                .and_then(HandleGuard::new)
+        };
+        let try_open_existing = |name: &str| -> Option<HandleGuard> {
+            let wide = to_wide_null(name);
+            // SAFETY: `wide` is NUL-terminated UTF-16.
+            unsafe { OpenMutexW(access, false, PCWSTR::from_raw(wide.as_ptr())) }
+                .ok()
+                .and_then(HandleGuard::new)
+        };
+
+        let handle_guard = if super::is_portable_mode() {
+            try_create_with_sddl(super::COMPANION_V3_CMD_LOCK_MUTEX_LOCAL)
+                .or_else(|| try_open_existing(super::COMPANION_V3_CMD_LOCK_MUTEX_LOCAL))
+                .or_else(|| {
+                    let wide = to_wide_null(super::COMPANION_V3_CMD_LOCK_MUTEX_LOCAL);
+                    unsafe { CreateMutexW(None, false, PCWSTR::from_raw(wide.as_ptr())) }
+                        .ok()
+                        .and_then(HandleGuard::new)
+                })?
+        } else {
+            try_create_with_sddl(super::COMPANION_V3_CMD_LOCK_MUTEX)
+                .or_else(|| try_open_existing(super::COMPANION_V3_CMD_LOCK_MUTEX))
+                .or_else(|| try_create_with_sddl(super::COMPANION_V3_CMD_LOCK_MUTEX_LOCAL))
+                .or_else(|| try_open_existing(super::COMPANION_V3_CMD_LOCK_MUTEX_LOCAL))
+                .or_else(|| {
+                    let wide = to_wide_null(super::COMPANION_V3_CMD_LOCK_MUTEX_LOCAL);
+                    unsafe { CreateMutexW(None, false, PCWSTR::from_raw(wide.as_ptr())) }
+                        .ok()
+                        .and_then(HandleGuard::new)
+                })?
+        };
+
+        // SAFETY: `handle_guard` owns a valid mutex HANDLE; bounded 3s wait avoids deadlocks.
+        let wait_res = unsafe { WaitForSingleObject(handle_guard.raw(), CMD_LOCK_TIMEOUT_MS) };
+        if wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED {
+            if wait_res == WAIT_ABANDONED {
+                tracing::warn!(
+                    "acquired abandoned VeloxCompanionV3CmdLock mutex; continuing safely"
+                );
+            }
+            Some(CompanionV3CmdLockGuard {
+                handle: handle_guard,
+                held: true,
+            })
+        } else {
+            tracing::warn!(
+                wait_code = wait_res.0,
+                "timed out waiting for VeloxCompanionV3CmdLock; proceeding without lock"
+            );
+            None
+        }
+    }
+
+    pub(super) fn prepare_driver_staging_dir() -> Result<PathBuf, String> {
+        if is_running_as_system() || is_running_as_admin() {
+            let program_data = program_data_velox_dir();
+            velox_core::file_sync::ensure_no_reparse_in_path_chain(&program_data)
+                .map_err(|e| format!("unsafe ProgramData\\Velox path chain: {e}"))?;
+            if !program_data.exists() {
+                ensure_safe_dir_with_dacl(
+                    &program_data,
+                    PROGRAM_DATA_VELOX_DIR_SDDL,
+                    None,
+                    None,
+                )?;
+            } else if !is_non_reparse_dir(&program_data) {
+                return Err("ProgramData\\Velox is not a safe non-reparse directory".to_owned());
+            }
+            let staging = program_data.join("driver-staging");
+            ensure_safe_dir_with_dacl(
+                &staging,
+                PROGRAM_DATA_UPDATES_DIR_SDDL,
+                Some(FILE_SYSTEM_AND_ADMINS_ONLY_SDDL),
+                None,
+            )?;
+            if !is_non_reparse_dir(&staging) {
+                return Err("ProgramData\\Velox\\driver-staging failed anti-reparse verification".to_owned());
+            }
+            Ok(staging)
+        } else {
+            let local_app_data = local_app_data_dir()
+                .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+                .filter(|p| p.is_absolute())
+                .ok_or_else(|| "cannot resolve %LOCALAPPDATA% for driver staging".to_owned())?;
+            velox_core::file_sync::ensure_no_reparse_in_path_chain(&local_app_data)
+                .map_err(|e| format!("unsafe LOCALAPPDATA path chain: {e}"))?;
+            let velox_local = local_app_data.join("Velox");
+            if !velox_local.exists() {
+                fs::create_dir_all(&velox_local)
+                    .map_err(|e| format!("failed to create %LOCALAPPDATA%\\Velox: {e}"))?;
+            }
+            if !is_non_reparse_dir(&velox_local) {
+                return Err("%LOCALAPPDATA%\\Velox is a reparse point or not a directory".to_owned());
+            }
+            let staging = velox_local.join("driver-staging");
+            if !staging.exists() {
+                fs::create_dir_all(&staging).map_err(|e| {
+                    format!("failed to create %LOCALAPPDATA%\\Velox\\driver-staging: {e}")
+                })?;
+            }
+            if !is_non_reparse_dir(&staging) {
+                return Err(
+                    "%LOCALAPPDATA%\\Velox\\driver-staging is a reparse point or not a directory"
+                        .to_owned(),
+                );
+            }
+            velox_core::file_sync::ensure_no_reparse_in_path_chain(&staging)
+                .map_err(|e| format!("unsafe driver-staging path chain: {e}"))?;
+            Ok(staging)
+        }
+    }
+
+    pub(super) fn open_local_folder_medium_integrity(dir: &Path) -> Result<(), String> {
+        if !dir.is_absolute() {
+            return Err("refusing to open non-absolute directory path".to_owned());
+        }
+        let dir_str = dir
+            .to_str()
+            .ok_or_else(|| "directory path contains non-UTF-8 characters".to_owned())?;
+        if dir_str.is_empty() || dir_str.chars().any(|c| c.is_control()) {
+            return Err("directory path contains forbidden control characters".to_owned());
+        }
+        velox_core::file_sync::ensure_no_reparse_in_path_chain(dir)
+            .map_err(|e| format!("unsafe directory path chain: {e}"))?;
+        if !is_non_reparse_dir(dir) {
+            return Err("target directory does not exist or is a reparse point".to_owned());
+        }
+
+        let sys_dir = system32_dir();
+        velox_core::file_sync::ensure_no_reparse_in_path_chain(&sys_dir)
+            .map_err(|e| format!("unsafe System32 path: {e}"))?;
+        let s32_explorer = sys_dir.join("explorer.exe");
+        let explorer_exe = if is_non_reparse_file(&s32_explorer) {
+            s32_explorer
+        } else {
+            let win_explorer = sys_dir
+                .parent()
+                .map(|p| p.join("explorer.exe"))
+                .ok_or_else(|| "cannot resolve Windows explorer.exe".to_owned())?;
+            if !is_non_reparse_file(&win_explorer) {
+                return Err("explorer.exe not found in System32 or SystemRoot".to_owned());
+            }
+            win_explorer
+        };
+
+        let running_system = is_running_as_system();
+        let running_elevated = is_running_as_admin() || is_process_elevated();
+
+        if running_system {
+            let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+            if session_id == NO_ACTIVE_CONSOLE_SESSION {
+                return Err(
+                    "no active interactive console user session: refusing SYSTEM explorer launch"
+                        .to_owned(),
+                );
+            }
+            let mut user_token_raw = HANDLE::default();
+            // SAFETY: `WTSQueryUserToken` returns the interactive user's filtered Medium-integrity
+            // primary token when UAC is enabled (never `NT AUTHORITY\SYSTEM`).
+            unsafe { WTSQueryUserToken(session_id, &mut user_token_raw) }
+                .map_err(|e| format!("WTSQueryUserToken(open folder) failed: {e}"))?;
+            let user_token = HandleGuard::new(user_token_raw)
+                .ok_or_else(|| "WTSQueryUserToken returned null handle".to_owned())?;
+
+            let mut primary_raw = HANDLE::default();
+            let desired_access = TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID;
+            unsafe {
+                DuplicateTokenEx(
+                    user_token.raw(),
+                    desired_access,
+                    None,
+                    SecurityImpersonation,
+                    TokenPrimary,
+                    &mut primary_raw,
+                )
+            }
+            .map_err(|e| format!("DuplicateTokenEx(console user folder open) failed: {e}"))?;
+            let primary_token = HandleGuard::new(primary_raw)
+                .ok_or_else(|| "DuplicateTokenEx returned null handle".to_owned())?;
+
+            let env_block = EnvironmentBlockGuard::create_for_token(primary_token.raw()).map_err(
+                |e| {
+                    format!(
+                        "CreateEnvironmentBlock(console user) failed ({e}): refusing SYSTEM env"
+                    )
+                },
+            )?;
+
+            let exe_wide = to_wide_null_os(explorer_exe.as_os_str());
+            let args = [dir.as_os_str().to_os_string()];
+            let mut cmd_wide = build_windows_command_line(&explorer_exe, &args);
+            let sys_dir_wide = to_wide_null_os(sys_dir.as_os_str());
+            let mut desktop_wide = to_wide_null("winsta0\\default");
+            let startup = STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+                lpDesktop: PWSTR::from_raw(desktop_wide.as_mut_ptr()),
+                ..Default::default()
+            };
+            let mut proc_info = PROCESS_INFORMATION::default();
+
+            // SAFETY: Spawns `explorer.exe` strictly under the interactive console user's primary
+            // token and user environment block (NEVER `NT AUTHORITY\SYSTEM`).
+            unsafe {
+                CreateProcessAsUserW(
+                    primary_token.raw(),
+                    PCWSTR::from_raw(exe_wide.as_ptr()),
+                    PWSTR::from_raw(cmd_wide.as_mut_ptr()),
+                    None,
+                    None,
+                    false,
+                    CREATE_UNICODE_ENVIRONMENT,
+                    Some(env_block.as_ptr()),
+                    PCWSTR::from_raw(sys_dir_wide.as_ptr()),
+                    &startup,
+                    &mut proc_info,
+                )
+            }
+            .map_err(|e| format!("CreateProcessAsUserW(explorer) failed: {e}"))?;
+
+            let _t = HandleGuard::new(proc_info.hThread);
+            let _p = HandleGuard::new(proc_info.hProcess);
+            Ok(())
+        } else if running_elevated {
+            // SAFETY: Queries the interactive shell window (`explorer.exe`, Medium integrity).
+            let shell_hwnd = unsafe { GetShellWindow() };
+            if shell_hwnd.0.is_null() {
+                return Err(
+                    "GetShellWindow returned null: refusing elevated explorer launch".to_owned(),
+                );
+            }
+            let mut shell_pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
+            }
+            if shell_pid == 0 {
+                return Err(
+                    "GetWindowThreadProcessId(shell) returned 0: refusing elevated explorer launch"
+                        .to_owned(),
+                );
+            }
+            let shell_proc_raw =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid) }
+                    .map_err(|e| format!("OpenProcess(shell pid={shell_pid}) failed: {e}"))?;
+            let shell_proc = HandleGuard::new(shell_proc_raw)
+                .ok_or_else(|| "OpenProcess(shell) returned null handle".to_owned())?;
+
+            let mut shell_token_raw = HANDLE::default();
+            unsafe { OpenProcessToken(shell_proc.raw(), TOKEN_DUPLICATE, &mut shell_token_raw) }
+                .map_err(|e| format!("OpenProcessToken(shell) failed: {e}"))?;
+            let shell_token = HandleGuard::new(shell_token_raw)
+                .ok_or_else(|| "OpenProcessToken(shell) returned null handle".to_owned())?;
+
+            let mut medium_token_raw = HANDLE::default();
+            let desired_access = TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID;
+            unsafe {
+                DuplicateTokenEx(
+                    shell_token.raw(),
+                    desired_access,
+                    None,
+                    SecurityImpersonation,
+                    TokenPrimary,
+                    &mut medium_token_raw,
+                )
+            }
+            .map_err(|e| format!("DuplicateTokenEx(shell medium token) failed: {e}"))?;
+            let medium_token = HandleGuard::new(medium_token_raw)
+                .ok_or_else(|| "DuplicateTokenEx(shell) returned null handle".to_owned())?;
+
+            let exe_wide = to_wide_null_os(explorer_exe.as_os_str());
+            let args = [dir.as_os_str().to_os_string()];
+            let mut cmd_wide = build_windows_command_line(&explorer_exe, &args);
+            let sys_dir_wide = to_wide_null_os(sys_dir.as_os_str());
+            let startup = STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+                ..Default::default()
+            };
+            let mut proc_info = PROCESS_INFORMATION::default();
+
+            // SAFETY: Spawns `explorer.exe` strictly under Explorer's Medium-integrity desktop token.
+            unsafe {
+                CreateProcessWithTokenW(
+                    medium_token.raw(),
+                    CREATE_PROCESS_LOGON_FLAGS(0),
+                    PCWSTR::from_raw(exe_wide.as_ptr()),
+                    PWSTR::from_raw(cmd_wide.as_mut_ptr()),
+                    Default::default(),
+                    None,
+                    PCWSTR::from_raw(sys_dir_wide.as_ptr()),
+                    &startup,
+                    &mut proc_info,
+                )
+            }
+            .map_err(|e| format!("CreateProcessWithTokenW(explorer de-elevated) failed: {e}"))?;
+
+            let _t = HandleGuard::new(proc_info.hThread);
+            let _p = HandleGuard::new(proc_info.hProcess);
+            Ok(())
+        } else {
+            Command::new(&explorer_exe)
+                .arg(dir)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Command::new(explorer.exe) failed: {e}"))
         }
     }
 
@@ -13329,6 +15664,225 @@ mod tests {
         s.host_accepting_connections = false;
         s.save_atomic(&settings_path).expect("save settings");
         assert!(!should_host_at_pre_login(&base));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn webcam_shm_seqlock_roundtrip_rejects_odd_seq_and_invalid_jpeg() {
+        let mut aligned_words = vec![0u64; WEBCAM_SHM_TOTAL_BYTES.div_ceil(8)];
+        let base_ptr = aligned_words.as_mut_ptr().cast::<u8>();
+
+        // Empty slot returns None.
+        let empty = unsafe { seqlock_read_webcam_frame(base_ptr, WEBCAM_SHM_TOTAL_BYTES, 0) };
+        assert!(empty.is_none());
+
+        // Non-JPEG header is rejected.
+        let bad_jpeg = [0x89, b'P', b'N', b'G', 0x0D, 0x0A];
+        assert!(unsafe {
+            seqlock_write_webcam_frame(base_ptr, WEBCAM_SHM_TOTAL_BYTES, &bad_jpeg, 0, 0, 100)
+        }
+        .is_err());
+
+        // Valid JPEG frame roundtrips cleanly with rotation and mirror flag.
+        let mut jpeg1 = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        for i in 0..1027usize {
+            jpeg1.push((i % 251) as u8);
+        }
+        jpeg1.extend_from_slice(&[0xFF, 0xD9]);
+
+        let seq1 = unsafe {
+            seqlock_write_webcam_frame(
+                base_ptr,
+                WEBCAM_SHM_TOTAL_BYTES,
+                &jpeg1,
+                90,
+                WEBCAM_SHM_FLAG_MIRROR_HINT,
+                123_456_789,
+            )
+        }
+        .expect("seqlock write frame 1");
+        assert_eq!(seq1, 2);
+
+        let read1 = unsafe { seqlock_read_webcam_frame(base_ptr, WEBCAM_SHM_TOTAL_BYTES, 0) }
+            .expect("read frame 1");
+        assert_eq!(read1.seq, 2);
+        assert_eq!(read1.rotation_deg, 90);
+        assert!(read1.mirror_hint());
+        assert_eq!(read1.ts_ms, 123_456_789);
+        assert_eq!(read1.jpeg_bytes, jpeg1);
+
+        // Reading again with `last_seen_seq == seq1` returns None (zero duplicate decodes).
+        assert!(unsafe { seqlock_read_webcam_frame(base_ptr, WEBCAM_SHM_TOTAL_BYTES, seq1) }
+            .is_none());
+
+        // Simulating a mid-write odd `seq` causes reader to reject torn reads cleanly.
+        let hdr = unsafe { &*(base_ptr as *const WebcamShmHeader) };
+        hdr.seq.store(3, Ordering::Release);
+        assert!(
+            unsafe { seqlock_read_webcam_frame(base_ptr, WEBCAM_SHM_TOTAL_BYTES, 0) }.is_none()
+        );
+
+        // Next write recovers cleanly even from a crashed odd sequence!
+        let jpeg2 = vec![0xFF, 0xD8, 0xFF, 0xD9];
+        let seq2 = unsafe {
+            seqlock_write_webcam_frame(base_ptr, WEBCAM_SHM_TOTAL_BYTES, &jpeg2, 270, 0, 999)
+        }
+        .expect("recover write after odd seq");
+        assert_eq!(seq2 % 2, 0);
+        assert!(seq2 > 3);
+        let read2 = unsafe { seqlock_read_webcam_frame(base_ptr, WEBCAM_SHM_TOTAL_BYTES, seq1) }
+            .expect("read recovered frame 2");
+        assert_eq!(read2.jpeg_bytes, jpeg2);
+        assert_eq!(read2.rotation_deg, 270);
+        assert!(!read2.mirror_hint());
+    }
+
+    #[test]
+    fn companion_v3_ipc_commands_state_and_icon_cache_roundtrip() {
+        use velox_core::protocol::{AetherCallControlAction, AetherPhoneAppEntry};
+
+        let base = std::env::temp_dir().join(format!(
+            "velox_companion_v3_ipc_test_{}_{}",
+            std::process::id(),
+            LIVE_STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&base).expect("create temp test dir");
+
+        // 1. Multi-command FIFO queue preserves rapid commands without clobbering.
+        enqueue_companion_v3_command(
+            &base,
+            Some(42),
+            IpcCompanionV3Command::SetGamepadMode { enabled: true },
+        )
+        .expect("enqueue gamepad");
+        enqueue_companion_v3_command(
+            &base,
+            Some(42),
+            IpcCompanionV3Command::CallControl {
+                action: AetherCallControlAction::Answer,
+            },
+        )
+        .expect("enqueue call control");
+        enqueue_companion_v3_command(
+            &base,
+            None,
+            IpcCompanionV3Command::LaunchPhoneApp {
+                package_name: "com.whatsapp".to_owned(),
+            },
+        )
+        .expect("enqueue launch app");
+        assert!(poll_companion_v3_cmd_event());
+
+        // Reject invalid package name in LaunchPhoneApp.
+        assert!(enqueue_companion_v3_command(
+            &base,
+            None,
+            IpcCompanionV3Command::LaunchPhoneApp {
+                package_name: "../evil".to_owned(),
+            },
+        )
+        .is_err());
+
+        let drained = take_companion_v3_commands(&base);
+        assert_eq!(drained.len(), 3);
+        assert_eq!(
+            drained[0].command,
+            IpcCompanionV3Command::SetGamepadMode { enabled: true }
+        );
+        assert_eq!(
+            drained[1].command,
+            IpcCompanionV3Command::CallControl {
+                action: AetherCallControlAction::Answer
+            }
+        );
+        assert_eq!(
+            drained[2].command,
+            IpcCompanionV3Command::LaunchPhoneApp {
+                package_name: "com.whatsapp".to_owned()
+            }
+        );
+        assert!(take_companion_v3_commands(&base).is_empty());
+
+        // 2. State IPC roundtrip.
+        let state = CompanionV3StateIpc {
+            vigem_available: true,
+            vigem_installing: false,
+            gamepad_plugged: true,
+            gamepad_mode_active: true,
+            last_gamepad_status: Some("Xbox 360 attivo".to_owned()),
+            webcam_active: true,
+            webcam_front: true,
+            virtual_display_installed: true,
+            virtual_display_active: false,
+            phone_apps: vec![AetherPhoneAppEntry {
+                package_name: "org.telegram.messenger".to_owned(),
+                label: "Telegram".to_owned(),
+            }],
+            biometric_status: Some("verified:1700000000".to_owned()),
+            drive_last_sync_unix: Some(1_700_000_123),
+            drive_synced_files: 7,
+            drive_status: Some("Sincronizzato (7 file)".to_owned()),
+            near_lock_trigger_seq: 3,
+            updated_unix: 1_700_000_200,
+        };
+        write_companion_v3_state_ipc(&base, &state).expect("write companion_v3_state");
+        assert!(poll_companion_v3_state_event());
+        let loaded = read_companion_v3_state_ipc(&base).expect("read companion_v3_state");
+        assert_eq!(loaded, state);
+
+        // 3. App icon filename sanitization & PNG validation.
+        assert_eq!(
+            sanitize_phone_icon_filename("com.google.android.apps.messaging"),
+            Some("com.google.android.apps.messaging.png".to_owned())
+        );
+        assert_eq!(sanitize_phone_icon_filename("../etc/passwd"), None);
+        assert_eq!(sanitize_phone_icon_filename(".hidden.pkg"), None);
+        assert_eq!(sanitize_phone_icon_filename("con.evil.app"), None);
+        assert_eq!(sanitize_phone_icon_filename("com..double"), None);
+        assert_eq!(sanitize_phone_icon_filename("com/slash"), None);
+
+        // Build minimal valid 36x36 PNG header + IEND (>= 33 bytes).
+        let mut valid_png = Vec::new();
+        valid_png.extend_from_slice(&PNG_SIGNATURE_BYTES);
+        valid_png.extend_from_slice(&13u32.to_be_bytes());
+        valid_png.extend_from_slice(b"IHDR");
+        valid_png.extend_from_slice(&36u32.to_be_bytes()); // width = 36
+        valid_png.extend_from_slice(&36u32.to_be_bytes()); // height = 36
+        valid_png.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        valid_png.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
+        valid_png.extend_from_slice(&0u32.to_be_bytes());
+        valid_png.extend_from_slice(b"IEND");
+        valid_png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+
+        assert_eq!(validate_phone_icon_png(&valid_png), Ok((36, 36)));
+        let saved_path =
+            save_phone_app_icon_png(&base, "com.whatsapp", &valid_png).expect("save valid png");
+        assert!(saved_path.is_file());
+        assert!(has_cached_phone_icon(&base, "com.whatsapp"));
+
+        // Reject oversized PNG decompression bomb dimensions (`4096x4096`).
+        let mut bomb_png = valid_png.clone();
+        bomb_png[16..20].copy_from_slice(&4096u32.to_be_bytes());
+        assert!(validate_phone_icon_png(&bomb_png).is_err());
+
+        // Clear session IPC removes state file and drains `companion_v3_cmd.json` IN-PLACE
+        // (`{"commands":[]}`) without unlinking the pre-created file, while preserving cached icons.
+        ensure_companion_v3_cmd_file_initialized(&base).expect("init companion_v3_cmd in-place");
+        enqueue_companion_v3_command(&base, None, IpcCompanionV3Command::RequestPhoneApps)
+            .expect("enqueue before clear");
+        clear_pending_session_ipc_files(&base);
+        assert!(
+            base.join(COMPANION_V3_CMD_FILENAME).is_file(),
+            "companion_v3_cmd.json must remain pre-created in-place across session clear"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join(COMPANION_V3_CMD_FILENAME)).unwrap(),
+            EMPTY_COMPANION_V3_CMD_JSON
+        );
+        assert!(take_companion_v3_commands(&base).is_empty());
+        assert!(!base.join(COMPANION_V3_STATE_FILENAME).exists());
+        assert!(has_cached_phone_icon(&base, "com.whatsapp"));
 
         let _ = std::fs::remove_dir_all(&base);
     }
