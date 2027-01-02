@@ -1060,12 +1060,16 @@ pub fn discover_lan_and_mdns_peers(
         udp_targets.push(global_bcast);
     }
 
-    let mut exclude_ips: HashSet<String> = HashSet::with_capacity(local_ips.len());
+    let mut exclude_ips: HashSet<String> = HashSet::with_capacity(local_ips.len() + 8);
+    exclude_ips.insert("127.0.0.1".to_owned());
+    exclude_ips.insert("::1".to_owned());
+    exclude_ips.insert("0.0.0.0".to_owned());
     let mut lan_ifaces: Vec<(Ipv4Addr, u8)> = Vec::new();
     let mut seen_ifaces: HashSet<Ipv4Addr> = HashSet::new();
     let enumerated_ifaces = discover_local_lan_ifaces();
 
     for &(v4, prefix_len) in &enumerated_ifaces {
+        exclude_ips.insert(v4.to_string());
         if is_private_lan_ipv4(v4) && seen_ifaces.insert(v4) {
             lan_ifaces.push((v4, prefix_len));
             let subnet_bcast =
@@ -1140,7 +1144,13 @@ pub fn probe_unicast_velox_peers(
     if timeout.is_zero() || target_ips.is_empty() {
         return Vec::new();
     }
-    let mut exclude_ips: HashSet<String> = HashSet::with_capacity(local_ips.len());
+    let mut exclude_ips: HashSet<String> = HashSet::with_capacity(local_ips.len() + 8);
+    exclude_ips.insert("127.0.0.1".to_owned());
+    exclude_ips.insert("::1".to_owned());
+    exclude_ips.insert("0.0.0.0".to_owned());
+    for (v4, _) in discover_local_lan_ifaces() {
+        exclude_ips.insert(v4.to_string());
+    }
     for raw in local_ips {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -1167,6 +1177,64 @@ pub fn probe_unicast_velox_peers(
         return Vec::new();
     }
     discover_lan_and_mdns_peers_on_targets(timeout, &udp_targets, &[], &[], None, &exclude_ips)
+}
+
+/// Removes any discovered peer belonging to the local device itself, matching by
+/// `velox_id`, `user_tag`, loopback address (`127.*` / `::1` / `0.0.0.0`), or local NIC IP.
+pub fn filter_out_self_discovered_peers(
+    peers: &mut Vec<DiscoveredNamePeer>,
+    own_velox_id: Option<&str>,
+    own_user_tag: Option<&str>,
+    local_ips: &[String],
+) {
+    let clean_own_vid = own_velox_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_own_tag = own_user_tag.map(str::trim).filter(|s| !s.is_empty());
+    let mut own_ips: HashSet<String> = HashSet::with_capacity(local_ips.len() + 4);
+    for raw in local_ips {
+        let norm = raw.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+        if !norm.is_empty() {
+            own_ips.insert(norm);
+        }
+    }
+    let is_self_addr = |raw: &str| -> bool {
+        let norm = raw.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+        if norm.is_empty() {
+            return false;
+        }
+        norm == "localhost"
+            || norm == "::1"
+            || norm == "0:0:0:0:0:0:0:1"
+            || norm == "0.0.0.0"
+            || norm.starts_with("127.")
+            || norm.starts_with("::ffff:127.")
+            || own_ips.contains(&norm)
+    };
+
+    peers.retain(|peer| {
+        if let (Some(ov), Some(pv)) = (
+            clean_own_vid,
+            peer.velox_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            if ov.eq_ignore_ascii_case(pv) {
+                return false;
+            }
+        }
+        if let (Some(ot), Some(pt)) = (
+            clean_own_tag,
+            peer.user_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            if ot.eq_ignore_ascii_case(pt) {
+                return false;
+            }
+        }
+        if is_self_addr(&peer.ip) {
+            return false;
+        }
+        if peer.lan_ip.as_deref().is_some_and(is_self_addr) {
+            return false;
+        }
+        true
+    });
 }
 
 fn discover_lan_and_mdns_peers_on_targets(

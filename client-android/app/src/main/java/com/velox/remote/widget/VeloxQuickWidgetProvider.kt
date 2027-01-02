@@ -14,12 +14,14 @@ import com.velox.remote.MainActivity
 import com.velox.remote.R
 import com.velox.remote.bridge.SavedFriend
 import com.velox.remote.bridge.VeloxPrefs
+import com.velox.remote.ffi.deriveVeloxId
 import com.velox.remote.host.CloudSignalingClient
 import com.velox.remote.host.LanWolResult
 import com.velox.remote.host.LanWolSender
 import com.velox.remote.i18n.I18n
 import com.velox.remote.i18n.tr
 import com.velox.remote.i18n.trf
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -166,29 +168,75 @@ class VeloxQuickWidgetProvider : AppWidgetProvider() {
 
         private val wolScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-        fun resolveFavoritePc(context: Context): SavedFriend? {
-            val appCtx = context.applicationContext ?: context
-            val friends = VeloxPrefs.getSavedFriends(appCtx)
-            if (friends.isEmpty()) return null
-            val pcs = friends.filter { !it.os.equals("android", ignoreCase = true) }
-            val candidates = if (pcs.isNotEmpty()) pcs else friends
-            val lastEndpoint = VeloxPrefs.getLastHost(appCtx)
-            val lastHost = lastEndpoint?.host?.trim().orEmpty()
-            val lastCert = lastEndpoint?.certSha256?.trim().orEmpty()
+        private fun resolveSelfIdentity(appCtx: Context): Triple<String?, String?, String?> {
+            val selfCert = VeloxPrefs.getPhoneHostCertSha256(appCtx)
+                ?: VeloxPrefs.getOrCreateDeviceIdentitySha256(appCtx)
+            val selfVeloxId = selfCert?.takeIf { it.length == 64 }?.let { cert ->
+                try {
+                    deriveVeloxId(cert).trim().uppercase(Locale.US)
+                } catch (_: LinkageError) {
+                    null
+                } catch (_: RuntimeException) {
+                    null
+                }
+            }
+            val selfUserTag = VeloxPrefs.getSavedUserTag(appCtx)
+            return Triple(selfCert, selfVeloxId, selfUserTag)
+        }
+
+        internal fun selectFavoritePc(
+            friends: List<SavedFriend>,
+            lastHost: String?,
+            lastCertSha256: String?,
+            selfCertSha256: String?,
+            selfVeloxId: String?,
+            selfUserTag: String?,
+        ): SavedFriend? {
+            val remoteFriends = friends.filter { friend ->
+                !VeloxPrefs.isLocalGuestInvite(friend) &&
+                    !VeloxPrefs.isSelfDeviceIdentity(
+                        veloxId = friend.veloxId,
+                        certSha256 = friend.certSha256,
+                        userTag = friend.userTag,
+                        selfVeloxId = selfVeloxId,
+                        selfCertSha256 = selfCertSha256,
+                        selfUserTag = selfUserTag,
+                        selfIps = emptySet(),
+                    )
+            }
+            if (remoteFriends.isEmpty()) return null
+            val pcs = remoteFriends.filter { !it.os.equals("android", ignoreCase = true) }
+            val candidates = if (pcs.isNotEmpty()) pcs else remoteFriends
+            val cleanLastHost = lastHost?.trim().orEmpty()
+            val cleanLastCert = lastCertSha256?.trim().orEmpty()
             val favoriteCandidates = candidates.filter { it.isFavorite }
             val pool = if (favoriteCandidates.isNotEmpty()) favoriteCandidates else candidates
-            if (lastCert.isNotEmpty()) {
+            if (cleanLastCert.isNotEmpty()) {
                 pool.firstOrNull {
-                    it.certSha256.equals(lastCert, ignoreCase = true)
+                    it.certSha256.equals(cleanLastCert, ignoreCase = true)
                 }?.let { return it }
             }
-            if (lastHost.isNotEmpty()) {
+            if (cleanLastHost.isNotEmpty()) {
                 pool.firstOrNull {
-                    it.lanIp.equals(lastHost, ignoreCase = true) ||
-                        it.tailscaleIp.equals(lastHost, ignoreCase = true)
+                    it.lanIp.equals(cleanLastHost, ignoreCase = true) ||
+                        it.tailscaleIp.equals(cleanLastHost, ignoreCase = true)
                 }?.let { return it }
             }
             return pool.firstOrNull()
+        }
+
+        fun resolveFavoritePc(context: Context): SavedFriend? {
+            val appCtx = context.applicationContext ?: context
+            val (selfCert, selfVeloxId, selfUserTag) = resolveSelfIdentity(appCtx)
+            val lastEndpoint = VeloxPrefs.getLastHost(appCtx)
+            return selectFavoritePc(
+                friends = VeloxPrefs.getSavedFriends(appCtx),
+                lastHost = lastEndpoint?.host,
+                lastCertSha256 = lastEndpoint?.certSha256,
+                selfCertSha256 = selfCert,
+                selfVeloxId = selfVeloxId,
+                selfUserTag = selfUserTag,
+            )
         }
 
         fun refreshAll(context: Context) {
@@ -215,10 +263,28 @@ class VeloxQuickWidgetProvider : AppWidgetProvider() {
             val appCtx = context.applicationContext ?: context
             I18n.init(appCtx)
             val views = RemoteViews(appCtx.packageName, R.layout.widget_velox_quick)
-            val favoritePc = resolveFavoritePc(appCtx)
+            val (selfCert, selfVeloxId, selfUserTag) = resolveSelfIdentity(appCtx)
             val lastEndpoint = VeloxPrefs.getLastHost(appCtx)
+            val favoritePc = selectFavoritePc(
+                friends = VeloxPrefs.getSavedFriends(appCtx),
+                lastHost = lastEndpoint?.host,
+                lastCertSha256 = lastEndpoint?.certSha256,
+                selfCertSha256 = selfCert,
+                selfVeloxId = selfVeloxId,
+                selfUserTag = selfUserTag,
+            )
+            val safeLastHost = lastEndpoint?.takeUnless { endpoint ->
+                VeloxPrefs.isSelfDeviceIdentity(
+                    certSha256 = endpoint.certSha256,
+                    candidateIps = listOf(endpoint.host),
+                    selfVeloxId = selfVeloxId,
+                    selfCertSha256 = selfCert,
+                    selfUserTag = selfUserTag,
+                    selfIps = emptySet(),
+                )
+            }?.host?.takeIf { it.isNotBlank() }
             val pcLabel = favoritePc?.name?.takeIf { it.isNotBlank() }
-                ?: lastEndpoint?.host?.takeIf { it.isNotBlank() }
+                ?: safeLastHost
                 ?: appCtx.getString(R.string.widget_default_pc_label)
 
             views.setTextViewText(R.id.widget_pc_name, pcLabel)

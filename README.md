@@ -4,7 +4,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/Release-v0.26.0-6EB5FF?style=for-the-badge&labelColor=151518)](https://github.com/cosminministeri/velox/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.26.1-6EB5FF?style=for-the-badge&labelColor=151518)](https://github.com/cosminministeri/velox/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Native_Core_%26_Windows-F97316?style=for-the-badge&logo=rust&logoColor=white&labelColor=0F172A)](crates/core)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack_Compose_Android-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white&labelColor=0F172A)](client-android)
 [![Transport](https://img.shields.io/badge/Transport-MoQ_%2B_RS--GF256_FEC_%2B_BBR-34D399?style=for-the-badge&labelColor=0F172A)](#architettura-end-to-end)
@@ -27,7 +27,7 @@
 
 Velox nasce per sostituire soluzioni pesanti o vincolate a cloud esterni con un programma personale leggerissimo, controllabile al 100%, ottimizzato sia per **PC ↔ PC** sia per usare il PC da smartphone (e controllare lo smartphone dal PC senza root).
 
-| Caratteristica | **Velox v0.26.0 (`★ Preferiti` Zero-Account · Collegamento al Telefono `t = 0 ms` Full Auto-Sync · Kernel Xbox 360 Gamepad + Giroscopio · Tray `Phone Hub` · `Velox Camera` Webcam `24 fps` · Virtual Display `Estendi` · `Velox Drive` · Biometria & Android TV)** | Client tradizionali (Electron / Cloud) |
+| Caratteristica | **Velox v0.26.1 (Anti-Self-Device · `★ Preferiti` Zero-Account · Collegamento al Telefono `t = 0 ms` Full Auto-Sync · Kernel Xbox 360 Gamepad + Giroscopio · Tray `Phone Hub` · `Velox Camera` Webcam `24 fps` · Virtual Display `Estendi` · `Velox Drive` · Biometria & Android TV)** | Client tradizionali (Electron / Cloud) |
 |---|---|---|
 | **Collegamento al Telefono `t = 0 ms` + Tray `Phone Hub` + `Velox Camera`** | **Onboarding guidato 1-tap stile Windows `"Collegamento al Telefono"`** (`PhoneLinkSetupSheet`) con **sincronizzazione istantanea a `t = 0 ms`** di **Galleria/Foto, SMS, Contatti, Chiamate (`Rispondi`/`Rifiuta`/`Silenzia`), Notifiche attive con icone app reali `36×36` e App installate (`Avvia`)** · **Control Center `Phone Hub`** cliccando l'icona Tray (`0%` CPU nascosto) · **Telefono come Webcam PC `24 fps`** (`Velox Camera` Direct2D + stream loopback `127.0.0.1/mjpeg` per OBS/Discord/Zoom/Teams) · **`★ Preferiti` Zero-Account**, **`Velox Drive`** bidirezionale, **Near-Lock** + **Sblocco Biometrico** e **Android TV** | Richiedono account cloud Microsoft/terzi, mirroring video acceso o più app separate |
 | **Vero Gamepad Xbox 360 Kernel (`joy.cpl` / XInput) + Virtual Display `Estendi`** | **Backend pure-Rust Direct Kernel `ViGEmBus` IOCTL** (zero `ViGEmClient.dll` richiesta + installer 1-click verificato SHA-256 & Authenticode): attivando **`🎮 Gamepad`** da PC o telefono, Windows riconosce istantaneamente **`Controller (Xbox 360 For Windows)`** in `joy.cpl`, Steam e giochi, con **sterzo a Giroscopio** + Rumble · **Modalità `Estendi (2° Monitor)`** automatica via `Parsec Virtual Display Adapter` | Gamepad non visti da Windows finché non si installano tool manuali o solo mirroring schermo |
@@ -225,7 +225,7 @@ Nella pagina **[Releases](https://github.com/cosminministeri/velox/releases/late
 3. Per aggiungere un amico clicca **`+ Aggiungi Amico`**, scrivi il suo tag **`Username#12345`** e premi **`Invia Richiesta`** — appena accetta, premi **`Avvia ▶`** sulla sua card!
 
 ### 2. Smartphone Android
-1. Installa **`Velox-Android.apk`** (`v0.26.0`, `versionCode 35`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Preferiti, Username#XXXXX, Chiave Personale o permessi).
+1. Installa **`Velox-Android.apk`** (`v0.26.1`, `versionCode 36`) dalla Release (puoi installarlo direttamente sopra versioni precedenti compilate dallo stesso PC senza perdere Amici, Preferiti, Username#XXXXX, Chiave Personale o permessi).
 2. **Per controllare il PC:** apri il tab **Connetti**, tocca **`+ Amico`** e scrivi il tag **`Username#12345`** del tuo PC (oppure tocca **`▶`** su una card già salvata), scegli qualità/codec (`Auto`/`Ultra 1440p`, `H.264`/`HEVC`) e premi **Connetti**.
 3. **Per controllare il telefono dal PC (senza root):** apri il tab **Condividi**, salva la stessa **Chiave Personale** (o crea un invito Amico), abilita **Controllo Touch da PC** nelle impostazioni Accessibilità di Android e premi **Avvia Condivisione**.
 

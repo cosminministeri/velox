@@ -1318,9 +1318,118 @@ object VeloxPrefs {
         else -> 1
     }
 
-    private fun isLocalGuestInvite(friend: SavedFriend): Boolean =
+    internal fun isLocalGuestInvite(friend: SavedFriend): Boolean =
         friend.veloxId.startsWith("INV-", ignoreCase = true) ||
             friend.os.equals("invite", ignoreCase = true)
+
+    /**
+     * Returns `true` when any supplied device identity or endpoint belongs to the local device
+     * itself (`veloxId`, `certSha256`, `userTag`, loopback address, or active local NIC IP).
+     *
+     * Cryptographic-identity safety: when both `selfVeloxId` and `veloxId` (or `selfCertSha256`
+     * and `certSha256`) are present and explicitly DIFFERENT, a stale RFC 1918 LAN IP collision
+     * (e.g. router DHCP lease reuse after a PC went offline) will NOT misclassify a distinct
+     * remote device as self. Loopback (`127.*`, `::1`, `localhost`) is always rejected when
+     * `candidateIps` are checked.
+     */
+    fun isSelfDeviceIdentity(
+        veloxId: String? = null,
+        certSha256: String? = null,
+        userTag: String? = null,
+        candidateIps: Collection<String> = emptyList(),
+        selfVeloxId: String? = null,
+        selfCertSha256: String? = null,
+        selfUserTag: String? = null,
+        selfIps: Set<String> = emptySet(),
+    ): Boolean {
+        val cleanSelfVid = selfVeloxId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanVid = veloxId?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanSelfVid != null && cleanVid != null && cleanVid.equals(cleanSelfVid, ignoreCase = true)) {
+            return true
+        }
+        val cleanSelfCert = sanitizeFingerprint(selfCertSha256)
+        val cleanCert = sanitizeFingerprint(certSha256)
+        if (cleanSelfCert != null && cleanCert != null && cleanCert.equals(cleanSelfCert, ignoreCase = true)) {
+            return true
+        }
+        val cleanSelfTag = sanitizeUserTag(selfUserTag)
+        val cleanTag = sanitizeUserTag(userTag)
+        if (cleanSelfTag != null && cleanTag != null && cleanTag.equals(cleanSelfTag, ignoreCase = true)) {
+            return true
+        }
+
+        val hasDistinctRemoteCryptoId =
+            (cleanSelfVid != null && cleanVid != null && !cleanVid.equals(cleanSelfVid, ignoreCase = true)) ||
+                (cleanSelfCert != null && cleanCert != null && !cleanCert.equals(cleanSelfCert, ignoreCase = true))
+
+        val normalizedSelfIps = selfIps
+            .asSequence()
+            .map { it.trim().trim('[', ']').lowercase(Locale.US) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        for (raw in candidateIps) {
+            val host = raw.trim().trim('[', ']').lowercase(Locale.US)
+            if (host.isEmpty()) continue
+            if (host == "localhost" ||
+                host == "::1" ||
+                host == "0:0:0:0:0:0:0:1" ||
+                host == "0.0.0.0" ||
+                host.startsWith("127.") ||
+                host.startsWith("::ffff:127.")
+            ) {
+                return true
+            }
+            if (!hasDistinctRemoteCryptoId && host in normalizedSelfIps) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Removes any non-invite saved friend or cached peer that matches this device's own identity
+     * (self-healing cleanup for devices accidentally saved prior to v0.26.1).
+     */
+    fun pruneSelfFromSavedDevices(
+        context: Context,
+        selfCertSha256: String?,
+        selfVeloxId: String?,
+        selfUserTag: String?,
+        selfIps: Set<String> = emptySet(),
+    ): List<SavedFriend> = synchronized(friendsLock) {
+        val existing = getSavedFriends(context)
+        val cleaned = existing.filterNot { item ->
+            !isLocalGuestInvite(item) && isSelfDeviceIdentity(
+                veloxId = item.veloxId,
+                certSha256 = item.certSha256,
+                userTag = item.userTag,
+                candidateIps = emptyList(),
+                selfVeloxId = selfVeloxId,
+                selfCertSha256 = selfCertSha256,
+                selfUserTag = selfUserTag,
+                selfIps = emptySet(),
+            )
+        }
+        if (cleaned.size != existing.size) {
+            persistFriendsLocked(context, cleaned)
+        }
+        val savedPeers = getSavedPeers(context)
+        val cleanedPeers = savedPeers.filterNot { peer ->
+            isSelfDeviceIdentity(
+                veloxId = peer.veloxId,
+                userTag = peer.userTag,
+                candidateIps = listOfNotNull(peer.ip, peer.lanIp),
+                selfVeloxId = selfVeloxId,
+                selfCertSha256 = selfCertSha256,
+                selfUserTag = selfUserTag,
+                selfIps = selfIps,
+            )
+        }
+        if (cleanedPeers.size != savedPeers.size) {
+            savePeers(context, cleanedPeers)
+        }
+        cleaned
+    }
 
     fun saveFriend(context: Context, friend: SavedFriend): List<SavedFriend> =
         upsertSavedFriend(context, friend)
@@ -1328,6 +1437,31 @@ object VeloxPrefs {
     fun upsertSavedFriend(context: Context, friend: SavedFriend): List<SavedFriend> =
         synchronized(friendsLock) {
             val existing = getSavedFriends(context)
+            if (!isLocalGuestInvite(friend)) {
+                val ownCert = getPhoneHostCertSha256(context)
+                    ?: getOrCreateDeviceIdentitySha256(context)
+                val ownTag = getSavedUserTag(context)
+                val ownVid = ownCert?.takeIf { it.length == 64 }?.let { c ->
+                    try {
+                        com.velox.remote.ffi.deriveVeloxId(c).trim().uppercase(Locale.US)
+                    } catch (_: LinkageError) {
+                        null
+                    } catch (_: RuntimeException) {
+                        null
+                    }
+                }
+                if (isSelfDeviceIdentity(
+                        veloxId = friend.veloxId,
+                        certSha256 = friend.certSha256,
+                        userTag = friend.userTag,
+                        selfVeloxId = ownVid,
+                        selfCertSha256 = ownCert,
+                        selfUserTag = ownTag,
+                    )
+                ) {
+                    return existing
+                }
+            }
             val capped = mergeUpsertSavedFriendList(existing, friend) ?: return existing
             persistFriendsLocked(context, capped)
             capped

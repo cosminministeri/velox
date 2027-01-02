@@ -150,6 +150,15 @@ internal class VeloxUdpDiscoveryResponder(
                 if (!isAllowedDiscoverySourceIpv4(senderIp)) continue
 
                 val nowMs = SystemClock.elapsedRealtime()
+                if (cachedIps.isEmpty() || nowMs - cachedIpsAtMs > DISCOVERY_IP_CACHE_TTL_MS) {
+                    cachedIps = NetworkAddressProbe.discoverLocalIpv4Addresses()
+                    cachedIpsAtMs = nowMs
+                }
+                // Never reply to probes originating from this same device (loopback or own NICs).
+                if (senderIp.startsWith("127.") || senderIp == "0.0.0.0" || senderIp in cachedIps) {
+                    continue
+                }
+
                 val prevReply = lastReplyMsByIp[senderIp]
                 if (prevReply != null && nowMs - prevReply < DISCOVERY_RATE_LIMIT_MS) {
                     continue
@@ -162,10 +171,6 @@ internal class VeloxUdpDiscoveryResponder(
                 }
                 lastReplyMsByIp[senderIp] = nowMs
 
-                if (cachedIps.isEmpty() || nowMs - cachedIpsAtMs > DISCOVERY_IP_CACHE_TTL_MS) {
-                    cachedIps = NetworkAddressProbe.discoverLocalIpv4Addresses()
-                    cachedIpsAtMs = nowMs
-                }
                 if (cachedBatteryAtMs == 0L || nowMs - cachedBatteryAtMs > DISCOVERY_BATTERY_CACHE_TTL_MS) {
                     cachedBattery = readLocalBatteryStatus(context)
                     cachedBatteryAtMs = nowMs
@@ -668,6 +673,27 @@ object AndroidFriendInbox {
         sentCount
     }
 
+    internal fun isSelfIncomingFriendRequest(
+        hostCertSha256: String,
+        hostVeloxId: String?,
+        fromCertSha256: String?,
+        fromVeloxId: String?,
+    ): Boolean {
+        val cleanHostCert = hostCertSha256.trim()
+        val cleanFromCert = fromCertSha256?.trim().orEmpty()
+        if (cleanHostCert.isNotEmpty() &&
+            cleanFromCert.isNotEmpty() &&
+            cleanFromCert.equals(cleanHostCert, ignoreCase = true)
+        ) {
+            return true
+        }
+        val cleanHostVid = hostVeloxId?.trim().orEmpty()
+        val cleanFromVid = fromVeloxId?.trim().orEmpty()
+        return cleanHostVid.isNotEmpty() &&
+            cleanFromVid.isNotEmpty() &&
+            cleanFromVid.equals(cleanHostVid, ignoreCase = true)
+    }
+
     /**
      * Unified, security-hardened handler for encrypted incoming TLS 1.3 friend requests shared by
      * both [AndroidFriendInbox] (app foreground) and [VeloxScreenHostService] (Share Phone).
@@ -701,6 +727,31 @@ object AndroidFriendInbox {
         val hostCert = hostCertSha256.trim()
         if (hostCert.length != 64) {
             return reject(tr("Certificato telefono non disponibile."))
+        }
+        if (isSelfIncomingFriendRequest(
+                hostCertSha256 = hostCert,
+                hostVeloxId = null,
+                fromCertSha256 = req.fromCertSha256,
+                fromVeloxId = req.fromVeloxId,
+            )
+        ) {
+            return reject(tr("Non puoi collegarti a questo stesso dispositivo."))
+        }
+        val hostVeloxId = try {
+            deriveVeloxId(hostCert).trim()
+        } catch (_: LinkageError) {
+            return reject(tr("Core nativo non disponibile."))
+        } catch (_: RuntimeException) {
+            return reject(tr("Velox ID telefono non disponibile."))
+        }
+        if (isSelfIncomingFriendRequest(
+                hostCertSha256 = hostCert,
+                hostVeloxId = hostVeloxId,
+                fromCertSha256 = req.fromCertSha256,
+                fromVeloxId = req.fromVeloxId,
+            )
+        ) {
+            return reject(tr("Non puoi collegarti a questo stesso dispositivo."))
         }
 
         val requestId = friendRequestSeq.incrementAndGet()
@@ -748,13 +799,6 @@ object AndroidFriendInbox {
                 return reject(tr("Richiesta rifiutata."))
             }
 
-            val hostVeloxId = try {
-                deriveVeloxId(hostCert)
-            } catch (_: LinkageError) {
-                return reject(tr("Core nativo non disponibile."))
-            } catch (_: RuntimeException) {
-                return reject(tr("Velox ID telefono non disponibile."))
-            }
             val hostName = VeloxPrefs.getDeviceName(appCtx)
             val hostTag = VeloxPrefs.getOrCreateUserTag(appCtx, hostCert, hostName)
 

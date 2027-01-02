@@ -16,13 +16,13 @@ use sha2::{Digest, Sha256};
 use crate::discovery::is_tailscale_or_loopback_source;
 
 /// Current Velox application semantic version advertised across discovery, UI, and updates.
-pub const APP_VERSION: &str = "0.26.0";
+pub const APP_VERSION: &str = "0.26.1";
 
 /// Tagged release version string corresponding to `APP_VERSION`.
-pub const APP_VERSION_TAG: &str = "v0.26.0";
+pub const APP_VERSION_TAG: &str = "v0.26.1";
 
-/// Default Android `versionCode` paired with `APP_VERSION` (`0.26.0` -> `35`).
-pub const DEFAULT_ANDROID_VERSION_CODE: u32 = 35;
+/// Default Android `versionCode` paired with `APP_VERSION` (`0.26.1` -> `36`).
+pub const DEFAULT_ANDROID_VERSION_CODE: u32 = 36;
 
 /// TCP port for the built-in Tailscale-only peer-to-peer update HTTP server.
 pub const UPDATE_HTTP_PORT: u16 = 47987;
@@ -39,7 +39,7 @@ const ALLOWED_CLOUD_WINDOWS_DOWNLOAD_PREFIX: &str =
 const GITHUB_API_HOST: &str = "api.github.com";
 #[cfg(windows)]
 const GITHUB_LATEST_API_PATH: &str = "/repos/cosminministeri/velox/releases/latest";
-const USER_AGENT: &str = "Velox-Updater/0.26.0";
+const USER_AGENT: &str = "Velox-Updater/0.26.1";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_STATIC_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -4117,10 +4117,10 @@ mod tests {
     }
 
     #[test]
-    fn app_version_constants_match_v0_26_0_and_android_version_code_35() {
-        assert_eq!(APP_VERSION, "0.26.0");
-        assert_eq!(APP_VERSION_TAG, "v0.26.0");
-        assert_eq!(DEFAULT_ANDROID_VERSION_CODE, 35);
-        assert_eq!(USER_AGENT, "Velox-Updater/0.26.0");
+    fn app_version_constants_match_v0_26_1_and_android_version_code_36() {
+        assert_eq!(APP_VERSION, "0.26.1");
+        assert_eq!(APP_VERSION_TAG, "v0.26.1");
+        assert_eq!(DEFAULT_ANDROID_VERSION_CODE, 36);
+        assert_eq!(USER_AGENT, "Velox-Updater/0.26.1");
     }
 }

@@ -8466,6 +8466,22 @@ fn run_serve(opts: ServeOptions) -> Result<(), HostError> {
         let cert_for_req = server.cert_sha256().to_owned();
         let notify_ui_for_req = Arc::clone(&notify_ui);
         let friend_request_hook: HostFriendRequestHook = Arc::new(move |req: IncomingFriendRequest| {
+            if is_self_incoming_friend_request(
+                &req.from_cert_sha256,
+                &req.from_velox_id,
+                &cert_for_req,
+                &velox_id_for_req,
+            ) {
+                tracing::warn!(
+                    from_velox_id = %req.from_velox_id,
+                    from_tag = %req.from_tag,
+                    remote = %req.remote_addr,
+                    "rejecting self-loop incoming FriendRequest"
+                );
+                return FriendRequestDecision::Reject(
+                    crate::i18n::tr("Non puoi collegarti a questo stesso dispositivo.").to_owned(),
+                );
+            }
             let (remote_label, location, _is_local) =
                 classify_peer_origin(req.remote_addr, req.is_relayed);
             let already_known = service::with_friends_store_lock(|| {
@@ -14215,6 +14231,25 @@ pub fn run_gui_app() -> ExitCode {
     }
 }
 
+/// Defense-in-depth self-loop check for direct QUIC `FriendRequest` packets:
+/// rejects any request whose `from_cert_sha256` or `from_velox_id` matches the local host
+/// (case-insensitive, non-empty).
+fn is_self_incoming_friend_request(
+    req_cert_sha256: &str,
+    req_velox_id: &str,
+    local_cert_sha256: &str,
+    local_velox_id: &str,
+) -> bool {
+    let local_cert = local_cert_sha256.trim();
+    let req_cert = req_cert_sha256.trim();
+    if !local_cert.is_empty() && !req_cert.is_empty() && local_cert.eq_ignore_ascii_case(req_cert) {
+        return true;
+    }
+    let local_vid = local_velox_id.trim();
+    let req_vid = req_velox_id.trim();
+    !local_vid.is_empty() && !req_vid.is_empty() && local_vid.eq_ignore_ascii_case(req_vid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15372,5 +15407,33 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn incoming_friend_request_rejects_self_cert_or_velox_id() {
+        let self_cert = "a1b2c3d4".repeat(8);
+        let self_cert_upper = self_cert.to_ascii_uppercase();
+        let other_cert = "f0e1d2c3".repeat(8);
+
+        assert!(is_self_incoming_friend_request(
+            &self_cert_upper,
+            "VLX-OTHE-9999",
+            &self_cert,
+            "VLX-SELF-0001",
+        ));
+        assert!(is_self_incoming_friend_request(
+            &other_cert,
+            "vlx-self-0001",
+            &self_cert,
+            "VLX-SELF-0001",
+        ));
+        assert!(!is_self_incoming_friend_request(
+            &other_cert,
+            "VLX-REMO-2222",
+            &self_cert,
+            "VLX-SELF-0001",
+        ));
+        // Empty fields must not trigger false-positive self matches.
+        assert!(!is_self_incoming_friend_request("", "", "", ""));
     }
 }

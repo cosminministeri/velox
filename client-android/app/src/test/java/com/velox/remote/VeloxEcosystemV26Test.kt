@@ -2,8 +2,11 @@ package com.velox.remote
 
 import android.view.Surface
 import com.velox.remote.bridge.CompanionSessionManager
+import com.velox.remote.bridge.DiscoveredPeer
 import com.velox.remote.bridge.SavedFriend
 import com.velox.remote.bridge.VeloxPrefs
+import com.velox.remote.host.AndroidFriendInbox
+import com.velox.remote.host.TailscalePeerDiscovery
 import com.velox.remote.i18n.I18nCommonTable
 import com.velox.remote.i18n.I18nConnectTable
 import com.velox.remote.i18n.I18nServiceTable
@@ -13,6 +16,7 @@ import com.velox.remote.network.PendingCompanionV3PromptBridge
 import com.velox.remote.network.PhoneCompanionV3Bridge
 import com.velox.remote.network.WebcamForegroundRequest
 import com.velox.remote.network.WebcamPermissionRequest
+import com.velox.remote.widget.VeloxQuickWidgetProvider
 import java.io.File
 import java.nio.file.Files
 import java.util.Locale
@@ -502,5 +506,292 @@ class VeloxEcosystemV26Test {
         }
         assertEquals(listOf(72, 50, 35), tried3)
         assertNull(res3)
+    }
+
+    @Test
+    fun discoveryAndIdentityFilterRejectSelfEchoAcrossNicsWhilePreservingDistinctRemotePc() {
+        val selfIps = setOf("192.168.1.50", "127.0.0.1")
+        val selfVeloxId = "VLX-SELF-1234"
+        val selfTag = "CosminPhone#55555"
+
+        // 1. Dual-NIC self-echo: senderIp is our own Wi-Fi IP while host.ip advertises a Tailscale IP
+        //    not currently in selfIps. The entire host descriptor MUST be dropped (not promoted to host.ip!)
+        //    and all advertised self IPs must be learned in learnedSelfIpsOut.
+        val confirmed = mutableListOf<DiscoveredPeer>()
+        val announced = mutableListOf<DiscoveredPeer>()
+        val learnedSelfIps = mutableSetOf<String>()
+        val selfEchoHost = TailscalePeerDiscovery.DiscoveryHostEntry(
+            name = "Pixel 9",
+            os = "android",
+            port = 47984,
+            online = true,
+            velox = true,
+            veloxId = selfVeloxId,
+            userTag = selfTag,
+            ip = "100.88.10.9",
+            lanIp = "192.168.1.50",
+        )
+        TailscalePeerDiscovery.processDiscoveryPayload(
+            hostEntry = selfEchoHost,
+            peerEntries = emptyList(),
+            senderIp = "192.168.1.50",
+            measuredRttMs = 1,
+            selfIps = selfIps,
+            selfVeloxId = selfVeloxId,
+            selfUserTag = selfTag,
+            phoneHasTailscale = false,
+            usbSubnets = emptyList(),
+            confirmedHostsOut = confirmed,
+            announcedPeersOut = announced,
+            learnedSelfIpsOut = learnedSelfIps,
+        )
+        assertTrue("Self-echo on Wi-Fi/Tailscale must be rejected", confirmed.isEmpty())
+        assertTrue("Learned self IPs must include dual-NIC Tailscale IP", "100.88.10.9" in learnedSelfIps)
+        assertTrue("Learned self IPs must include sender LAN IP", "192.168.1.50" in learnedSelfIps)
+
+        // 2. Self-echo arriving from an unknown secondary NIC IP still gets blocked by veloxId/userTag
+        //    and teaches the secondary NIC IP to learnedSelfIpsOut!
+        TailscalePeerDiscovery.processDiscoveryPayload(
+            hostEntry = selfEchoHost,
+            peerEntries = emptyList(),
+            senderIp = "192.168.43.1",
+            measuredRttMs = 1,
+            selfIps = selfIps,
+            selfVeloxId = selfVeloxId,
+            selfUserTag = selfTag,
+            phoneHasTailscale = false,
+            usbSubnets = emptyList(),
+            confirmedHostsOut = confirmed,
+            announcedPeersOut = announced,
+            learnedSelfIpsOut = learnedSelfIps,
+        )
+        assertTrue("Self-echo from secondary NIC must be rejected by veloxId/userTag", confirmed.isEmpty())
+        assertTrue("Learned self IPs must include secondary NIC IP", "192.168.43.1" in learnedSelfIps)
+
+        // 3. Genuine remote PC reply passes cleanly, while a self entry inside its `peers[]` is dropped
+        //    and any self IP advertised there is also learned.
+        TailscalePeerDiscovery.processDiscoveryPayload(
+            hostEntry = TailscalePeerDiscovery.DiscoveryHostEntry(
+                name = "Cosmin-PC",
+                os = "windows",
+                port = 47984,
+                online = true,
+                velox = true,
+                veloxId = "VLX-PC01-AAAA",
+                userTag = "Cosmin#12345",
+                ip = "192.168.1.10",
+            ),
+            peerEntries = listOf(
+                TailscalePeerDiscovery.DiscoveryPeerEntry(
+                    name = "Pixel 9",
+                    os = "android",
+                    ip = "100.88.10.9",
+                    online = true,
+                    veloxId = selfVeloxId,
+                    userTag = selfTag,
+                ),
+                TailscalePeerDiscovery.DiscoveryPeerEntry(
+                    name = "Laptop",
+                    os = "windows",
+                    ip = "100.88.10.22",
+                    online = true,
+                    veloxId = "VLX-LAPT-7777",
+                ),
+            ),
+            senderIp = "192.168.1.10",
+            measuredRttMs = 2,
+            selfIps = selfIps,
+            selfVeloxId = selfVeloxId,
+            selfUserTag = selfTag,
+            phoneHasTailscale = true,
+            usbSubnets = emptyList(),
+            confirmedHostsOut = confirmed,
+            announcedPeersOut = announced,
+            learnedSelfIpsOut = learnedSelfIps,
+        )
+        assertEquals(1, confirmed.size)
+        assertEquals("VLX-PC01-AAAA", confirmed[0].veloxId)
+        assertEquals(1, announced.size)
+        assertEquals("VLX-LAPT-7777", announced[0].veloxId)
+
+        // 4. mergePeers strips stale self entries from cachedPeers (both by veloxId/tag and learnedSelfIps).
+        val merged = TailscalePeerDiscovery.mergePeers(
+            confirmedHosts = confirmed,
+            announcedPeers = announced,
+            cachedPeers = listOf(
+                DiscoveredPeer(
+                    name = "Pixel 9 Cached",
+                    ip = "192.168.1.88",
+                    os = "android",
+                    veloxId = selfVeloxId,
+                    userTag = selfTag,
+                ),
+                DiscoveredPeer(
+                    name = "Pixel 9 Stale TS Only",
+                    ip = "100.88.10.9",
+                    os = "android",
+                ),
+            ),
+            selfIps = selfIps + learnedSelfIps,
+            selfVeloxId = selfVeloxId,
+            selfUserTag = selfTag,
+        )
+        assertFalse(merged.any { it.veloxId == selfVeloxId })
+        assertFalse(merged.any { it.ip == "100.88.10.9" })
+        assertTrue(merged.any { it.veloxId == "VLX-PC01-AAAA" })
+
+        // 5. VeloxPrefs.isSelfDeviceIdentity blocks self (cert/veloxId/tag/loopback/localIp),
+        //    but preserves a distinct remote PC whose stale DHCP LAN IP collides with our current LAN IP!
+        assertTrue(
+            VeloxPrefs.isSelfDeviceIdentity(
+                veloxId = selfVeloxId.lowercase(Locale.US),
+                selfVeloxId = selfVeloxId,
+            ),
+        )
+        assertTrue(
+            VeloxPrefs.isSelfDeviceIdentity(
+                certSha256 = certA.uppercase(Locale.US),
+                selfCertSha256 = certA,
+            ),
+        )
+        assertTrue(
+            VeloxPrefs.isSelfDeviceIdentity(
+                userTag = selfTag.lowercase(Locale.US),
+                selfUserTag = selfTag,
+            ),
+        )
+        assertTrue(
+            VeloxPrefs.isSelfDeviceIdentity(
+                veloxId = "VLX-PC01-AAAA",
+                certSha256 = certB,
+                candidateIps = listOf("127.0.0.1"),
+                selfVeloxId = selfVeloxId,
+                selfCertSha256 = certA,
+                selfIps = selfIps,
+            ),
+        )
+        assertTrue(
+            VeloxPrefs.isSelfDeviceIdentity(
+                candidateIps = listOf("::1"),
+                selfIps = selfIps,
+            ),
+        )
+        assertTrue(
+            VeloxPrefs.isSelfDeviceIdentity(
+                candidateIps = listOf("192.168.1.50"),
+                selfIps = selfIps,
+            ),
+        )
+        assertFalse(
+            "Distinct remote PC must NOT be misclassified as self on DHCP LAN IP reuse",
+            VeloxPrefs.isSelfDeviceIdentity(
+                veloxId = "VLX-PC01-AAAA",
+                certSha256 = certB,
+                userTag = "Cosmin#12345",
+                candidateIps = listOf("192.168.1.50"),
+                selfVeloxId = selfVeloxId,
+                selfCertSha256 = certA,
+                selfUserTag = selfTag,
+                selfIps = selfIps,
+            ),
+        )
+    }
+
+    @Test
+    fun incomingFriendRequestAndWidgetSelectionRejectSelfAndGuestInvites() {
+        val selfVeloxId = "VLX-SELF-1234"
+        val selfTag = "CosminPhone#55555"
+
+        // 1. Protocol boundary in AndroidFriendInbox rejects matching cert or veloxId (case-insensitive)
+        assertTrue(
+            AndroidFriendInbox.isSelfIncomingFriendRequest(
+                hostCertSha256 = certA,
+                hostVeloxId = selfVeloxId,
+                fromCertSha256 = certA.uppercase(Locale.US),
+                fromVeloxId = "VLX-OTHER-9999",
+            ),
+        )
+        assertTrue(
+            AndroidFriendInbox.isSelfIncomingFriendRequest(
+                hostCertSha256 = certA,
+                hostVeloxId = selfVeloxId,
+                fromCertSha256 = certB,
+                fromVeloxId = selfVeloxId.lowercase(Locale.US),
+            ),
+        )
+        assertFalse(
+            AndroidFriendInbox.isSelfIncomingFriendRequest(
+                hostCertSha256 = certA,
+                hostVeloxId = selfVeloxId,
+                fromCertSha256 = certB,
+                fromVeloxId = "VLX-PC01-AAAA",
+            ),
+        )
+        assertFalse(
+            AndroidFriendInbox.isSelfIncomingFriendRequest(
+                hostCertSha256 = "",
+                hostVeloxId = "",
+                fromCertSha256 = "",
+                fromVeloxId = "",
+            ),
+        )
+
+        // 2. Widget pre-launch selector skips leftover self devices (even if marked favorite & lastHost)
+        //    and skips local guest invites, picking the genuine remote PC instead.
+        val leftoverSelf = SavedFriend(
+            veloxId = selfVeloxId,
+            name = "Pixel 9 Self",
+            certSha256 = certA,
+            friendSecret = "self_secret",
+            access = "unattended",
+            os = "windows",
+            port = 47984,
+            lanIp = "192.168.1.50",
+            userTag = selfTag,
+            isFavorite = true,
+        )
+        val guestInvite = SavedFriend(
+            veloxId = "INV-1234-ABCD",
+            name = "Guest Invite",
+            certSha256 = certC,
+            friendSecret = "invite_secret",
+            access = "ask_approval",
+            os = "invite",
+            port = 47984,
+            isFavorite = true,
+        )
+        val realPc = SavedFriend(
+            veloxId = "VLX-PC01-AAAA",
+            name = "Gaming PC",
+            certSha256 = certB,
+            friendSecret = "pc_secret",
+            access = "unattended",
+            os = "windows",
+            port = 47984,
+            lanIp = "192.168.1.10",
+            userTag = "Cosmin#12345",
+            isFavorite = false,
+        )
+
+        val picked = VeloxQuickWidgetProvider.selectFavoritePc(
+            friends = listOf(leftoverSelf, guestInvite, realPc),
+            lastHost = "192.168.1.50",
+            lastCertSha256 = certA,
+            selfCertSha256 = certA,
+            selfVeloxId = selfVeloxId,
+            selfUserTag = selfTag,
+        )
+        assertNotNull(picked)
+        assertEquals("VLX-PC01-AAAA", picked!!.veloxId)
+
+        val noneLeft = VeloxQuickWidgetProvider.selectFavoritePc(
+            friends = listOf(leftoverSelf, guestInvite),
+            lastHost = "192.168.1.50",
+            lastCertSha256 = certA,
+            selfCertSha256 = certA,
+            selfVeloxId = selfVeloxId,
+            selfUserTag = selfTag,
+        )
+        assertNull(noneLeft)
     }
 }

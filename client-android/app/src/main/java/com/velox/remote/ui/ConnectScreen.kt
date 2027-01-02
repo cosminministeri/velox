@@ -766,6 +766,16 @@ fun ConnectScreen(
         }
     }
 
+    // Local NIC IPv4s probed at startup and refreshed on peer scans (also used by anti-self-device filters & Share UI)
+    var localIps by remember(initialLocalIps) { mutableStateOf(initialLocalIps.orEmpty()) }
+    var ipProbed by remember(initialLocalIps) { mutableStateOf(initialLocalIps != null) }
+    LaunchedEffect(Unit) {
+        if (!ipProbed) {
+            localIps = withContext(Dispatchers.IO) { onDiscoverLocalIps() }
+            ipProbed = true
+        }
+    }
+
     fun refreshPeers(
         extraSeeds: Set<String> = emptySet(),
         cachedOverride: List<DiscoveredPeer>? = null,
@@ -795,14 +805,33 @@ fun ConnectScreen(
         }
         peerScanJob = scope.launch {
             try {
-                val discovered = withContext(Dispatchers.IO) {
+                val (discovered, freshLocalIps) = withContext(Dispatchers.IO) {
                     val selfIps = onDiscoverLocalIps().toSet()
-                    TailscalePeerDiscovery.discoverPeers(
+                    val selfCert = VeloxPrefs.getPhoneHostCertSha256(context)
+                        ?: VeloxPrefs.getOrCreateDeviceIdentitySha256(context)
+                    val selfVeloxId = selfCert?.takeIf { it.length == 64 }?.let { cert ->
+                        try {
+                            deriveVeloxId(cert).trim().uppercase(Locale.US)
+                        } catch (_: LinkageError) {
+                            null
+                        } catch (_: RuntimeException) {
+                            null
+                        }
+                    }
+                    val selfUserTag = VeloxPrefs.getSavedUserTag(context)
+                    val peersResult = TailscalePeerDiscovery.discoverPeers(
                         selfIps = selfIps,
                         seedIps = seeds,
                         cachedPeers = baselineCached,
                         tailscaleApiKey = apiKeyOverride,
+                        selfVeloxId = selfVeloxId,
+                        selfUserTag = selfUserTag,
                     )
+                    peersResult to selfIps.toList()
+                }
+                if (freshLocalIps.isNotEmpty()) {
+                    localIps = freshLocalIps
+                    ipProbed = true
                 }
                 if (peerScanSeq == scanToken) {
                     peers = discovered
@@ -977,6 +1006,17 @@ fun ConnectScreen(
     }
 
     val effectivePhoneCert = phoneHostState.certSha256.trim().takeIf { it.length == 64 } ?: phoneCertSha256
+    val localVeloxIdUpper = remember(effectivePhoneCert) {
+        effectivePhoneCert?.trim()?.takeIf { it.length == 64 }?.let { cert ->
+            try {
+                deriveVeloxId(cert).trim().uppercase(Locale.US)
+            } catch (_: LinkageError) {
+                null
+            } catch (_: RuntimeException) {
+                null
+            }
+        }
+    }
 
     LaunchedEffect(effectivePhoneCert, diagState) {
         if (diagState !is DiagnosticsState.Ready) return@LaunchedEffect
@@ -1513,6 +1553,45 @@ fun ConnectScreen(
     ) {
         if (diagState !is DiagnosticsState.Ready || isConnecting) return
         if (activeFriend == null && manualEndpoint == null && extraDirectCandidates.isEmpty()) return
+
+        val selfCertForConnect = effectivePhoneCert
+        val selfVidForConnect = selfCertForConnect?.trim()?.takeIf { it.length == 64 }?.let { cert ->
+            try {
+                deriveVeloxId(cert).trim().uppercase(Locale.US)
+            } catch (_: LinkageError) {
+                null
+            } catch (_: RuntimeException) {
+                null
+            }
+        }
+        val selfIpsForConnect = localIps.toSet()
+        val candidateIpsForConnect = buildList {
+            manualEndpoint?.first?.let(::add)
+            preferredHost?.let(::add)
+            extraDirectCandidates.forEach { add(it.first) }
+            if (activeFriend != null) {
+                activeFriend.lanIp?.let(::add)
+                activeFriend.tailscaleIp?.let(::add)
+            }
+            if (extraLivePeer != null) {
+                add(extraLivePeer.ip)
+                extraLivePeer.lanIp?.let(::add)
+            }
+        }
+        if (VeloxPrefs.isSelfDeviceIdentity(
+                veloxId = activeFriend?.veloxId ?: extraLivePeer?.veloxId,
+                certSha256 = targetCertPin ?: activeFriend?.certSha256,
+                userTag = activeFriend?.userTag ?: extraLivePeer?.userTag,
+                candidateIps = candidateIpsForConnect,
+                selfVeloxId = selfVidForConnect,
+                selfCertSha256 = selfCertForConnect,
+                selfUserTag = localUserTag,
+                selfIps = selfIpsForConnect,
+            )
+        ) {
+            connectError = tr("Non puoi collegarti a questo stesso dispositivo.")
+            return
+        }
 
         isConnecting = true
         connectingDeviceKey = deviceKey
@@ -2210,6 +2289,7 @@ fun ConnectScreen(
         fallbackTailscaleIp: String?,
         fallbackUserTag: String?,
         fallbackMacAddress: String? = null,
+        targetVeloxId: String? = null,
         initialRemoteMode: FfiAetherRemoteInputMode = FfiAetherRemoteInputMode.FULL_STREAM,
         companionBackgroundMode: Boolean = false,
     ) {
@@ -2237,6 +2317,7 @@ fun ConnectScreen(
                 val appCtx = context.applicationContext ?: context
                 val senderCert = withContext(Dispatchers.IO) {
                     effectivePhoneCert?.trim()?.takeIf { it.length == 64 }
+                        ?: VeloxPrefs.getPhoneHostCertSha256(appCtx)
                         ?: VeloxPrefs.getOrCreateDeviceIdentitySha256(appCtx)
                 }
                 if (senderCert == null) {
@@ -2250,6 +2331,37 @@ fun ConnectScreen(
                 }.also { localUserTag = it }
 
                 val senderVeloxId = withContext(Dispatchers.Default) { deriveVeloxId(senderCert) }
+                val localIps = withContext(Dispatchers.IO) { onDiscoverLocalIps() }
+                val resolvedTargetVeloxId = targetVeloxId?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: expectedCertSha256?.trim()?.takeIf { it.length == 64 }?.let { cert ->
+                        try {
+                            deriveVeloxId(cert).trim().uppercase(Locale.US)
+                        } catch (_: LinkageError) {
+                            null
+                        } catch (_: RuntimeException) {
+                            null
+                        }
+                    }
+                val candidateIps = buildList {
+                    distinctEndpoints.forEach { add(it.first) }
+                    fallbackLanIp?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+                    fallbackTailscaleIp?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+                }
+                if (VeloxPrefs.isSelfDeviceIdentity(
+                        veloxId = resolvedTargetVeloxId,
+                        certSha256 = expectedCertSha256,
+                        userTag = fallbackUserTag,
+                        candidateIps = candidateIps,
+                        selfVeloxId = senderVeloxId,
+                        selfCertSha256 = senderCert,
+                        selfUserTag = senderTag,
+                        selfIps = localIps.toSet(),
+                    )
+                ) {
+                    connectError = tr("Non puoi collegarti a questo stesso dispositivo.")
+                    return@launch
+                }
+
                 val secCode = withContext(Dispatchers.Default) {
                     try {
                         deriveSecurityCodeFfi(senderCert)
@@ -2259,7 +2371,6 @@ fun ConnectScreen(
                         ""
                     }
                 }
-                val localIps = withContext(Dispatchers.IO) { onDiscoverLocalIps() }
                 val senderTsIp = localIps.firstOrNull { isTailscaleCgnatIp(it) }
                 val senderLanIp = localIps.firstOrNull { isPrivateLanIp(it) }
                 val proposedSecret = withContext(Dispatchers.IO) { generateFriendSecretFfi() }
@@ -2495,6 +2606,29 @@ fun ConnectScreen(
                 val resolved = CloudSignalingClient.lookupConnectCode(cloudUrlSnapshot, normalized)
                 if (resolved == null) {
                     connectError = trf("Codice %s non trovato o scaduto. Controlla il codice sull'altro dispositivo.", normalized)
+                    return@launch
+                }
+                val selfIdentity = resolveSelfDeviceIdentity(
+                    appContext = appContext,
+                    knownCertSha256 = effectivePhoneCert,
+                    knownVeloxId = localVeloxIdUpper,
+                    knownUserTag = localUserTag,
+                    onDiscoverLocalIps = onDiscoverLocalIps,
+                )
+                if (VeloxPrefs.isSelfDeviceIdentity(
+                        veloxId = resolved.veloxId,
+                        certSha256 = resolved.certSha256,
+                        userTag = null,
+                        candidateIps = listOfNotNull(resolved.lanIp, resolved.tailscaleIp).map { raw ->
+                            parseEndpointHostPort(raw, resolved.port)?.first ?: raw
+                        },
+                        selfVeloxId = selfIdentity.veloxId,
+                        selfCertSha256 = selfIdentity.certSha256,
+                        selfUserTag = selfIdentity.userTag,
+                        selfIps = selfIdentity.localIps,
+                    )
+                ) {
+                    connectError = tr("Non puoi collegarti a questo stesso dispositivo.")
                     return@launch
                 }
                 resolvedCompanionVeloxId = resolved.veloxId.trim()
@@ -3337,6 +3471,7 @@ fun ConnectScreen(
             fallbackTailscaleIp = tsIp,
             fallbackUserTag = peer.userTag,
             fallbackMacAddress = peer.macAddress,
+            targetVeloxId = peer.veloxId,
             initialRemoteMode = initialRemoteMode,
             companionBackgroundMode = companionBackgroundMode,
         )
@@ -3386,6 +3521,30 @@ fun ConnectScreen(
                     val port = target.port.toInt().takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT
                     val lan = target.lanIp?.trim()?.takeIf { it.isNotEmpty() }
                     val ts = target.tailscaleIp?.trim()?.takeIf { it.isNotEmpty() }
+                    val cleanTargetId = target.veloxId.trim().takeIf { it.isNotEmpty() }
+                    val cleanCert = target.certSha256.trim().takeIf { it.length == 64 }
+                    val selfIdentity = resolveSelfDeviceIdentity(
+                        appContext = context.applicationContext ?: context,
+                        knownCertSha256 = effectivePhoneCert,
+                        knownVeloxId = localVeloxIdUpper,
+                        knownUserTag = localUserTag,
+                        knownLocalIps = localIps.toSet(),
+                        onDiscoverLocalIps = onDiscoverLocalIps,
+                    )
+                    if (VeloxPrefs.isSelfDeviceIdentity(
+                            veloxId = cleanTargetId,
+                            certSha256 = cleanCert,
+                            userTag = target.userTag,
+                            candidateIps = listOfNotNull(lan, ts),
+                            selfVeloxId = selfIdentity.veloxId,
+                            selfCertSha256 = selfIdentity.certSha256,
+                            selfUserTag = selfIdentity.userTag,
+                            selfIps = selfIdentity.localIps,
+                        )
+                    ) {
+                        connectError = tr("Non puoi collegarti a questo stesso dispositivo.")
+                        return@launch
+                    }
 
                     val orderedEndpoints = if (phoneHasLan || !phoneHasTs) {
                         listOfNotNull(lan?.let { it to port }, ts?.let { it to port })
@@ -3398,8 +3557,6 @@ fun ConnectScreen(
                         return@launch
                     }
 
-                    val cleanTargetId = target.veloxId.trim().takeIf { it.isNotEmpty() }
-                    val cleanCert = target.certSha256.trim().takeIf { it.length == 64 }
                     val cleanMac = VeloxPrefs.normalizeMacAddress(target.macAddress)
                     val existingSaved = cleanTargetId?.let { vid ->
                         friends.firstOrNull { it.veloxId.equals(vid, ignoreCase = true) }
@@ -3456,6 +3613,7 @@ fun ConnectScreen(
                                     fallbackTailscaleIp = ts,
                                     fallbackUserTag = target.userTag ?: merged.userTag,
                                     fallbackMacAddress = cleanMac ?: merged.macAddress,
+                                    targetVeloxId = merged.veloxId,
                                     companionBackgroundMode = isCompanionQr,
                                 )
                             },
@@ -3471,6 +3629,7 @@ fun ConnectScreen(
                         fallbackTailscaleIp = ts,
                         fallbackUserTag = target.userTag,
                         fallbackMacAddress = cleanMac,
+                        targetVeloxId = cleanTargetId,
                         companionBackgroundMode = isCompanionQr,
                     )
                 }
@@ -3480,6 +3639,27 @@ fun ConnectScreen(
                 scope.launch {
                     when (val res = withContext(Dispatchers.Default) { decodeFriendCodeSafe(trimmed) }) {
                         is FriendCodeDecodeResult.Success -> {
+                            val selfIdentity = resolveSelfDeviceIdentity(
+                                appContext = context.applicationContext ?: context,
+                                knownCertSha256 = effectivePhoneCert,
+                                knownVeloxId = localVeloxIdUpper,
+                                knownUserTag = localUserTag,
+                                onDiscoverLocalIps = onDiscoverLocalIps,
+                            )
+                            if (VeloxPrefs.isSelfDeviceIdentity(
+                                    veloxId = res.friend.veloxId,
+                                    certSha256 = res.friend.certSha256,
+                                    userTag = res.friend.userTag,
+                                    candidateIps = listOfNotNull(res.friend.lanIp, res.friend.tailscaleIp),
+                                    selfVeloxId = selfIdentity.veloxId,
+                                    selfCertSha256 = selfIdentity.certSha256,
+                                    selfUserTag = selfIdentity.userTag,
+                                    selfIps = selfIdentity.localIps,
+                                )
+                            ) {
+                                connectError = tr("Non puoi collegarti a questo stesso dispositivo.")
+                                return@launch
+                            }
                             val updated = withContext(Dispatchers.IO) {
                                 VeloxPrefs.saveFriend(context, res.friend)
                             }
@@ -3529,6 +3709,31 @@ fun ConnectScreen(
                             ?.uppercase(Locale.US)
                         val cleanTag = ext.userTag?.trim()?.takeIf { it.isNotEmpty() }
                         val cleanMac = VeloxPrefs.normalizeMacAddress(ext.macAddress)
+                        val selfIdentity = resolveSelfDeviceIdentity(
+                            appContext = context.applicationContext ?: context,
+                            knownCertSha256 = effectivePhoneCert,
+                            knownVeloxId = localVeloxIdUpper,
+                            knownUserTag = localUserTag,
+                            onDiscoverLocalIps = onDiscoverLocalIps,
+                        )
+                        val candidatePairIps = listOfNotNull(cleanLan, cleanTs, cleanPub, rawHost)
+                            .mapNotNull { raw ->
+                                parseEndpointHostPort(raw, basePort)?.first ?: raw.takeIf { it.isNotEmpty() }
+                            }
+                        if (VeloxPrefs.isSelfDeviceIdentity(
+                                veloxId = cleanVeloxId,
+                                certSha256 = cleanCert,
+                                userTag = cleanTag,
+                                candidateIps = candidatePairIps,
+                                selfVeloxId = selfIdentity.veloxId,
+                                selfCertSha256 = selfIdentity.certSha256,
+                                selfUserTag = selfIdentity.userTag,
+                                selfIps = selfIdentity.localIps,
+                            )
+                        ) {
+                            connectError = tr("Non puoi collegarti a questo stesso dispositivo.")
+                            return@launch
+                        }
                         if (cleanVeloxId != null && cleanMac != null) {
                             val updatedList = withContext(Dispatchers.IO) {
                                 VeloxPrefs.updateSavedFriendMacAddress(context, cleanVeloxId, cleanMac)
@@ -3660,6 +3865,25 @@ fun ConnectScreen(
                                 val info = res.info
                                 val port = info.port.toInt().takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT
                                 val cleanCert = info.certSha256.trim().takeIf { it.isNotEmpty() }
+                                val selfIdentity = resolveSelfDeviceIdentity(
+                                    appContext = context.applicationContext ?: context,
+                                    knownCertSha256 = effectivePhoneCert,
+                                    knownVeloxId = localVeloxIdUpper,
+                                    knownUserTag = localUserTag,
+                                    onDiscoverLocalIps = onDiscoverLocalIps,
+                                )
+                                if (VeloxPrefs.isSelfDeviceIdentity(
+                                        certSha256 = cleanCert,
+                                        candidateIps = listOf(info.host),
+                                        selfVeloxId = selfIdentity.veloxId,
+                                        selfCertSha256 = selfIdentity.certSha256,
+                                        selfUserTag = selfIdentity.userTag,
+                                        selfIps = selfIdentity.localIps,
+                                    )
+                                ) {
+                                    connectError = tr("Non puoi collegarti a questo stesso dispositivo.")
+                                    return@launch
+                                }
                                 hostInput = info.host
                                 portText = port.toString()
                                 certPin = cleanCert
@@ -3871,6 +4095,28 @@ fun ConnectScreen(
                 trimmed.startsWith(FRIEND_URI_PREFIX, ignoreCase = true) -> {
                     when (val res = withContext(Dispatchers.Default) { decodeFriendCodeSafe(trimmed) }) {
                         is FriendCodeDecodeResult.Success -> {
+                            val selfIdentity = resolveSelfDeviceIdentity(
+                                appContext = context.applicationContext ?: context,
+                                knownCertSha256 = effectivePhoneCert,
+                                knownVeloxId = localVeloxIdUpper,
+                                knownUserTag = localUserTag,
+                                onDiscoverLocalIps = onDiscoverLocalIps,
+                            )
+                            if (VeloxPrefs.isSelfDeviceIdentity(
+                                    veloxId = res.friend.veloxId,
+                                    certSha256 = res.friend.certSha256,
+                                    userTag = res.friend.userTag,
+                                    candidateIps = listOfNotNull(res.friend.lanIp, res.friend.tailscaleIp),
+                                    selfVeloxId = selfIdentity.veloxId,
+                                    selfCertSha256 = selfIdentity.certSha256,
+                                    selfUserTag = selfIdentity.userTag,
+                                    selfIps = selfIdentity.localIps,
+                                )
+                            ) {
+                                connectError = tr("Non puoi collegarti a questo stesso dispositivo.")
+                                manualNotice = null
+                                return@launch
+                            }
                             val updated = withContext(Dispatchers.IO) {
                                 VeloxPrefs.saveFriend(context, res.friend)
                             }
@@ -3907,9 +4153,7 @@ fun ConnectScreen(
         }
     }
 
-    // Share Phone state (managed in Condividi / QR sheet and Impostazioni -> Generale)
-    var localIps by remember(initialLocalIps) { mutableStateOf(initialLocalIps.orEmpty()) }
-    var ipProbed by remember(initialLocalIps) { mutableStateOf(initialLocalIps != null) }
+    // Refresh Share Phone local IPs when opening Settings / Share / Host if not yet probed
     LaunchedEffect(showSettings, showShareSheet, hostActive) {
         if ((showSettings || showShareSheet || hostActive) && !ipProbed) {
             localIps = withContext(Dispatchers.IO) { onDiscoverLocalIps() }
@@ -4409,11 +4653,69 @@ fun ConnectScreen(
         }
     }
 
+    val selfIpsSet = remember(localIps) { localIps.toSet() }
+
+    LaunchedEffect(effectivePhoneCert, localVeloxIdUpper, localUserTag, selfIpsSet) {
+        if (initialFriends != null) return@LaunchedEffect
+        if (effectivePhoneCert == null && localVeloxIdUpper == null && localUserTag == null) {
+            return@LaunchedEffect
+        }
+        val pruned = withContext(Dispatchers.IO) {
+            VeloxPrefs.pruneSelfFromSavedDevices(
+                context = context,
+                selfCertSha256 = effectivePhoneCert,
+                selfVeloxId = localVeloxIdUpper,
+                selfUserTag = localUserTag,
+                selfIps = selfIpsSet,
+            )
+        }
+        if (pruned.size != friends.size) {
+            friends = pruned
+        }
+        val filteredLivePeers = peers.filterNot { peer ->
+            VeloxPrefs.isSelfDeviceIdentity(
+                veloxId = peer.veloxId,
+                userTag = peer.userTag,
+                candidateIps = listOfNotNull(peer.ip, peer.lanIp),
+                selfVeloxId = localVeloxIdUpper,
+                selfCertSha256 = effectivePhoneCert,
+                selfUserTag = localUserTag,
+                selfIps = selfIpsSet,
+            )
+        }
+        if (filteredLivePeers.size != peers.size) {
+            peers = filteredLivePeers
+        }
+    }
+
     // Deduplicated & sorted "I miei dispositivi" (Online first — local LAN/TS OR global Cloud Presence!)
-    val savedDevices = remember(friends, peers, cloudPresence, activeLang) {
+    val savedDevices = remember(
+        friends,
+        peers,
+        cloudPresence,
+        activeLang,
+        localVeloxIdUpper,
+        effectivePhoneCert,
+        localUserTag,
+        selfIpsSet,
+    ) {
         val deduped = ArrayList<SavedFriend>(friends.size)
         val seenKeys = HashSet<String>()
         for (friend in friends) {
+            if (VeloxPrefs.isLocalGuestInvite(friend)) continue
+            if (VeloxPrefs.isSelfDeviceIdentity(
+                    veloxId = friend.veloxId,
+                    certSha256 = friend.certSha256,
+                    userTag = friend.userTag,
+                    candidateIps = emptyList(),
+                    selfVeloxId = localVeloxIdUpper,
+                    selfCertSha256 = effectivePhoneCert,
+                    selfUserTag = localUserTag,
+                    selfIps = emptySet(),
+                )
+            ) {
+                continue
+            }
             val idKey = friend.veloxId.lowercase(Locale.US)
             val certKey = friend.certSha256.lowercase(Locale.US)
             if (seenKeys.add("id:$idKey") && seenKeys.add("cert:$certKey")) {
@@ -4460,11 +4762,30 @@ fun ConnectScreen(
 
     // "Trovati in rete": ONLY active Velox devices not already in "I miei dispositivi"
     // (when user actively searches, also searches discovered/cached peers by name/tag)
-    val visibleNetworkPeers = remember(peers, friends, searchQuery) {
+    val visibleNetworkPeers = remember(
+        peers,
+        friends,
+        searchQuery,
+        localVeloxIdUpper,
+        effectivePhoneCert,
+        localUserTag,
+        selfIpsSet,
+    ) {
         val isSearching = searchQuery.isNotBlank()
         val seenKeys = HashSet<String>()
         peers
             .asSequence()
+            .filterNot { peer ->
+                VeloxPrefs.isSelfDeviceIdentity(
+                    veloxId = peer.veloxId,
+                    userTag = peer.userTag,
+                    candidateIps = listOfNotNull(peer.ip, peer.lanIp),
+                    selfVeloxId = localVeloxIdUpper,
+                    selfCertSha256 = effectivePhoneCert,
+                    selfUserTag = localUserTag,
+                    selfIps = selfIpsSet,
+                )
+            }
             .filterNot { peer -> matchesAnySavedFriend(peer, friends) }
             .filter { peer ->
                 if (!isSearching) {
@@ -4491,28 +4812,25 @@ fun ConnectScreen(
             .toList()
     }
 
-    val localVeloxIdUpper = remember(effectivePhoneCert) {
-        effectivePhoneCert?.trim()?.takeIf { it.length == 64 }?.let { cert ->
-            try {
-                deriveVeloxId(cert).trim().uppercase(Locale.US)
-            } catch (_: LinkageError) {
-                null
-            } catch (_: RuntimeException) {
-                null
-            }
-        }
-    }
-
-    val visibleCloudPeers = remember(cloudSearchResults, friends, localUserTag, localVeloxIdUpper) {
+    val visibleCloudPeers = remember(
+        cloudSearchResults,
+        friends,
+        localUserTag,
+        localVeloxIdUpper,
+        effectivePhoneCert,
+    ) {
         val seenIds = HashSet<String>()
         cloudSearchResults
             .asSequence()
-            .filter { peer ->
-                val isSelfById = localVeloxIdUpper != null &&
-                    peer.veloxId.equals(localVeloxIdUpper, ignoreCase = true)
-                val isSelfByTag = !localUserTag.isNullOrBlank() &&
-                    peer.userTag.equals(localUserTag, ignoreCase = true)
-                !isSelfById && !isSelfByTag
+            .filterNot { peer ->
+                VeloxPrefs.isSelfDeviceIdentity(
+                    veloxId = peer.veloxId,
+                    certSha256 = peer.certSha256,
+                    userTag = peer.userTag,
+                    selfVeloxId = localVeloxIdUpper,
+                    selfCertSha256 = effectivePhoneCert,
+                    selfUserTag = localUserTag,
+                )
             }
             .filterNot { peer ->
                 friends.any { saved ->
@@ -4525,8 +4843,24 @@ fun ConnectScreen(
             .toList()
     }
 
-    val detectedUniversalInput = remember(searchQuery, activeLang) {
-        detectUniversalConnectInput(searchQuery, strictHomeBarHeuristic = true)
+    val detectedUniversalInput = remember(
+        searchQuery,
+        activeLang,
+        localVeloxIdUpper,
+        effectivePhoneCert,
+        localUserTag,
+        selfIpsSet,
+    ) {
+        detectUniversalConnectInput(searchQuery, strictHomeBarHeuristic = true)?.takeUnless { candidate ->
+            candidate.kind != UniversalInputKind.ACCESS_CODE &&
+                isSelfUniversalUri(
+                    uri = candidate.normalizedValue,
+                    selfVeloxId = localVeloxIdUpper,
+                    selfCertSha256 = effectivePhoneCert,
+                    selfUserTag = localUserTag,
+                    selfIps = selfIpsSet,
+                )
+        }
     }
 
     val quickAddUserTag = remember(
@@ -5668,6 +6002,27 @@ fun ConnectScreen(
                 showAddFriendDialog = false
                 prefilledFriendInput = ""
                 scope.launch {
+                    val selfIdentity = resolveSelfDeviceIdentity(
+                        appContext = context.applicationContext ?: context,
+                        knownCertSha256 = effectivePhoneCert,
+                        knownVeloxId = localVeloxIdUpper,
+                        knownUserTag = localUserTag,
+                        onDiscoverLocalIps = onDiscoverLocalIps,
+                    )
+                    if (VeloxPrefs.isSelfDeviceIdentity(
+                            veloxId = friend.veloxId,
+                            certSha256 = friend.certSha256,
+                            userTag = friend.userTag,
+                            candidateIps = listOfNotNull(friend.lanIp, friend.tailscaleIp),
+                            selfVeloxId = selfIdentity.veloxId,
+                            selfCertSha256 = selfIdentity.certSha256,
+                            selfUserTag = selfIdentity.userTag,
+                            selfIps = selfIdentity.localIps,
+                        )
+                    ) {
+                        connectError = tr("Non puoi collegarti a questo stesso dispositivo.")
+                        return@launch
+                    }
                     val updated = withContext(Dispatchers.IO) {
                         val saved = VeloxPrefs.saveFriend(context, friend)
                         if (inboundGrant != null) {
@@ -10829,7 +11184,7 @@ private fun AddFriendDialog(
     }
 
     val activeLang = I18n.language
-    LaunchedEffect(rawCode, activeLang) {
+    LaunchedEffect(rawCode, activeLang, effectiveCertSha256, localUserTag) {
         val trimmed = rawCode.trim()
         requestError = null
         if (trimmed.isEmpty()) {
@@ -10857,8 +11212,29 @@ private fun AddFriendDialog(
         try {
             when (val res = withContext(Dispatchers.Default) { decodeFriendCodeSafe(trimmed) }) {
                 is FriendCodeDecodeResult.Success -> {
-                    decodedFriend = res.friend
-                    decodeError = null
+                    val selfIdentity = resolveSelfDeviceIdentity(
+                        appContext = context.applicationContext ?: context,
+                        knownCertSha256 = effectiveCertSha256,
+                        knownUserTag = localUserTag,
+                        onDiscoverLocalIps = onDiscoverLocalIps,
+                    )
+                    if (VeloxPrefs.isSelfDeviceIdentity(
+                            veloxId = res.friend.veloxId,
+                            certSha256 = res.friend.certSha256,
+                            userTag = res.friend.userTag,
+                            candidateIps = listOfNotNull(res.friend.lanIp, res.friend.tailscaleIp),
+                            selfVeloxId = selfIdentity.veloxId,
+                            selfCertSha256 = selfIdentity.certSha256,
+                            selfUserTag = selfIdentity.userTag,
+                            selfIps = selfIdentity.localIps,
+                        )
+                    ) {
+                        decodedFriend = null
+                        decodeError = tr("Non puoi collegarti a questo stesso dispositivo.")
+                    } else {
+                        decodedFriend = res.friend
+                        decodeError = null
+                    }
                 }
 
                 is FriendCodeDecodeResult.Error -> {
@@ -12180,6 +12556,27 @@ private suspend fun reconnectAccessCodeSession(
                     ),
                 ),
             )
+        val selfIdentity = resolveSelfDeviceIdentity(
+            appContext = appContext,
+            onDiscoverLocalIps = onDiscoverLocalIps,
+        )
+        if (VeloxPrefs.isSelfDeviceIdentity(
+                veloxId = resolved.veloxId,
+                certSha256 = resolved.certSha256,
+                userTag = null,
+                candidateIps = listOfNotNull(resolved.lanIp, resolved.tailscaleIp).map { raw ->
+                    parseEndpointHostPort(raw, resolved.port)?.first ?: raw
+                },
+                selfVeloxId = selfIdentity.veloxId,
+                selfCertSha256 = selfIdentity.certSha256,
+                selfUserTag = selfIdentity.userTag,
+                selfIps = selfIdentity.localIps,
+            )
+        ) {
+            return@withContext Result.failure(
+                TerminalReconnectException(tr("Non puoi collegarti a questo stesso dispositivo.")),
+            )
+        }
         val pinnedCert = spec.expectedCertSha256?.trim()?.takeIf { it.isNotEmpty() }
         if (pinnedCert != null && !resolved.certSha256.trim().equals(pinnedCert, ignoreCase = true)) {
             return@withContext Result.failure(
@@ -12451,6 +12848,140 @@ private fun parseAccessCodeSafe(raw: String): String? {
         }
     } catch (_: RuntimeException) {
         null
+    }
+}
+
+private data class ResolvedSelfDeviceIdentity(
+    val certSha256: String?,
+    val veloxId: String?,
+    val userTag: String?,
+    val localIps: Set<String>,
+)
+
+private suspend fun resolveSelfDeviceIdentity(
+    appContext: android.content.Context,
+    knownCertSha256: String? = null,
+    knownVeloxId: String? = null,
+    knownUserTag: String? = null,
+    knownLocalIps: Set<String>? = null,
+    onDiscoverLocalIps: () -> List<String>,
+): ResolvedSelfDeviceIdentity = withContext(Dispatchers.IO) {
+    val cert = knownCertSha256?.trim()?.takeIf { it.length == 64 }
+        ?: VeloxPrefs.getPhoneHostCertSha256(appContext)
+        ?: VeloxPrefs.getOrCreateDeviceIdentitySha256(appContext)
+    val veloxId = knownVeloxId?.trim()?.takeIf { it.isNotEmpty() }?.uppercase(Locale.US)
+        ?: cert?.let { c ->
+            try {
+                deriveVeloxId(c).trim().uppercase(Locale.US)
+            } catch (_: LinkageError) {
+                null
+            } catch (_: RuntimeException) {
+                null
+            }
+        }
+    val userTag = knownUserTag?.trim()?.takeIf { it.isNotEmpty() }
+        ?: VeloxPrefs.getSavedUserTag(appContext)
+    val ips = knownLocalIps ?: onDiscoverLocalIps().toSet()
+    ResolvedSelfDeviceIdentity(
+        certSha256 = cert,
+        veloxId = veloxId,
+        userTag = userTag,
+        localIps = ips,
+    )
+}
+
+private fun isSelfUniversalUri(
+    uri: String,
+    selfVeloxId: String?,
+    selfCertSha256: String?,
+    selfUserTag: String?,
+    selfIps: Set<String>,
+): Boolean {
+    val trimmed = uri.trim()
+    if (trimmed.isEmpty()) return false
+    return when {
+        trimmed.startsWith(QR_URI_PREFIX, ignoreCase = true) -> {
+            val target = try {
+                parseVeloxQrUriFfi(trimmed)
+            } catch (_: FfiException) {
+                null
+            } catch (_: LinkageError) {
+                null
+            } catch (_: RuntimeException) {
+                null
+            } ?: return false
+            VeloxPrefs.isSelfDeviceIdentity(
+                veloxId = target.veloxId,
+                certSha256 = target.certSha256,
+                userTag = target.userTag,
+                candidateIps = listOfNotNull(target.lanIp, target.tailscaleIp),
+                selfVeloxId = selfVeloxId,
+                selfCertSha256 = selfCertSha256,
+                selfUserTag = selfUserTag,
+                selfIps = selfIps,
+            )
+        }
+
+        trimmed.startsWith(PAIR_URI_PREFIX, ignoreCase = true) -> {
+            val ext = try {
+                parseExtendedPairingUriFfi(trimmed)
+            } catch (_: FfiException) {
+                null
+            } catch (_: LinkageError) {
+                null
+            } catch (_: RuntimeException) {
+                null
+            }
+            if (ext != null) {
+                val basePort = ext.port.toInt().takeIf { it in 1..65_535 } ?: DEFAULT_PORT_INT
+                val ips = listOfNotNull(ext.lanIp, ext.tailscaleIp, ext.publicEndpoint, ext.host)
+                    .mapNotNull { raw ->
+                        parseEndpointHostPort(raw, basePort)?.first ?: raw.trim().takeIf { it.isNotEmpty() }
+                    }
+                VeloxPrefs.isSelfDeviceIdentity(
+                    veloxId = ext.veloxId,
+                    certSha256 = ext.certSha256,
+                    userTag = ext.userTag,
+                    candidateIps = ips,
+                    selfVeloxId = selfVeloxId,
+                    selfCertSha256 = selfCertSha256,
+                    selfUserTag = selfUserTag,
+                    selfIps = selfIps,
+                )
+            } else {
+                when (val basic = VeloxBridge.parsePairingUriSafe(trimmed)) {
+                    is PairingParseResult.Success -> VeloxPrefs.isSelfDeviceIdentity(
+                        certSha256 = basic.info.certSha256,
+                        candidateIps = listOf(basic.info.host),
+                        selfVeloxId = selfVeloxId,
+                        selfCertSha256 = selfCertSha256,
+                        selfUserTag = selfUserTag,
+                        selfIps = selfIps,
+                    )
+
+                    is PairingParseResult.Error -> false
+                }
+            }
+        }
+
+        trimmed.startsWith(FRIEND_URI_PREFIX, ignoreCase = true) -> {
+            when (val res = decodeFriendCodeSafe(trimmed)) {
+                is FriendCodeDecodeResult.Success -> VeloxPrefs.isSelfDeviceIdentity(
+                    veloxId = res.friend.veloxId,
+                    certSha256 = res.friend.certSha256,
+                    userTag = res.friend.userTag,
+                    candidateIps = listOfNotNull(res.friend.lanIp, res.friend.tailscaleIp),
+                    selfVeloxId = selfVeloxId,
+                    selfCertSha256 = selfCertSha256,
+                    selfUserTag = selfUserTag,
+                    selfIps = selfIps,
+                )
+
+                is FriendCodeDecodeResult.Error -> false
+            }
+        }
+
+        else -> false
     }
 }
 

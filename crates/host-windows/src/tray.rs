@@ -388,9 +388,9 @@ mod platform {
     use velox_core::cloud_signaling::{
         derive_mutual_security_code, encrypt_wol_relay_payload, hash_connect_code,
         normalize_access_code, parse_home_search_connect_input, parse_universal_connect_input,
-        validate_inbox_pubkey_b64, CloudFriendRequestPayload, CloudFriendResponsePayload,
-        CloudWolRelayPayload, PendingCloudFriendRequest, UniversalConnectTarget,
-        DEFAULT_CLOUD_SIGNALING_URL,
+        validate_inbox_pubkey_b64, CloudConnectCodePayload, CloudFriendRequestPayload,
+        CloudFriendResponsePayload, CloudWolRelayPayload, PendingCloudFriendRequest,
+        UniversalConnectTarget, DEFAULT_CLOUD_SIGNALING_URL,
     };
     use velox_core::friends::{
         decode_friend_code, derive_security_check_code, encode_friend_code, format_user_tag,
@@ -569,8 +569,8 @@ mod platform {
 
     const DASHBOARD_CLASS_NAME: &str = "VeloxHostDashboardClass";
     const MODAL_CLASS_NAME: &str = "VeloxModalDialogClass";
-    const APP_VERSION_TAG: &str = "v0.26.0";
-    const WINDOW_TITLE: &str = "Velox v0.26.0";
+    const APP_VERSION_TAG: &str = "v0.26.1";
+    const WINDOW_TITLE: &str = "Velox v0.26.1";
     const VIRTUAL_DISPLAY_DRIVER_RELEASE_URL: &str =
         "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest";
     const CLIENT_FALLBACK_SETTINGS_FILENAME: &str = "client_settings.json";
@@ -911,12 +911,409 @@ mod platform {
         }
     }
 
+    #[derive(Clone, Copy, Default)]
+    struct SelfDeviceFilter<'a> {
+        velox_id: Option<&'a str>,
+        cert_sha256: Option<&'a str>,
+        user_tag: Option<&'a str>,
+        local_ips: &'a [String],
+    }
+
+    #[derive(Clone, Default)]
+    struct OwnedSelfDeviceFilter {
+        velox_id: Option<String>,
+        cert_sha256: Option<String>,
+        user_tag: Option<String>,
+        local_ips: Vec<String>,
+    }
+
+    impl OwnedSelfDeviceFilter {
+        fn as_filter(&self) -> SelfDeviceFilter<'_> {
+            SelfDeviceFilter {
+                velox_id: self.velox_id.as_deref(),
+                cert_sha256: self.cert_sha256.as_deref(),
+                user_tag: self.user_tag.as_deref(),
+                local_ips: &self.local_ips,
+            }
+        }
+    }
+
+    fn collect_self_local_ips(
+        cached_lan_ips: &[String],
+        live_lan_ip: &str,
+        live_tailscale_ip: Option<&str>,
+    ) -> Vec<String> {
+        let mut ips = Vec::with_capacity(cached_lan_ips.len() + 2);
+        for ip in cached_lan_ips {
+            let trimmed = ip.trim();
+            if !trimmed.is_empty() && !ips.iter().any(|e: &String| e.eq_ignore_ascii_case(trimmed))
+            {
+                ips.push(trimmed.to_owned());
+            }
+        }
+        let lan = live_lan_ip.trim();
+        if !lan.is_empty() && !ips.iter().any(|e| e.eq_ignore_ascii_case(lan)) {
+            ips.push(lan.to_owned());
+        }
+        if let Some(ts) = live_tailscale_ip.map(str::trim).filter(|s| !s.is_empty()) {
+            if !ips.iter().any(|e| e.eq_ignore_ascii_case(ts)) {
+                ips.push(ts.to_owned());
+            }
+        }
+        ips
+    }
+
+    fn owned_self_filter_from_state(st: &DashboardState) -> OwnedSelfDeviceFilter {
+        let own_tag = st
+            .live
+            .user_tag
+            .clone()
+            .or_else(|| st.settings.current_user_tag());
+        let local_ips = collect_self_local_ips(
+            &st.local_lan_ips,
+            &st.live.lan_ip,
+            st.live.tailscale_ip.as_deref(),
+        );
+        OwnedSelfDeviceFilter {
+            velox_id: (!st.live.velox_id.trim().is_empty()).then(|| st.live.velox_id.clone()),
+            cert_sha256: (!st.live.cert_sha256.trim().is_empty())
+                .then(|| st.live.cert_sha256.clone()),
+            user_tag: own_tag,
+            local_ips,
+        }
+    }
+
+    fn friend_ips_for_self_check<'a>(
+        entry: &'a FriendEntry,
+        self_filter: SelfDeviceFilter<'_>,
+    ) -> Vec<&'a str> {
+        let has_self_crypto = self_filter
+            .velox_id
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            || self_filter
+                .cert_sha256
+                .map(str::trim)
+                .is_some_and(|s| s.len() == 64);
+        let entry_has_crypto =
+            !entry.velox_id.trim().is_empty() || entry.cert_sha256.trim().len() == 64;
+        [entry.lan_ip.as_deref(), entry.tailscale_ip.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|ip| {
+                has_self_crypto
+                    || !entry_has_crypto
+                    || is_loopback_host_str(&extract_host_part_for_self_check(ip))
+            })
+            .collect()
+    }
+
+    fn is_self_friend_entry(entry: &FriendEntry, self_filter: SelfDeviceFilter<'_>) -> bool {
+        if is_local_invite_entry(entry) {
+            return false;
+        }
+        let entry_ips = friend_ips_for_self_check(entry, self_filter);
+        is_self_device_identity(
+            Some(&entry.velox_id),
+            Some(&entry.cert_sha256),
+            entry.user_tag.as_deref(),
+            &entry_ips,
+            self_filter,
+        )
+    }
+
+    fn is_self_extended_pair(ext: &ExtendedPairingUri, self_filter: SelfDeviceFilter<'_>) -> bool {
+        let pair_ips: Vec<&str> = [
+            Some(ext.base.host.as_str()),
+            ext.lan_ip.as_deref(),
+            ext.tailscale_ip.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        is_self_device_identity(
+            ext.velox_id.as_deref(),
+            Some(&ext.base.cert_sha256),
+            ext.user_tag.as_deref(),
+            &pair_ips,
+            self_filter,
+        )
+    }
+
+    fn is_self_connect_code_payload(
+        payload: &CloudConnectCodePayload,
+        self_filter: SelfDeviceFilter<'_>,
+    ) -> bool {
+        let cand_ips: Vec<&str> = [payload.lan_ip.as_deref(), payload.tailscale_ip.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        is_self_device_identity(
+            Some(&payload.velox_id),
+            Some(&payload.cert_sha256),
+            payload.user_tag.as_deref(),
+            &cand_ips,
+            self_filter,
+        )
+    }
+
+    /// Removes any non-invite (`!is_local_invite_entry`) entry from `store` whose cryptographic
+    /// or account identity (`velox_id`, `cert_sha256`, or `user_tag`) matches this local PC.
+    /// Never matches on LAN IP alone, and preserves `INV-...` inbound guest invites untouched.
+    fn prune_self_entries_from_store(
+        store: &mut FriendsStore,
+        self_filter: SelfDeviceFilter<'_>,
+    ) -> usize {
+        let has_identity = self_filter
+            .velox_id
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            || self_filter
+                .cert_sha256
+                .map(str::trim)
+                .is_some_and(|s| s.len() == 64)
+            || self_filter
+                .user_tag
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+        if !has_identity {
+            return 0;
+        }
+        let before = store.entries.len();
+        store.entries.retain(|entry| {
+            if is_local_invite_entry(entry) {
+                return true;
+            }
+            !is_self_device_identity(
+                Some(&entry.velox_id),
+                Some(&entry.cert_sha256),
+                entry.user_tag.as_deref(),
+                &[],
+                self_filter,
+            )
+        });
+        before.saturating_sub(store.entries.len())
+    }
+
+    fn self_prune_identity_key(
+        live: &LiveDisplayInfo,
+        settings: &VeloxSettings,
+    ) -> Option<(String, String, Option<String>)> {
+        let vid = live.velox_id.trim().to_ascii_uppercase();
+        let cert = live.cert_sha256.trim().to_ascii_lowercase();
+        let cert_valid = if cert.len() == 64 { cert } else { String::new() };
+        let tag = live
+            .user_tag
+            .clone()
+            .or_else(|| settings.current_user_tag())
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty());
+        if vid.is_empty() && cert_valid.is_empty() && tag.is_none() {
+            return None;
+        }
+        Some((vid, cert_valid, tag))
+    }
+
+    fn prune_self_friends_and_save(
+        friends_store: &std::sync::RwLock<FriendsStore>,
+        friends_path: &Path,
+        self_filter: SelfDeviceFilter<'_>,
+    ) -> usize {
+        let needs_prune = friends_store
+            .read()
+            .map(|store| {
+                let mut probe = store.clone();
+                prune_self_entries_from_store(&mut probe, self_filter) > 0
+            })
+            .unwrap_or(false);
+        if !needs_prune {
+            return 0;
+        }
+        with_locked_friends_store(friends_store, |store| {
+            let mut staged = if friends_path.is_file() {
+                FriendsStore::load(friends_path)
+            } else {
+                store.clone()
+            };
+            let removed_disk = prune_self_entries_from_store(&mut staged, self_filter);
+            if removed_disk > 0 {
+                if let Err(err) = staged.save(friends_path) {
+                    tracing::warn!(error = %err, "failed to persist self-pruned friends.json");
+                    let removed_mem = prune_self_entries_from_store(store, self_filter);
+                    return Ok(removed_mem.max(removed_disk));
+                }
+                apply_shared_secret_acl_if_needed(friends_path);
+                *store = staged;
+                Ok(removed_disk)
+            } else {
+                let removed_mem = prune_self_entries_from_store(store, self_filter);
+                Ok(removed_mem)
+            }
+        })
+        .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    impl<'a> SelfDeviceFilter<'a> {
+        const fn empty() -> Self {
+            Self {
+                velox_id: None,
+                cert_sha256: None,
+                user_tag: None,
+                local_ips: &[],
+            }
+        }
+    }
+
+    fn is_loopback_host_str(raw: &str) -> bool {
+        let host = raw.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+        host == "localhost"
+            || host == "::1"
+            || host == "0:0:0:0:0:0:0:1"
+            || host == "0.0.0.0"
+            || host.starts_with("127.")
+            || host.starts_with("::ffff:127.")
+    }
+
+    fn extract_host_part_for_self_check(raw: &str) -> String {
+        let t = raw.trim();
+        if t.starts_with('[') {
+            if let Some(end) = t.find(']') {
+                return t[1..end].trim().to_ascii_lowercase();
+            }
+        }
+        if t.matches(':').count() == 1 {
+            if let Some((h, port)) = t.rsplit_once(':') {
+                if port.chars().all(|c| c.is_ascii_digit()) {
+                    return h.trim().to_ascii_lowercase();
+                }
+            }
+        }
+        t.to_ascii_lowercase()
+    }
+
+    /// Returns `true` when the target represents this local PC itself.
+    ///
+    /// Cryptographic-identity safety: when both self and target carry non-empty `velox_id` or
+    /// `cert_sha256` and they explicitly differ, a stale RFC 1918 LAN IP collision (DHCP lease
+    /// reuse) does NOT misclassify a distinct remote device as self. Loopback is always blocked.
+    fn is_self_device_identity(
+        velox_id: Option<&str>,
+        cert_sha256: Option<&str>,
+        user_tag: Option<&str>,
+        candidate_ips: &[&str],
+        filter: SelfDeviceFilter<'_>,
+    ) -> bool {
+        let clean_self_vid = filter.velox_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_vid = velox_id.map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(sv), Some(tv)) = (clean_self_vid, clean_vid) {
+            if sv.eq_ignore_ascii_case(tv) {
+                return true;
+            }
+        }
+        let clean_self_cert = filter.cert_sha256.map(str::trim).filter(|s| s.len() == 64);
+        let clean_cert = cert_sha256.map(str::trim).filter(|s| s.len() == 64);
+        if let (Some(sc), Some(tc)) = (clean_self_cert, clean_cert) {
+            if sc.eq_ignore_ascii_case(tc) {
+                return true;
+            }
+        }
+        let clean_self_tag = filter.user_tag.map(str::trim).filter(|s| !s.is_empty());
+        let clean_tag = user_tag.map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(st), Some(tt)) = (clean_self_tag, clean_tag) {
+            if st.eq_ignore_ascii_case(tt) {
+                return true;
+            }
+        }
+
+        let has_distinct_remote_crypto_id = match (clean_self_vid, clean_vid) {
+            (Some(sv), Some(tv)) if !sv.eq_ignore_ascii_case(tv) => true,
+            _ => matches!(
+                (clean_self_cert, clean_cert),
+                (Some(sc), Some(tc)) if !sc.eq_ignore_ascii_case(tc)
+            ),
+        };
+
+        for raw in candidate_ips {
+            let host = extract_host_part_for_self_check(raw);
+            if host.is_empty() {
+                continue;
+            }
+            if is_loopback_host_str(&host) {
+                return true;
+            }
+            if !has_distinct_remote_crypto_id
+                && filter
+                    .local_ips
+                    .iter()
+                    .any(|lip| extract_host_part_for_self_check(lip) == host)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
     fn build_unified_combo_entries(
         friends: &[FriendEntry],
         online_friend_ids: &HashSet<String>,
         discovered_velox: &[DiscoveredNamePeer],
         ts_peers: &[TailscalePeer],
     ) -> Vec<ComboEntry> {
+        build_unified_combo_entries_excluding_self(
+            friends,
+            online_friend_ids,
+            discovered_velox,
+            ts_peers,
+            SelfDeviceFilter::empty(),
+        )
+    }
+
+    fn build_unified_combo_entries_excluding_self(
+        friends: &[FriendEntry],
+        online_friend_ids: &HashSet<String>,
+        discovered_velox: &[DiscoveredNamePeer],
+        ts_peers: &[TailscalePeer],
+        self_filter: SelfDeviceFilter<'_>,
+    ) -> Vec<ComboEntry> {
+        let filtered_ts_input: Vec<TailscalePeer> = ts_peers
+            .iter()
+            .filter(|p| {
+                !is_self_device_identity(None, None, None, &[p.ip.as_str()], self_filter)
+            })
+            .cloned()
+            .collect();
+        let filtered_discovered_input: Vec<DiscoveredNamePeer> = discovered_velox
+            .iter()
+            .filter(|dp| {
+                let mut ips: Vec<&str> = vec![dp.ip.as_str()];
+                if let Some(ref l) = dp.lan_ip {
+                    ips.push(l.as_str());
+                }
+                // Live LAN/mDNS/VLXDISC1 peer: check own identity AND live local NIC IPs directly.
+                let self_by_ip = ips.iter().any(|raw| {
+                    let host = extract_host_part_for_self_check(raw);
+                    is_loopback_host_str(&host)
+                        || self_filter
+                            .local_ips
+                            .iter()
+                            .any(|lip| extract_host_part_for_self_check(lip) == host)
+                });
+                !self_by_ip
+                    && !is_self_device_identity(
+                        dp.velox_id.as_deref(),
+                        None,
+                        dp.user_tag.as_deref(),
+                        &ips,
+                        self_filter,
+                    )
+            })
+            .cloned()
+            .collect();
+        let ts_peers = filtered_ts_input.as_slice();
+        let discovered_velox = filtered_discovered_input.as_slice();
+
         let online_ts_ips: HashSet<&str> = ts_peers
             .iter()
             .filter(|p| p.online)
@@ -937,6 +1334,15 @@ mod platform {
         for entry in friends {
             if is_local_invite_entry(entry) {
                 raw_local_invites.push(entry.clone());
+                continue;
+            }
+            if is_self_device_identity(
+                Some(&entry.velox_id),
+                Some(&entry.cert_sha256),
+                entry.user_tag.as_deref(),
+                &[],
+                self_filter,
+            ) {
                 continue;
             }
             let norm_name = normalize_device_key(&entry.name);
@@ -1497,38 +1903,93 @@ mod platform {
     /// Returns `Some(UniversalConnectCtaVm)` when the Home search query is a valid Velox URI
     /// (`velox://pair`, `velox://qr`, `velox://friend`) or an explicit 8-char global access code
     /// (`XXXX-XXXX`, digits, or ALL-CAPS), without hijacking normal 8-letter names like `"Computer"`.
-    fn resolve_universal_connect_cta(search_query: &str) -> Option<UniversalConnectCtaVm> {
-        match parse_home_search_connect_input(search_query)? {
-            UniversalConnectTarget::PairUri(p) => Some(UniversalConnectCtaVm {
-                title: tr("Connetti da Link Velox").to_owned(),
-                subtitle: pick(
-                    format!(
-                        "{}:{} · Premi Invio o clicca per connetterti subito",
-                        p.host, p.port
+    /// Suppresses the CTA when a pasted `velox://pair`, `velox://qr`, or `velox://friend` link
+    /// targets this same local PC.
+    fn resolve_universal_connect_cta(
+        search_query: &str,
+        self_filter: SelfDeviceFilter<'_>,
+    ) -> Option<UniversalConnectCtaVm> {
+        let trimmed = search_query.trim();
+        match parse_home_search_connect_input(trimmed)? {
+            UniversalConnectTarget::PairUri(p) => {
+                let ext = parse_extended_pairing_uri(trimmed).ok();
+                let mut pair_ips: Vec<&str> = Vec::with_capacity(3);
+                pair_ips.push(p.host.as_str());
+                if let Some(ref e) = ext {
+                    if let Some(ref lan) = e.lan_ip {
+                        pair_ips.push(lan.as_str());
+                    }
+                    if let Some(ref ts) = e.tailscale_ip {
+                        pair_ips.push(ts.as_str());
+                    }
+                }
+                if is_self_device_identity(
+                    ext.as_ref().and_then(|e| e.velox_id.as_deref()),
+                    Some(&p.cert_sha256),
+                    ext.as_ref().and_then(|e| e.user_tag.as_deref()),
+                    &pair_ips,
+                    self_filter,
+                ) {
+                    return None;
+                }
+                Some(UniversalConnectCtaVm {
+                    title: tr("Connetti da Link Velox").to_owned(),
+                    subtitle: pick(
+                        format!(
+                            "{}:{} · Premi Invio o clicca per connetterti subito",
+                            p.host, p.port
+                        ),
+                        format!(
+                            "{}:{} · Press Enter or click to connect now",
+                            p.host, p.port
+                        ),
                     ),
-                    format!(
-                        "{}:{} · Press Enter or click to connect now",
-                        p.host, p.port
+                    button_label: tr("Connetti da Link").to_owned(),
+                })
+            }
+            UniversalConnectTarget::QrUri(q) => {
+                let qr_ips: Vec<&str> = [q.lan_ip.as_deref(), q.tailscale_ip.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                if is_self_device_identity(
+                    Some(&q.velox_id),
+                    Some(&q.cert_sha256),
+                    q.user_tag.as_deref(),
+                    &qr_ips,
+                    self_filter,
+                ) {
+                    return None;
+                }
+                Some(UniversalConnectCtaVm {
+                    title: pick(
+                        format!("Connetti a {} da Link QR", q.name),
+                        format!("Connect to {} via QR Link", q.name),
                     ),
-                ),
-                button_label: tr("Connetti da Link").to_owned(),
-            }),
-            UniversalConnectTarget::QrUri(q) => Some(UniversalConnectCtaVm {
-                title: pick(
-                    format!("Connetti a {} da Link QR", q.name),
-                    format!("Connect to {} via QR Link", q.name),
-                ),
-                subtitle: tr("Premi Invio o clicca per avviare subito la sessione").to_owned(),
-                button_label: tr("Connetti da Link").to_owned(),
-            }),
-            UniversalConnectTarget::FriendCode(f) => Some(UniversalConnectCtaVm {
-                title: pick(
-                    format!("Connetti a {} da Codice Amico", f.name),
-                    format!("Connect to {} via Friend Code", f.name),
-                ),
-                subtitle: tr("Premi Invio o clicca per avviare subito la sessione").to_owned(),
-                button_label: tr("Connetti da Link").to_owned(),
-            }),
+                    subtitle: tr("Premi Invio o clicca per avviare subito la sessione").to_owned(),
+                    button_label: tr("Connetti da Link").to_owned(),
+                })
+            }
+            UniversalConnectTarget::FriendCode(f) => {
+                let friend_ips = friend_ips_for_self_check(&f, self_filter);
+                if is_self_device_identity(
+                    Some(&f.velox_id),
+                    Some(&f.cert_sha256),
+                    f.user_tag.as_deref(),
+                    &friend_ips,
+                    self_filter,
+                ) {
+                    return None;
+                }
+                Some(UniversalConnectCtaVm {
+                    title: pick(
+                        format!("Connetti a {} da Codice Amico", f.name),
+                        format!("Connect to {} via Friend Code", f.name),
+                    ),
+                    subtitle: tr("Premi Invio o clicca per avviare subito la sessione").to_owned(),
+                    button_label: tr("Connetti da Link").to_owned(),
+                })
+            }
             UniversalConnectTarget::AccessCode(code) => Some(UniversalConnectCtaVm {
                 title: pick(
                     format!("Connetti con Codice {code}"),
@@ -1596,25 +2057,30 @@ mod platform {
 
     fn parse_add_friend_input(
         raw: &str,
-        own_tag: Option<&str>,
+        self_filter: SelfDeviceFilter<'_>,
     ) -> Result<AddFriendInput, String> {
         let trimmed = raw.trim();
         if let Some((u, c)) = parse_user_tag(trimmed) {
             let canonical = format_user_tag(&u, &c);
-            if own_tag.is_some_and(|mine| mine.trim().eq_ignore_ascii_case(&canonical)) {
+            if self_filter
+                .user_tag
+                .is_some_and(|mine| mine.trim().eq_ignore_ascii_case(&canonical))
+            {
                 return Err(tr("Non puoi aggiungere te stesso agli amici.").to_owned());
             }
             return Ok(AddFriendInput::UserTag(canonical));
         }
         if starts_with_ignore_ascii_case(trimmed, "velox://friend?") {
-            return decode_friend_code(trimmed)
-                .map(|entry| AddFriendInput::FriendCode(Box::new(entry)))
-                .map_err(|err| {
-                    pick(
-                        format!("Codice non valido: {err}"),
-                        format!("Invalid code: {err}"),
-                    )
-                });
+            let entry = decode_friend_code(trimmed).map_err(|err| {
+                pick(
+                    format!("Codice non valido: {err}"),
+                    format!("Invalid code: {err}"),
+                )
+            })?;
+            if is_self_friend_entry(&entry, self_filter) {
+                return Err(tr("Non puoi collegarti a questo stesso dispositivo.").to_owned());
+            }
+            return Ok(AddFriendInput::FriendCode(Box::new(entry)));
         }
         if starts_with_ignore_ascii_case(trimmed, "velox://pair") {
             return Err(tr(
@@ -1903,11 +2369,14 @@ mod platform {
         }
     }
 
-    fn saved_remote_friends_sorted(store: &FriendsStore) -> Vec<FriendEntry> {
+    fn saved_remote_friends_sorted(
+        store: &FriendsStore,
+        self_filter: SelfDeviceFilter<'_>,
+    ) -> Vec<FriendEntry> {
         let mut friends: Vec<FriendEntry> = store
             .entries
             .iter()
-            .filter(|e| !is_local_invite_entry(e))
+            .filter(|e| !is_local_invite_entry(e) && !is_self_friend_entry(e, self_filter))
             .cloned()
             .collect();
         friends.sort_by(|a, b| {
@@ -3104,6 +3573,7 @@ mod platform {
         tailscale_peers: Vec<TailscalePeer>,
         discovered_velox_peers: Vec<DiscoveredNamePeer>,
         online_friend_ids: HashSet<String>,
+        local_lan_ips: Vec<String>,
         manual_trigger: bool,
     }
 
@@ -3266,6 +3736,8 @@ mod platform {
         tailscale_peers: Vec<TailscalePeer>,
         discovered_velox_peers: Vec<DiscoveredNamePeer>,
         online_friend_ids: HashSet<String>,
+        local_lan_ips: Vec<String>,
+        last_self_pruned_identity: Option<(String, String, Option<String>)>,
         pending_cloud_requests: Vec<PendingCloudFriendRequest>,
         alerted_cloud_request_ids: HashSet<String>,
         last_pending_fr_stamp: Option<(u64, std::time::SystemTime)>,
@@ -4154,23 +4626,26 @@ mod platform {
         let active_client_name = current_active_client_name(ctx);
         let has_active_session = active_client_name.is_some();
         let mut st = ctx.state.borrow_mut();
-        st.combo_items = build_unified_combo_entries(
+        let own_tag = st
+            .live
+            .user_tag
+            .clone()
+            .or_else(|| st.settings.current_user_tag());
+        let owned_self_filter = owned_self_filter_from_state(&st);
+        let self_filter = owned_self_filter.as_filter();
+        st.combo_items = build_unified_combo_entries_excluding_self(
             &friends_entries,
             &st.online_friend_ids,
             &st.discovered_velox_peers,
             &st.tailscale_peers,
+            self_filter,
         );
         let (cards, guests) = build_home_cards_and_guests_vm_with_favorites(
             &st.combo_items,
             &st.search_query,
             &st.settings,
         );
-        let own_tag = st
-            .live
-            .user_tag
-            .clone()
-            .or_else(|| st.settings.current_user_tag());
-        let has_universal = resolve_universal_connect_cta(&st.search_query).is_some();
+        let has_universal = resolve_universal_connect_cta(&st.search_query, self_filter).is_some();
         let has_tag_cta = !has_universal
             && resolve_direct_tag_search_cta(&st.search_query, &st.combo_items, own_tag.as_deref())
                 .is_some_and(|cand| {
@@ -4505,14 +4980,38 @@ mod platform {
         let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
         let new_stamp = file_mtime_stamp(&friends_path);
         let prev_stamp = ctx.state.borrow().last_friends_stamp;
+        let mut friends_reloaded = false;
         if new_stamp != prev_stamp {
             visible_changed = true;
+            friends_reloaded = true;
             ctx.state.borrow_mut().last_friends_stamp = new_stamp;
             let reloaded = FriendsStore::load(&friends_path);
             if let Ok(mut guard) = ctx.config.friends_store.write() {
                 *guard = reloaded;
             }
             rebuild_combo_from_store(ctx);
+        }
+
+        let (prune_key, already_pruned_key, self_filter_for_prune) = {
+            let st = ctx.state.borrow();
+            (
+                self_prune_identity_key(&st.live, &st.settings),
+                st.last_self_pruned_identity.clone(),
+                owned_self_filter_from_state(&st),
+            )
+        };
+        if prune_key.is_some() && (already_pruned_key != prune_key || friends_reloaded) {
+            ctx.state.borrow_mut().last_self_pruned_identity = prune_key;
+            let pruned = prune_self_friends_and_save(
+                &ctx.config.friends_store,
+                &friends_path,
+                self_filter_for_prune.as_filter(),
+            );
+            if pruned > 0 {
+                visible_changed = true;
+                ctx.state.borrow_mut().last_friends_stamp = file_mtime_stamp(&friends_path);
+                rebuild_combo_from_store(ctx);
+            }
         }
 
         let cur_active_client = current_active_client_name(ctx);
@@ -6385,7 +6884,10 @@ mod platform {
                     .user_tag
                     .clone()
                     .or_else(|| st.settings.current_user_tag());
-                let has_universal = resolve_universal_connect_cta(&st.search_query).is_some();
+                let self_filter = owned_self_filter_from_state(&st);
+                let has_universal =
+                    resolve_universal_connect_cta(&st.search_query, self_filter.as_filter())
+                        .is_some();
                 let has_tag_cta = !has_universal
                     && resolve_direct_tag_search_cta(
                         &st.search_query,
@@ -6702,29 +7204,36 @@ mod platform {
             }
         }
 
-        let (self_lan_ip, self_ts_ip, fallback_sig, own_velox_id, cloud_url_opt) = {
+        let (
+            self_lan_ip,
+            self_ts_ip,
+            fallback_sig,
+            own_velox_id,
+            own_user_tag,
+            cloud_url_opt,
+            self_filter,
+        ) = {
             let st = ctx.state.borrow();
             (
                 st.live.lan_ip.clone(),
                 st.live.tailscale_ip.clone(),
                 st.live.signaling_server.clone(),
                 st.live.velox_id.clone(),
+                st.live
+                    .user_tag
+                    .clone()
+                    .or_else(|| st.settings.current_user_tag()),
                 st.settings
                     .effective_cloud_signaling_url()
                     .map(ToOwned::to_owned),
+                owned_self_filter_from_state(&st),
             )
         };
         let remote_friends: Vec<FriendEntry> = ctx
             .config
             .friends_store
             .read()
-            .map(|s| {
-                s.entries
-                    .iter()
-                    .filter(|e| !is_local_invite_entry(e))
-                    .cloned()
-                    .collect()
-            })
+            .map(|s| saved_remote_friends_sorted(&s, self_filter.as_filter()))
             .unwrap_or_default();
 
         let refresh_state = Arc::clone(&ctx.peer_refresh_state);
@@ -6740,7 +7249,8 @@ mod platform {
             .spawn(move || {
                 let _reset = ResetAtomicFlagGuard(in_flight);
 
-                let mut local_ips = discover_local_lan_ips();
+                let discovered_local_lan_ips = discover_local_lan_ips();
+                let mut local_ips = discovered_local_lan_ips.clone();
                 if !self_lan_ip.trim().is_empty() && !local_ips.contains(&self_lan_ip) {
                     local_ips.push(self_lan_ip);
                 }
@@ -6771,7 +7281,14 @@ mod platform {
                 } else {
                     Vec::new()
                 };
-                let discovered_velox = merge_discovered_velox_peers(lan_mdns_peers, ts_velox_peers);
+                let mut discovered_velox =
+                    merge_discovered_velox_peers(lan_mdns_peers, ts_velox_peers);
+                crate::discovery::filter_out_self_discovered_peers(
+                    &mut discovered_velox,
+                    Some(&own_velox_id),
+                    own_user_tag.as_deref(),
+                    &local_ips,
+                );
 
                 // Auto-learn and persist LAN MAC addresses for saved devices (enables 1-tap WoL once offline).
                 if discovered_velox.iter().any(|p| p.mac_address.is_some()) {
@@ -6862,6 +7379,7 @@ mod platform {
                     guard.tailscale_peers = ts_peers;
                     guard.discovered_velox_peers = discovered_velox;
                     guard.online_friend_ids = online_ids;
+                    guard.local_lan_ips = discovered_local_lan_ips;
                     guard.manual_trigger = manual;
                 }
                 let _ = post_message_if_alive(&hwnd_slot, hwnd_raw, WM_VELOX_PEERS_UPDATED);
@@ -7465,11 +7983,30 @@ mod platform {
             &ctx.config.config_dir,
             user_fallback_settings_path(&ctx.config.config_dir).as_deref(),
         );
-        let (fallback_sig, own_velox_id) = {
+        let (fallback_sig, own_velox_id, self_filter) = {
             let mut st = ctx.state.borrow_mut();
             st.settings = settings.clone();
-            (st.live.signaling_server.clone(), st.live.velox_id.clone())
+            (
+                st.live.signaling_server.clone(),
+                st.live.velox_id.clone(),
+                owned_self_filter_from_state(&st),
+            )
         };
+        let friend_ips = friend_ips_for_self_check(friend, self_filter.as_filter());
+        if is_self_device_identity(
+            Some(&friend.velox_id),
+            Some(&friend.cert_sha256),
+            friend.user_tag.as_deref(),
+            &friend_ips,
+            self_filter.as_filter(),
+        ) {
+            set_home_feedback(
+                ctx,
+                tr("Non puoi collegarti a questo stesso dispositivo.").to_owned(),
+                true,
+            );
+            return;
+        }
         let (profile, codec) = current_stream_profile_and_codec(ctx, &settings);
 
         let cloud_url_opt = settings
@@ -7594,21 +8131,65 @@ mod platform {
             &ctx.config.config_dir,
             user_fallback_settings_path(&ctx.config.config_dir).as_deref(),
         );
+        let (live, own_tag, own_tag_opt, my_device_name, cached_local_lan_ips, ui_self_filter) = {
+            let mut st = ctx.state.borrow_mut();
+            st.settings = settings.clone();
+            let own_tag = resolve_own_user_tag_or_fallback(&st.live, &st.settings);
+            let own_tag_opt = st
+                .live
+                .user_tag
+                .clone()
+                .or_else(|| st.settings.current_user_tag());
+            let my_name = st.settings.effective_device_name(&ctx.config.host_name);
+            let self_filter = owned_self_filter_from_state(&st);
+            (
+                st.live.clone(),
+                own_tag,
+                own_tag_opt,
+                my_name,
+                st.local_lan_ips.clone(),
+                self_filter,
+            )
+        };
+        if let (Some(own_norm), Some(req_norm)) = (
+            normalize_access_code(&live.pairing_code),
+            normalize_access_code(&code),
+        ) {
+            if own_norm == req_norm {
+                ctx.code_connect_in_flight.store(false, Ordering::Release);
+                set_active_view_feedback(
+                    ctx,
+                    tr("Non puoi collegarti a questo stesso dispositivo.").to_owned(),
+                    true,
+                );
+                let _ = InvalidateRect(hwnd, None, false);
+                return;
+            }
+        }
         let (profile, codec) = current_stream_profile_and_codec(ctx, &settings);
         let cloud_url = match settings.effective_cloud_signaling_url() {
             Some(url) => url.to_owned(),
             None => {
                 ctx.code_connect_in_flight.store(false, Ordering::Release);
                 if let Some(ext) = fallback_ext {
-                    match build_extended_pair_launch_args(&ext, None, profile, codec, &settings) {
-                        Ok(args) => {
-                            let label = ext
-                                .user_tag
-                                .as_deref()
-                                .unwrap_or(ext.base.host.as_str());
-                            spawn_viewer_process(hwnd, ctx, label, args);
+                    if is_self_extended_pair(&ext, ui_self_filter.as_filter()) {
+                        set_active_view_feedback(
+                            ctx,
+                            tr("Non puoi collegarti a questo stesso dispositivo.").to_owned(),
+                            true,
+                        );
+                    } else {
+                        match build_extended_pair_launch_args(&ext, None, profile, codec, &settings)
+                        {
+                            Ok(args) => {
+                                let label = ext
+                                    .user_tag
+                                    .as_deref()
+                                    .unwrap_or(ext.base.host.as_str());
+                                spawn_viewer_process(hwnd, ctx, label, args);
+                            }
+                            Err(msg) => set_active_view_feedback(ctx, msg, true),
                         }
-                        Err(msg) => set_active_view_feedback(ctx, msg, true),
                     }
                 } else {
                     set_active_view_feedback(
@@ -7623,13 +8204,6 @@ mod platform {
                 let _ = InvalidateRect(hwnd, None, false);
                 return;
             }
-        };
-        let (live, own_tag, my_device_name) = {
-            let mut st = ctx.state.borrow_mut();
-            st.settings = settings.clone();
-            let own_tag = resolve_own_user_tag_or_fallback(&st.live, &st.settings);
-            let my_name = st.settings.effective_device_name(&ctx.config.host_name);
-            (st.live.clone(), own_tag, my_name)
         };
         let profile_owned = profile.to_owned();
         let codec_owned = codec.to_owned();
@@ -7655,62 +8229,100 @@ mod platform {
         let spawn_res = std::thread::Builder::new()
             .name("velox-code-lookup".to_owned())
             .spawn(move || {
+                enum CloudCodeLookupError {
+                    SelfDevice(String),
+                    Other(String),
+                }
+
                 let _reset = AtomicBoolResetGuard(in_flight);
-                let cloud_outcome: Result<CodeConnectLaunch, String> = (|| {
+                let mut self_local_ips = discover_local_lan_ips();
+                for ip in &cached_local_lan_ips {
+                    let trimmed = ip.trim();
+                    if !trimmed.is_empty()
+                        && !self_local_ips
+                            .iter()
+                            .any(|e| e.eq_ignore_ascii_case(trimmed))
+                    {
+                        self_local_ips.push(trimmed.to_owned());
+                    }
+                }
+                let self_local_ips = collect_self_local_ips(
+                    &self_local_ips,
+                    &live.lan_ip,
+                    live.tailscale_ip.as_deref(),
+                );
+                let self_filter = SelfDeviceFilter {
+                    velox_id: (!live.velox_id.trim().is_empty()).then_some(live.velox_id.as_str()),
+                    cert_sha256: (!live.cert_sha256.trim().is_empty())
+                        .then_some(live.cert_sha256.as_str()),
+                    user_tag: own_tag_opt.as_deref(),
+                    local_ips: &self_local_ips,
+                };
+
+                let cloud_outcome: Result<CodeConnectLaunch, CloudCodeLookupError> = (|| {
                     let norm = normalize_access_code(&code).ok_or_else(|| {
-                        tr("Codice di accesso non valido (attesi 8 caratteri).").to_owned()
+                        CloudCodeLookupError::Other(
+                            tr("Codice di accesso non valido (attesi 8 caratteri).").to_owned(),
+                        )
                     })?;
                     let code_hash = hash_connect_code(&norm);
                     let entry = cloud_lookup_connect_code(&cloud_url, &code_hash).map_err(|e| {
-                        if e.contains("404") || e.contains("code_not_found") {
-                            pick(
-                                format!("Codice {norm} non trovato o scaduto."),
-                                format!("Code {norm} not found or expired."),
-                            )
-                        } else {
-                            pick(
-                                format!("Errore ricerca codice {norm}: {e}"),
-                                format!("Error looking up code {norm}: {e}"),
-                            )
-                        }
+                        CloudCodeLookupError::Other(
+                            if e.contains("404") || e.contains("code_not_found") {
+                                pick(
+                                    format!("Codice {norm} non trovato o scaduto."),
+                                    format!("Code {norm} not found or expired."),
+                                )
+                            } else {
+                                pick(
+                                    format!("Errore ricerca codice {norm}: {e}"),
+                                    format!("Error looking up code {norm}: {e}"),
+                                )
+                            },
+                        )
                     })?;
                     let payload = decrypt_connect_code_payload(&norm, &entry.encrypted_payload)
                         .map_err(|_| {
-                            pick(
+                            CloudCodeLookupError::Other(pick(
                                 format!("Codice {norm} non valido o corrotto."),
                                 format!("Code {norm} is invalid or corrupted."),
-                            )
+                            ))
                         })?;
                     // [L2] Strictly verify cert_sha256, velox_id, and inner PIN against lookup metadata.
                     if !payload
                         .cert_sha256
                         .eq_ignore_ascii_case(&entry.cert_sha256)
                     {
-                        return Err(
+                        return Err(CloudCodeLookupError::Other(
                             tr("Verifica crittografica codice fallita (cert mismatch).").to_owned(),
-                        );
+                        ));
                     }
                     if !payload.velox_id.eq_ignore_ascii_case(&entry.velox_id) {
-                        return Err(
+                        return Err(CloudCodeLookupError::Other(
                             tr("Verifica crittografica codice fallita (velox_id mismatch).")
                                 .to_owned(),
-                        );
+                        ));
                     }
                     if normalize_access_code(&payload.pin).as_deref() != Some(norm.as_str()) {
-                        return Err(
+                        return Err(CloudCodeLookupError::Other(
                             tr("Verifica crittografica codice fallita (pin mismatch).").to_owned(),
-                        );
+                        ));
                     }
                     if let Some(ref ext) = fallback_ext {
                         if !payload
                             .cert_sha256
                             .eq_ignore_ascii_case(&ext.base.cert_sha256)
                         {
-                            return Err(
+                            return Err(CloudCodeLookupError::Other(
                                 tr("Certificato del codice non corrisponde al link Velox.")
                                     .to_owned(),
-                            );
+                            ));
                         }
+                    }
+                    if is_self_connect_code_payload(&payload, self_filter) {
+                        return Err(CloudCodeLookupError::SelfDevice(
+                            tr("Non puoi collegarti a questo stesso dispositivo.").to_owned(),
+                        ));
                     }
 
                     let learned_mac = payload
@@ -7847,24 +8459,32 @@ mod platform {
 
                 // [B4] For legacy `velox://pair?...` links without `&id=`, if Cloud code resolution
                 // fails (offline/expired), seamlessly fall back to connecting directly via `ext.base`.
+                // Never fall through when self-device was detected.
                 let outcome = match (cloud_outcome, fallback_ext) {
                     (Ok(launch), _) => Ok(launch),
-                    (Err(_), Some(ext)) => build_extended_pair_launch_args(
-                        &ext,
-                        None,
-                        &profile_owned,
-                        &codec_owned,
-                        &settings,
-                    )
-                    .map(|args| CodeConnectLaunch {
-                        label: ext
-                            .user_tag
-                            .clone()
-                            .unwrap_or_else(|| ext.base.host.clone()),
-                        args,
-                        extra_env: ViewerExtraEnv::default(),
-                    }),
-                    (Err(err), None) => Err(err),
+                    (Err(CloudCodeLookupError::SelfDevice(err)), _) => Err(err),
+                    (Err(CloudCodeLookupError::Other(_)), Some(ext)) => {
+                        if is_self_extended_pair(&ext, self_filter) {
+                            Err(tr("Non puoi collegarti a questo stesso dispositivo.").to_owned())
+                        } else {
+                            build_extended_pair_launch_args(
+                                &ext,
+                                None,
+                                &profile_owned,
+                                &codec_owned,
+                                &settings,
+                            )
+                            .map(|args| CodeConnectLaunch {
+                                label: ext
+                                    .user_tag
+                                    .clone()
+                                    .unwrap_or_else(|| ext.base.host.clone()),
+                                args,
+                                extra_env: ViewerExtraEnv::default(),
+                            })
+                        }
+                    }
+                    (Err(CloudCodeLookupError::Other(err)), None) => Err(err),
                 };
 
                 if let Ok(mut slot) = result_slot.lock() {
@@ -7895,14 +8515,46 @@ mod platform {
             &ctx.config.config_dir,
             user_fallback_settings_path(&ctx.config.config_dir).as_deref(),
         );
-        let (fallback_sig, saved_key, own_velox_id) = {
+        let (
+            fallback_sig,
+            saved_key,
+            own_velox_id,
+            own_cert_sha256,
+            own_user_tag,
+            own_pairing_code,
+            own_ips,
+        ) = {
             let mut st = ctx.state.borrow_mut();
             st.settings = settings.clone();
+            let mut ips = collect_self_local_ips(
+                &st.local_lan_ips,
+                &st.live.lan_ip,
+                st.live.tailscale_ip.as_deref(),
+            );
+            for ip in discover_local_lan_ips() {
+                let trimmed = ip.trim();
+                if !trimmed.is_empty() && !ips.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+                    ips.push(trimmed.to_owned());
+                }
+            }
             (
                 st.live.signaling_server.clone(),
                 st.saved_access_key.clone(),
                 st.live.velox_id.clone(),
+                st.live.cert_sha256.clone(),
+                st.live
+                    .user_tag
+                    .clone()
+                    .or_else(|| st.settings.current_user_tag()),
+                st.live.pairing_code.clone(),
+                ips,
             )
+        };
+        let self_filter = SelfDeviceFilter {
+            velox_id: (!own_velox_id.trim().is_empty()).then_some(own_velox_id.as_str()),
+            cert_sha256: (!own_cert_sha256.trim().is_empty()).then_some(own_cert_sha256.as_str()),
+            user_tag: own_user_tag.as_deref(),
+            local_ips: &own_ips,
         };
         let (profile, codec) = current_stream_profile_and_codec(ctx, &settings);
         let trimmed_target = target_raw.trim();
@@ -7945,6 +8597,28 @@ mod platform {
                     return;
                 }
             };
+            let pair_ips: Vec<&str> = [
+                Some(ext.base.host.as_str()),
+                ext.lan_ip.as_deref(),
+                ext.tailscale_ip.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if is_self_device_identity(
+                ext.velox_id.as_deref(),
+                Some(&ext.base.cert_sha256),
+                ext.user_tag.as_deref(),
+                &pair_ips,
+                self_filter,
+            ) {
+                set_active_view_feedback(
+                    ctx,
+                    tr("Non puoi collegarti a questo stesso dispositivo.").to_owned(),
+                    true,
+                );
+                return;
+            }
             if let Some(ref norm_mac) = ext
                 .mac_address
                 .as_deref()
@@ -8055,6 +8729,24 @@ mod platform {
                     return;
                 }
             };
+            let qr_ips: Vec<&str> = [qr.lan_ip.as_deref(), qr.tailscale_ip.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect();
+            if is_self_device_identity(
+                Some(&qr.velox_id),
+                Some(&qr.cert_sha256),
+                qr.user_tag.as_deref(),
+                &qr_ips,
+                self_filter,
+            ) {
+                set_active_view_feedback(
+                    ctx,
+                    tr("Non puoi collegarti a questo stesso dispositivo.").to_owned(),
+                    true,
+                );
+                return;
+            }
             save_last_target(&ctx.config.config_dir, trimmed_target);
             let effective_pin = if pin_raw.trim().is_empty() {
                 saved_key.unwrap_or_default()
@@ -8121,6 +8813,14 @@ mod platform {
         if let Ok(UniversalConnectTarget::AccessCode(code)) =
             parse_universal_connect_input(trimmed_target)
         {
+            if normalize_access_code(&own_pairing_code).as_deref() == Some(code.as_str()) {
+                set_active_view_feedback(
+                    ctx,
+                    tr("Non puoi collegarti a questo stesso dispositivo.").to_owned(),
+                    true,
+                );
+                return;
+            }
             unsafe {
                 spawn_background_access_code_connect(hwnd, ctx, code);
             }
@@ -8128,6 +8828,14 @@ mod platform {
         }
 
         let _ = fallback_sig;
+        if is_self_device_identity(None, None, None, &[trimmed_target], self_filter) {
+            set_active_view_feedback(
+                ctx,
+                tr("Non puoi collegarti a questo stesso dispositivo.").to_owned(),
+                true,
+            );
+            return;
+        }
         let effective_pin = if pin_raw.trim().is_empty() {
             saved_key.unwrap_or_default()
         } else {
@@ -9789,6 +10497,7 @@ mod platform {
         edit_secondary: HWND,
         edit_secondary_spec: Option<((i32, i32, i32, i32), bool)>,
         own_tag: Option<String>,
+        self_filter: OwnedSelfDeviceFilter,
         pairing_pin: String,
         primary_link: String,
         on_signaling_saved: Option<&'a super::SignalingSaveCallback>,
@@ -10178,7 +10887,7 @@ mod platform {
                 }
                 ModalKind::AddFriend => {
                     let raw_input = read_window_text(mctx.edit_primary);
-                    match parse_add_friend_input(&raw_input, mctx.own_tag.as_deref()) {
+                    match parse_add_friend_input(&raw_input, mctx.self_filter.as_filter()) {
                         Ok(AddFriendInput::UserTag(target_tag)) => {
                             {
                                 let mut st = mctx.state.borrow_mut();
@@ -10567,6 +11276,7 @@ mod platform {
     unsafe fn run_modal_dialog(
         params: ModalDialogParams<'_>,
         theme: ThemePalette,
+        mut self_filter: OwnedSelfDeviceFilter,
     ) -> Option<ModalOutcome> {
         let class_wide = encode_wide_null(MODAL_CLASS_NAME);
         let cursor = LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default();
@@ -10824,6 +11534,9 @@ mod platform {
         if let Some(ref mut renderer) = d2d {
             renderer.set_theme(theme);
         }
+        if self_filter.user_tag.is_none() {
+            self_filter.user_tag = params.own_tag.clone();
+        }
         let mctx = Box::new(ModalContext {
             kind: params.kind,
             dpi: Cell::new(params.dpi),
@@ -10836,6 +11549,7 @@ mod platform {
             edit_secondary,
             edit_secondary_spec,
             own_tag: params.own_tag,
+            self_filter,
             pairing_pin: params.pairing_pin,
             primary_link: params.primary_link,
             on_signaling_saved: params.on_signaling_saved,
@@ -11152,13 +11866,41 @@ mod platform {
             }
         }
         let live = LiveDisplayInfo::from_config(&config, &initial_settings);
+        let initial_own_tag = live
+            .user_tag
+            .clone()
+            .or_else(|| initial_settings.current_user_tag());
+        let initial_own_ips = collect_self_local_ips(
+            &[],
+            &live.lan_ip,
+            live.tailscale_ip.as_deref(),
+        );
+        let initial_self_filter = SelfDeviceFilter {
+            velox_id: (!live.velox_id.trim().is_empty()).then_some(live.velox_id.as_str()),
+            cert_sha256: (!live.cert_sha256.trim().is_empty()).then_some(live.cert_sha256.as_str()),
+            user_tag: initial_own_tag.as_deref(),
+            local_ips: &initial_own_ips,
+        };
+        let initial_self_pruned_identity = self_prune_identity_key(&live, &initial_settings);
+        if initial_self_pruned_identity.is_some() {
+            let _ = prune_self_friends_and_save(
+                &config.friends_store,
+                &config.config_dir.join(FRIENDS_FILENAME),
+                initial_self_filter,
+            );
+        }
         let initial_friends = config
             .friends_store
             .read()
             .map(|s| s.entries.clone())
             .unwrap_or_default();
-        let initial_combo_items =
-            build_unified_combo_entries(&initial_friends, &HashSet::new(), &[], &[]);
+        let initial_combo_items = build_unified_combo_entries_excluding_self(
+            &initial_friends,
+            &HashSet::new(),
+            &[],
+            &[],
+            initial_self_filter,
+        );
 
         let show_on_start = config.show_on_start;
         let saved_access_key = config.initial_access_key.clone();
@@ -11302,6 +12044,8 @@ mod platform {
                 tailscale_peers: Vec::new(),
                 discovered_velox_peers: Vec::new(),
                 online_friend_ids: HashSet::new(),
+                local_lan_ips: Vec::new(),
+                last_self_pruned_identity: initial_self_pruned_identity,
                 pending_cloud_requests: initial_pending_cloud_requests,
                 alerted_cloud_request_ids: initial_alerted_cloud_ids,
                 last_pending_fr_stamp: initial_pending_fr_stamp,
@@ -12194,7 +12938,7 @@ mod platform {
     }
 
     fn sync_kvm_controller(hwnd: HWND, ctx: &DashboardContext) {
-        let (edge, target_id, edge_res_ms, arrival_guard_ms, jump_hotkey_enabled) = {
+        let (edge, target_id, edge_res_ms, arrival_guard_ms, jump_hotkey_enabled, self_filter) = {
             let st = ctx.state.borrow();
             (
                 st.settings.kvm_edge,
@@ -12202,6 +12946,7 @@ mod platform {
                 st.settings.kvm_edge_resistance_ms,
                 st.settings.kvm_arrival_guard_ms,
                 st.settings.kvm_jump_hotkey_enabled,
+                owned_self_filter_from_state(&st),
             )
         };
 
@@ -12215,7 +12960,7 @@ mod platform {
         }
 
         let target_friend = ctx.config.friends_store.read().ok().and_then(|store| {
-            let friends = saved_remote_friends_sorted(&store);
+            let friends = saved_remote_friends_sorted(&store, self_filter.as_filter());
             let resolved_id = resolve_valid_kvm_target_id_preferring_favorites(
                 target_id.as_deref(),
                 &friends,
@@ -12384,12 +13129,13 @@ mod platform {
                 handle_dashboard_hit(hwnd, ctx, DashboardHit::ClearSearch);
                 let (currently_on, preferred_edge, saved_friends) = {
                     let st = ctx.state.borrow();
+                    let self_filter = owned_self_filter_from_state(&st);
                     let friends = ctx
                         .config
                         .friends_store
                         .read()
                         .ok()
-                        .map(|store| saved_remote_friends_sorted(&store));
+                        .map(|store| saved_remote_friends_sorted(&store, self_filter.as_filter()));
                     (
                         st.settings.kvm_edge != KvmEdge::Off,
                         st.last_non_off_kvm_edge,
@@ -12547,7 +13293,9 @@ mod platform {
             .user_tag
             .clone()
             .or_else(|| st.settings.current_user_tag());
-        let has_universal = resolve_universal_connect_cta(&st.search_query).is_some();
+        let self_filter = owned_self_filter_from_state(&st);
+        let has_universal =
+            resolve_universal_connect_cta(&st.search_query, self_filter.as_filter()).is_some();
         let has_tag_cta = !has_universal
             && resolve_direct_tag_search_cta(&st.search_query, &st.combo_items, own_tag.as_deref())
                 .is_some_and(|cand| {
@@ -13039,11 +13787,12 @@ mod platform {
                 .clone()
                 .unwrap_or_else(|| tr("Non configurato (opzionale)").to_owned());
 
+            let self_filter = owned_self_filter_from_state(&st);
             let saved_remote = ctx
                 .config
                 .friends_store
                 .read()
-                .map(|s| saved_remote_friends_sorted(&s))
+                .map(|s| saved_remote_friends_sorted(&s, self_filter.as_filter()))
                 .unwrap_or_default();
             let kvm_target_label = st
                 .settings
@@ -13079,7 +13828,8 @@ mod platform {
                 .user_tag
                 .clone()
                 .or_else(|| st.settings.current_user_tag());
-            let universal_connect_cta = resolve_universal_connect_cta(&st.search_query);
+            let universal_connect_cta =
+                resolve_universal_connect_cta(&st.search_query, self_filter.as_filter());
             let has_universal_cta = universal_connect_cta.is_some();
             let cloud_search_results: Vec<CloudSearchResultVm> = if has_universal_cta {
                 Vec::new()
@@ -14854,7 +15604,7 @@ mod platform {
     }
 
     unsafe fn spawn_background_cloud_search(hwnd: HWND, ctx: &DashboardContext, query: String) {
-        let (cloud_url, own_velox_id, seq) = {
+        let (cloud_url, own_velox_id, own_cert_sha256, own_user_tag, seq) = {
             let mut st = ctx.state.borrow_mut();
             let Some(url) = st
                 .settings
@@ -14875,7 +15625,18 @@ mod platform {
             }
             st.cloud_search_seq = st.cloud_search_seq.wrapping_add(1);
             st.cloud_search_loading = true;
-            (url, st.live.velox_id.clone(), st.cloud_search_seq)
+            let own_tag = st
+                .live
+                .user_tag
+                .clone()
+                .or_else(|| st.settings.current_user_tag());
+            (
+                url,
+                st.live.velox_id.clone(),
+                st.live.cert_sha256.clone(),
+                own_tag,
+                st.cloud_search_seq,
+            )
         };
         let _ = InvalidateRect(hwnd, None, false);
 
@@ -14899,12 +15660,21 @@ mod platform {
             .name("velox-cloud-search".to_owned())
             .spawn(move || {
                 let own_upper = own_velox_id.trim().to_ascii_uppercase();
+                let own_cert_lower = own_cert_sha256.trim().to_ascii_lowercase();
+                let own_tag_lower = own_user_tag
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase());
                 let results = cloud_search(&cloud_url, &query)
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|p| {
                         let pid = p.velox_id.trim().to_ascii_uppercase();
-                        pid != own_upper && !saved_ids.contains(&pid)
+                        let same_cert = own_cert_lower.len() == 64
+                            && p.cert_sha256.trim().eq_ignore_ascii_case(&own_cert_lower);
+                        let same_tag = own_tag_lower.as_deref().is_some_and(|ot| {
+                            !ot.is_empty() && p.user_tag.trim().eq_ignore_ascii_case(ot)
+                        });
+                        pid != own_upper && !same_cert && !same_tag && !saved_ids.contains(&pid)
                     })
                     .collect::<Vec<_>>();
                 if let Ok(mut g) = slot.lock() {
@@ -15302,13 +16072,16 @@ mod platform {
         params: ModalDialogParams<'_>,
     ) -> Option<ModalOutcome> {
         let _guard = ModalOpenGuard::try_enter(&ctx.modal_open, &ctx.modal_open_atomic)?;
-        let theme = {
+        let (theme, self_filter) = {
             let st = ctx.state.borrow();
-            resolve_current_theme(&st.settings, st.system_is_light)
+            (
+                resolve_current_theme(&st.settings, st.system_is_light),
+                owned_self_filter_from_state(&st),
+            )
         };
         sync_dashboard_edit_visibility(hwnd, ctx);
         ensure_ui_anim_timer(hwnd, ctx);
-        let outcome = run_modal_dialog(params, theme);
+        let outcome = run_modal_dialog(params, theme, self_filter);
         drop(_guard);
         sync_dashboard_edit_visibility(hwnd, ctx);
         ensure_ui_anim_timer(hwnd, ctx);
@@ -18060,7 +18833,7 @@ mod platform {
             DashboardHit::AddFriend | DashboardHit::OpenSignalingModal => {
                 let focus_sig = hit == DashboardHit::OpenSignalingModal;
                 sync_live_status_from_sources(ctx);
-                let (current_sig, own_tag) = {
+                let (current_sig, own_tag, self_filter) = {
                     let st = ctx.state.borrow();
                     (
                         st.live.signaling_server.clone().unwrap_or_default(),
@@ -18068,6 +18841,7 @@ mod platform {
                             .user_tag
                             .clone()
                             .or_else(|| st.settings.current_user_tag()),
+                        owned_self_filter_from_state(&st),
                     )
                 };
                 let clipboard_prefill = if focus_sig {
@@ -18075,15 +18849,7 @@ mod platform {
                 } else {
                     read_clipboard_text()
                         .map(|s| s.trim().to_owned())
-                        .filter(|s| {
-                            starts_with_ignore_ascii_case(s, "velox://friend?")
-                                || parse_user_tag(s).is_some_and(|(u, c)| {
-                                    let cand = format_user_tag(&u, &c);
-                                    !own_tag
-                                        .as_deref()
-                                        .is_some_and(|mine| mine.eq_ignore_ascii_case(&cand))
-                                })
-                        })
+                        .filter(|s| parse_add_friend_input(s, self_filter.as_filter()).is_ok())
                         .unwrap_or_default()
                 };
 
@@ -18115,27 +18881,37 @@ mod platform {
                     Some(ModalOutcome::FriendAdded(boxed_entry)) => {
                         let entry = *boxed_entry;
                         sync_live_status_from_sources(ctx);
-                        let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
-                        let save_res =
-                            with_locked_friends_store(&ctx.config.friends_store, |store| {
-                                upsert_and_save_friend(store, entry.clone(), &friends_path)
-                            });
-                        match save_res {
-                            Ok(()) => {
-                                rebuild_combo_from_store(ctx);
-                                set_active_view_feedback(
-                                    ctx,
-                                    pick(
-                                        format!("'{}' aggiunto ai tuoi dispositivi!", entry.name),
-                                        format!("'{}' added to your devices!", entry.name),
-                                    ),
-                                    false,
-                                );
-                                spawn_background_peer_refresh(hwnd, ctx, false);
+                        let self_filter = owned_self_filter_from_state(&ctx.state.borrow());
+                        if is_self_friend_entry(&entry, self_filter.as_filter()) {
+                            set_active_view_feedback(
+                                ctx,
+                                tr("Non puoi collegarti a questo stesso dispositivo.").to_owned(),
+                                true,
+                            );
+                            let _ = InvalidateRect(hwnd, None, false);
+                        } else {
+                            let friends_path = ctx.config.config_dir.join(FRIENDS_FILENAME);
+                            let save_res =
+                                with_locked_friends_store(&ctx.config.friends_store, |store| {
+                                    upsert_and_save_friend(store, entry.clone(), &friends_path)
+                                });
+                            match save_res {
+                                Ok(()) => {
+                                    rebuild_combo_from_store(ctx);
+                                    set_active_view_feedback(
+                                        ctx,
+                                        pick(
+                                            format!("'{}' aggiunto ai tuoi dispositivi!", entry.name),
+                                            format!("'{}' added to your devices!", entry.name),
+                                        ),
+                                        false,
+                                    );
+                                    spawn_background_peer_refresh(hwnd, ctx, false);
+                                }
+                                Err(err) => set_active_view_feedback(ctx, err, true),
                             }
-                            Err(err) => set_active_view_feedback(ctx, err, true),
+                            let _ = InvalidateRect(hwnd, None, false);
                         }
-                        let _ = InvalidateRect(hwnd, None, false);
                     }
                     Some(ModalOutcome::SignalingUpdated(saved)) => {
                         sync_live_status_from_sources(ctx);
@@ -18294,12 +19070,13 @@ mod platform {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             DashboardHit::SettingKvmEdgeSelect(next_edge) => {
+                let self_filter = owned_self_filter_from_state(&ctx.state.borrow());
                 let saved_friends = if next_edge != KvmEdge::Off {
                     ctx.config
                         .friends_store
                         .read()
                         .ok()
-                        .map(|store| saved_remote_friends_sorted(&store))
+                        .map(|store| saved_remote_friends_sorted(&store, self_filter.as_filter()))
                 } else {
                     None
                 };
@@ -18473,11 +19250,12 @@ mod platform {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             DashboardHit::CycleKvmTarget => {
+                let self_filter = owned_self_filter_from_state(&ctx.state.borrow());
                 let friends = ctx
                     .config
                     .friends_store
                     .read()
-                    .map(|s| saved_remote_friends_sorted(&s))
+                    .map(|s| saved_remote_friends_sorted(&s, self_filter.as_filter()))
                     .unwrap_or_default();
                 let current_id = ctx.state.borrow().settings.kvm_target_velox_id.clone();
                 let next_id = next_kvm_target_id(current_id.as_deref(), &friends);
@@ -20382,7 +21160,7 @@ mod platform {
             WM_VELOX_PEERS_UPDATED => {
                 if !ptr.is_null() {
                     let ctx = &*ptr;
-                    let (ts_peers, velox_peers, online_ids, manual) = ctx
+                    let (ts_peers, velox_peers, online_ids, local_lan_ips, manual) = ctx
                         .peer_refresh_state
                         .lock()
                         .map(|g| {
@@ -20390,6 +21168,7 @@ mod platform {
                                 g.tailscale_peers.clone(),
                                 g.discovered_velox_peers.clone(),
                                 g.online_friend_ids.clone(),
+                                g.local_lan_ips.clone(),
                                 g.manual_trigger,
                             )
                         })
@@ -20399,6 +21178,7 @@ mod platform {
                         st.tailscale_peers = ts_peers;
                         st.discovered_velox_peers = velox_peers;
                         st.online_friend_ids = online_ids;
+                        st.local_lan_ips = local_lan_ips;
                     }
                     rebuild_combo_from_store(ctx);
                     if manual {
@@ -20772,8 +21552,12 @@ mod platform {
                                 .user_tag
                                 .clone()
                                 .or_else(|| st.settings.current_user_tag());
-                            let has_universal =
-                                resolve_universal_connect_cta(&st.search_query).is_some();
+                            let self_filter = owned_self_filter_from_state(&st);
+                            let has_universal = resolve_universal_connect_cta(
+                                &st.search_query,
+                                self_filter.as_filter(),
+                            )
+                            .is_some();
                             let has_tag_cta = !has_universal
                                 && resolve_direct_tag_search_cta(
                                     &st.search_query,
@@ -21864,17 +22648,29 @@ mod platform {
 
         #[test]
         fn add_friend_modal_parses_user_tags_and_rejects_self() {
+            let other_filter = super::SelfDeviceFilter {
+                velox_id: Some("VLX-SELF-0001"),
+                cert_sha256: Some(&"a".repeat(64)),
+                user_tag: Some("Other#11111"),
+                local_ips: &[],
+            };
             assert_eq!(
-                parse_add_friend_input("  Alice#12345  ", Some("Other#11111")),
+                parse_add_friend_input("  Alice#12345  ", other_filter),
                 Ok(AddFriendInput::UserTag("Alice#12345".to_owned()))
             );
-            let self_err = parse_add_friend_input("alice#12345", Some("Alice#12345"))
+            let alice_filter = super::SelfDeviceFilter {
+                velox_id: Some("VLX-SELF-0001"),
+                cert_sha256: Some(&"a".repeat(64)),
+                user_tag: Some("Alice#12345"),
+                local_ips: &[],
+            };
+            let self_err = parse_add_friend_input("alice#12345", alice_filter)
                 .expect_err("self-tag must be rejected");
             assert!(self_err.contains("te stesso"));
 
             let pair_err = parse_add_friend_input(
                 "velox://pair?host=100.64.0.10&port=47984&fp=abc&code=1234",
-                None,
+                super::SelfDeviceFilter::empty(),
             )
             .expect_err("pair link rejected");
             assert!(pair_err.contains("Connessione manuale"));
@@ -22012,10 +22808,10 @@ mod platform {
             assert!(summarize_client_failure("handshake timed out").contains("raggiungibile"));
             assert!(summarize_client_failure("connection rejected by host").contains("rifiutata"));
 
-            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 26, 0));
+            assert_eq!(parse_velox_window_version(WINDOW_TITLE), (0, 26, 1));
             assert!(
                 parse_velox_window_version(WINDOW_TITLE)
-                    > parse_velox_window_version("Velox v0.25.0")
+                    > parse_velox_window_version("Velox v0.26.0")
             );
 
             // Verify canonical relay token parity across --fp (mixed case), --pair velox://..., and env passphrase/hex.
@@ -22141,7 +22937,7 @@ mod platform {
             assert!(link.contains("&pub=203.0.113.8%3A47984"));
             assert!(link.contains("&id=VLX-1111-2222"));
             assert!(link.contains("&tag=Alice%2312345"));
-            assert!(super::resolve_universal_connect_cta(&link).is_some());
+            assert!(super::resolve_universal_connect_cta(&link, super::SelfDeviceFilter::empty()).is_some());
 
             // [B4] Extended pair URI parses `&id=` and forwards Cloud Punch args cleanly.
             let ext = velox_core::security::parse_extended_pairing_uri(&link)
@@ -22199,13 +22995,32 @@ mod platform {
 
             // [A3] Explicit 8-char Access Code triggers universal connect CTA in Home,
             // while normal 8-letter names like "Computer" or "Giovanni" must NOT be hijacked!
-            let code_cta = super::resolve_universal_connect_cta("ab23-cd45")
-                .expect("8-char code CTA");
+            let code_cta = super::resolve_universal_connect_cta(
+                "ab23-cd45",
+                super::SelfDeviceFilter::empty(),
+            )
+            .expect("8-char code CTA");
             assert!(code_cta.title.contains("AB23-CD45"));
-            assert!(super::resolve_universal_connect_cta("AB23CD45").is_some());
-            assert!(super::resolve_universal_connect_cta("Computer").is_none());
-            assert!(super::resolve_universal_connect_cta("Giovanni").is_none());
-            assert!(super::resolve_universal_connect_cta("Notebook").is_none());
+            assert!(super::resolve_universal_connect_cta(
+                "AB23CD45",
+                super::SelfDeviceFilter::empty(),
+            )
+            .is_some());
+            assert!(super::resolve_universal_connect_cta(
+                "Computer",
+                super::SelfDeviceFilter::empty(),
+            )
+            .is_none());
+            assert!(super::resolve_universal_connect_cta(
+                "Giovanni",
+                super::SelfDeviceFilter::empty(),
+            )
+            .is_none());
+            assert!(super::resolve_universal_connect_cta(
+                "Notebook",
+                super::SelfDeviceFilter::empty(),
+            )
+            .is_none());
         }
 
         #[test]
@@ -23750,6 +24565,523 @@ mod platform {
                 super::find_paired_phone_name_preferring_favorites(&combo, &settings).as_deref(),
                 Some("Pixel-Personal")
             );
+        }
+
+        #[test]
+        fn self_device_never_appears_in_combo_or_discovered_peers_while_preserving_invites_and_dhcp_reuse() {
+            let self_cert = "1".repeat(64);
+            let remote_cert = "2".repeat(64);
+            let local_ips = vec!["192.168.1.50".to_owned(), "100.88.10.5".to_owned()];
+
+            let self_saved = FriendEntry {
+                velox_id: "VLX-SELF-0001".to_owned(),
+                name: "My-Own-PC".to_owned(),
+                cert_sha256: self_cert.clone(),
+                friend_secret: "secret_self_entry".to_owned(),
+                access: FriendAccess::Unattended,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.50".to_owned()),
+                tailscale_ip: Some("100.88.10.5".to_owned()),
+                public_endpoint: None,
+                signaling_server: None,
+                user_tag: Some("Cosmin#11111".to_owned()),
+                mac_address: None,
+                inbox_pubkey: None,
+            };
+            // Local inbound guest invite (`INV-...`) carries the local PC's cert_sha256 and MUST
+            // stay in Settings -> Ospiti (`LocalInvite`), never dropped!
+            let inbound_invite = FriendEntry {
+                velox_id: "INV-ABCD-9999".to_owned(),
+                name: "Phone-Guest".to_owned(),
+                cert_sha256: self_cert.clone(),
+                friend_secret: "secret_guest_invite".to_owned(),
+                access: FriendAccess::Unattended,
+                os: "android".to_owned(),
+                port: 47984,
+                lan_ip: None,
+                tailscale_ip: None,
+                public_endpoint: None,
+                signaling_server: None,
+                user_tag: None,
+                mac_address: None,
+                inbox_pubkey: None,
+            };
+            // Distinct remote device whose stale DHCP LAN IP collides with our current LAN IP
+            // MUST NOT be misclassified as self!
+            let remote_dhcp_reused = FriendEntry {
+                velox_id: "VLX-REMO-2222".to_owned(),
+                name: "Pixel-9-Pro".to_owned(),
+                cert_sha256: remote_cert,
+                friend_secret: "secret_remote_phone".to_owned(),
+                access: FriendAccess::Unattended,
+                os: "android".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.50".to_owned()),
+                tailscale_ip: Some("100.88.10.99".to_owned()),
+                public_endpoint: None,
+                signaling_server: None,
+                user_tag: Some("Phone#22222".to_owned()),
+                mac_address: None,
+                inbox_pubkey: None,
+            };
+
+            let mut discovered = vec![
+                DiscoveredNamePeer {
+                    name: "My-Own-PC".to_owned(),
+                    ip: "192.168.1.99".to_owned(), // secondary NIC not in local_ips
+                    lan_ip: None,
+                    port: 47984,
+                    os: "windows".to_owned(),
+                    velox_id: Some("VLX-SELF-0001".to_owned()),
+                    user_tag: Some("Cosmin#11111".to_owned()),
+                    mac_address: None,
+                    battery_pct: None,
+                    charging: false,
+                    rtt_ms: Some(1),
+                    online: true,
+                    velox_ready: true,
+                },
+                DiscoveredNamePeer {
+                    name: "Loopback-Echo".to_owned(),
+                    ip: "127.0.0.1".to_owned(),
+                    lan_ip: None,
+                    port: 47984,
+                    os: "windows".to_owned(),
+                    velox_id: None,
+                    user_tag: None,
+                    mac_address: None,
+                    battery_pct: None,
+                    charging: false,
+                    rtt_ms: Some(0),
+                    online: true,
+                    velox_ready: true,
+                },
+                DiscoveredNamePeer {
+                    name: "Laptop-Ufficio".to_owned(),
+                    ip: "192.168.1.77".to_owned(),
+                    lan_ip: None,
+                    port: 47984,
+                    os: "windows".to_owned(),
+                    velox_id: Some("VLX-LAPT-3333".to_owned()),
+                    user_tag: Some("Laptop#33333".to_owned()),
+                    mac_address: None,
+                    battery_pct: Some(80),
+                    charging: false,
+                    rtt_ms: Some(2),
+                    online: true,
+                    velox_ready: true,
+                },
+            ];
+
+            let ts_peers = vec![
+                TailscalePeer {
+                    ip: "100.88.10.5".to_owned(),
+                    name: "my-own-pc".to_owned(),
+                    os: "windows".to_owned(),
+                    online: true,
+                },
+                TailscalePeer {
+                    ip: "100.88.10.88".to_owned(),
+                    name: "other-host".to_owned(),
+                    os: "linux".to_owned(),
+                    online: true,
+                },
+            ];
+
+            let self_filter = super::SelfDeviceFilter {
+                velox_id: Some("VLX-SELF-0001"),
+                cert_sha256: Some(&self_cert),
+                user_tag: Some("Cosmin#11111"),
+                local_ips: &local_ips,
+            };
+
+            let combo = super::build_unified_combo_entries_excluding_self(
+                &[self_saved, inbound_invite, remote_dhcp_reused],
+                &HashSet::new(),
+                &discovered,
+                &ts_peers,
+                self_filter,
+            );
+
+            assert!(!combo.iter().any(|c| match c {
+                ComboEntry::RemoteFriend { entry, .. } => entry.velox_id == "VLX-SELF-0001",
+                ComboEntry::DiscoveredPeer(dp) => {
+                    dp.velox_id.as_deref() == Some("VLX-SELF-0001") || dp.ip == "127.0.0.1"
+                }
+                ComboEntry::TailscalePeer(tp) => tp.ip == "100.88.10.5",
+                ComboEntry::LocalInvite { .. } => false,
+            }));
+            assert!(combo
+                .iter()
+                .any(|c| matches!(c, ComboEntry::LocalInvite { entry } if entry.velox_id == "INV-ABCD-9999")));
+            assert!(combo
+                .iter()
+                .any(|c| matches!(c, ComboEntry::RemoteFriend { entry, .. } if entry.velox_id == "VLX-REMO-2222")));
+            assert!(combo
+                .iter()
+                .any(|c| matches!(c, ComboEntry::DiscoveredPeer(dp) if dp.velox_id.as_deref() == Some("VLX-LAPT-3333"))));
+
+            crate::discovery::filter_out_self_discovered_peers(
+                &mut discovered,
+                Some("VLX-SELF-0001"),
+                Some("Cosmin#11111"),
+                &local_ips,
+            );
+            assert_eq!(discovered.len(), 1);
+            assert_eq!(discovered[0].velox_id.as_deref(), Some("VLX-LAPT-3333"));
+        }
+
+        #[test]
+        fn self_uris_rejected_by_universal_cta_and_add_friend_modal() {
+            let self_cert = "a1".repeat(32);
+            let remote_cert = "b2".repeat(32);
+            let self_vid = velox_core::friends::derive_velox_id(&self_cert);
+            let remote_vid = velox_core::friends::derive_velox_id(&remote_cert);
+            let local_ips = vec![
+                "192.168.1.50".to_owned(),
+                "10.0.50.5".to_owned(),
+                "100.88.10.5".to_owned(),
+            ];
+            let self_filter = super::SelfDeviceFilter {
+                velox_id: Some(&self_vid),
+                cert_sha256: Some(&self_cert),
+                user_tag: Some("Cosmin#11111"),
+                local_ips: &local_ips,
+            };
+
+            // 1. Self `velox://friend?...` rejected by BOTH `resolve_universal_connect_cta` and `parse_add_friend_input`.
+            let self_friend = FriendEntry {
+                velox_id: self_vid.clone(),
+                user_tag: Some("Cosmin#11111".to_owned()),
+                name: "My-Desktop".to_owned(),
+                cert_sha256: self_cert.clone(),
+                friend_secret: "sec-self".to_owned(),
+                access: FriendAccess::Unattended,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.50".to_owned()),
+                public_endpoint: None,
+                tailscale_ip: Some("100.88.10.5".to_owned()),
+                signaling_server: None,
+                mac_address: None,
+                inbox_pubkey: None,
+            };
+            let self_friend_uri =
+                velox_core::friends::encode_friend_code(&self_friend).expect("encode self friend");
+            assert!(velox_core::cloud_signaling::parse_home_search_connect_input(&self_friend_uri).is_some());
+            assert!(
+                super::resolve_universal_connect_cta(&self_friend_uri, self_filter).is_none(),
+                "self velox://friend CTA must be suppressed"
+            );
+            assert!(
+                parse_add_friend_input(&self_friend_uri, self_filter).is_err(),
+                "self velox://friend must be rejected in AddFriend"
+            );
+
+            // Also rejected when only cert_sha256 matches (even with rotated velox_id/tag).
+            let self_friend_by_cert = FriendEntry {
+                velox_id: "VLX-ALTE-9999".to_owned(),
+                user_tag: Some("Other#99999".to_owned()),
+                ..self_friend.clone()
+            };
+            let self_friend_by_cert_uri =
+                velox_core::friends::encode_friend_code(&self_friend_by_cert)
+                    .expect("encode self friend by cert");
+            assert!(parse_add_friend_input(&self_friend_by_cert_uri, self_filter).is_err());
+            assert!(super::resolve_universal_connect_cta(&self_friend_by_cert_uri, self_filter).is_none());
+
+            // Distinct remote `velox://friend?...` (even with stale overlapping LAN IP) is ACCEPTED.
+            let remote_friend = FriendEntry {
+                velox_id: remote_vid.clone(),
+                user_tag: Some("Elena#22222".to_owned()),
+                name: "Elena-PC".to_owned(),
+                cert_sha256: remote_cert.clone(),
+                friend_secret: "sec-remote".to_owned(),
+                access: FriendAccess::AskApproval,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.50".to_owned()),
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+                mac_address: None,
+                inbox_pubkey: None,
+            };
+            let remote_friend_uri = velox_core::friends::encode_friend_code(&remote_friend)
+                .expect("encode remote friend");
+            assert!(super::resolve_universal_connect_cta(&remote_friend_uri, self_filter).is_some());
+            assert!(matches!(
+                parse_add_friend_input(&remote_friend_uri, self_filter),
+                Ok(AddFriendInput::FriendCode(entry)) if entry.velox_id == remote_vid
+            ));
+
+            // 2. Self `velox://qr?...` suppressed by `resolve_universal_connect_cta`, remote allowed.
+            let self_qr_uri = velox_core::qr::build_velox_qr_uri(&velox_core::qr::QrPairTarget {
+                velox_id: self_vid.clone(),
+                user_tag: Some("Cosmin#11111".to_owned()),
+                name: "My-Desktop".to_owned(),
+                lan_ip: Some("192.168.1.50".to_owned()),
+                tailscale_ip: None,
+                port: 47984,
+                cert_sha256: self_cert.clone(),
+                mac_address: None,
+            })
+            .expect("build self qr");
+            assert!(velox_core::cloud_signaling::parse_home_search_connect_input(&self_qr_uri).is_some());
+            assert!(super::resolve_universal_connect_cta(&self_qr_uri, self_filter).is_none());
+
+            let remote_qr_uri =
+                velox_core::qr::build_velox_qr_uri(&velox_core::qr::QrPairTarget {
+                    velox_id: remote_vid,
+                    user_tag: Some("Elena#22222".to_owned()),
+                    name: "Elena-PC".to_owned(),
+                    lan_ip: Some("192.168.1.88".to_owned()),
+                    tailscale_ip: None,
+                    port: 47984,
+                    cert_sha256: remote_cert.clone(),
+                    mac_address: None,
+                })
+                .expect("build remote qr");
+            assert!(velox_core::cloud_signaling::parse_home_search_connect_input(&remote_qr_uri).is_some());
+            assert!(super::resolve_universal_connect_cta(&remote_qr_uri, self_filter).is_some());
+
+            // 3. Self `velox://pair?...` suppressed by `resolve_universal_connect_cta`, remote allowed.
+            let self_pair_uri = velox_core::security::encode_pairing_uri(
+                &velox_core::protocol::PairingPayload {
+                    host: "192.168.1.50".to_owned(),
+                    port: 47984,
+                    cert_sha256: self_cert.clone(),
+                    pairing_code: "AB23-CD45".to_owned(),
+                },
+            )
+            .expect("encode self pair");
+            assert!(velox_core::cloud_signaling::parse_home_search_connect_input(&self_pair_uri).is_some());
+            assert!(super::resolve_universal_connect_cta(&self_pair_uri, self_filter).is_none());
+
+            let remote_pair_uri = velox_core::security::encode_pairing_uri(
+                &velox_core::protocol::PairingPayload {
+                    host: "192.168.1.88".to_owned(),
+                    port: 47984,
+                    cert_sha256: remote_cert,
+                    pairing_code: "EF67-GH89".to_owned(),
+                },
+            )
+            .expect("encode remote pair");
+            assert!(super::resolve_universal_connect_cta(&remote_pair_uri, self_filter).is_some());
+        }
+
+        #[test]
+        fn self_pruning_and_kvm_target_list_exclude_self_and_preserve_invites_and_remote_dhcp() {
+            let self_cert = "c3".repeat(32);
+            let remote_cert = "d4".repeat(32);
+            let local_ips = vec!["192.168.1.50".to_owned(), "10.0.50.5".to_owned()];
+            let self_filter = super::SelfDeviceFilter {
+                velox_id: Some("VLX-SELF-0001"),
+                cert_sha256: Some(&self_cert),
+                user_tag: Some("Cosmin#11111"),
+                local_ips: &local_ips,
+            };
+
+            let self_by_vid = FriendEntry {
+                velox_id: "VLX-SELF-0001".to_owned(),
+                user_tag: Some("OldTag#00001".to_owned()),
+                name: "SelfByVid".to_owned(),
+                cert_sha256: "e5".repeat(32),
+                friend_secret: "s1".to_owned(),
+                access: FriendAccess::Unattended,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.50".to_owned()),
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+                mac_address: None,
+                inbox_pubkey: None,
+            };
+            let self_by_cert = FriendEntry {
+                velox_id: "VLX-STAL-9999".to_owned(),
+                user_tag: None,
+                name: "SelfByCert".to_owned(),
+                cert_sha256: self_cert.to_ascii_uppercase(),
+                friend_secret: "s2".to_owned(),
+                access: FriendAccess::Unattended,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: None,
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+                mac_address: None,
+                inbox_pubkey: None,
+            };
+            let self_by_tag = FriendEntry {
+                velox_id: "VLX-TAGM-8888".to_owned(),
+                user_tag: Some("cosmin#11111".to_owned()),
+                name: "SelfByTag".to_owned(),
+                cert_sha256: "f6".repeat(32),
+                friend_secret: "s3".to_owned(),
+                access: FriendAccess::Unattended,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: None,
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+                mac_address: None,
+                inbox_pubkey: None,
+            };
+            let inbound_invite = FriendEntry {
+                velox_id: "INV-ABCD-9999".to_owned(),
+                user_tag: None,
+                name: "Marco (Ospite)".to_owned(),
+                cert_sha256: self_cert.clone(),
+                friend_secret: "s-inv".to_owned(),
+                access: FriendAccess::AskApproval,
+                os: "invite".to_owned(),
+                port: 47984,
+                lan_ip: None,
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+                mac_address: None,
+                inbox_pubkey: None,
+            };
+            let remote_dhcp_reused = FriendEntry {
+                velox_id: "VLX-REMO-2222".to_owned(),
+                user_tag: Some("Elena#22222".to_owned()),
+                name: "Elena-PC".to_owned(),
+                cert_sha256: remote_cert,
+                friend_secret: "s-remote".to_owned(),
+                access: FriendAccess::Unattended,
+                os: "windows".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.50".to_owned()),
+                public_endpoint: None,
+                tailscale_ip: None,
+                signaling_server: None,
+                mac_address: None,
+                inbox_pubkey: None,
+            };
+
+            let mut store = FriendsStore {
+                entries: vec![
+                    self_by_vid,
+                    self_by_cert,
+                    self_by_tag,
+                    inbound_invite,
+                    remote_dhcp_reused,
+                ],
+            };
+
+            // Before pruning, `saved_remote_friends_sorted` already excludes self and INV- so KVM never targets self.
+            let kvm_candidates = super::saved_remote_friends_sorted(&store, self_filter);
+            assert_eq!(kvm_candidates.len(), 1);
+            assert_eq!(kvm_candidates[0].velox_id, "VLX-REMO-2222");
+
+            // Self-pruning removes all 3 non-invite self entries while keeping INV- and remote DHCP PC.
+            let removed = super::prune_self_entries_from_store(&mut store, self_filter);
+            assert_eq!(removed, 3);
+            assert_eq!(store.entries.len(), 2);
+            assert!(store.entries.iter().any(|e| e.velox_id == "INV-ABCD-9999"));
+            assert!(store.entries.iter().any(|e| e.velox_id == "VLX-REMO-2222"));
+
+            // Re-running pruning is idempotent.
+            assert_eq!(super::prune_self_entries_from_store(&mut store, self_filter), 0);
+        }
+
+        #[test]
+        fn multi_nic_local_lan_ips_and_connect_code_payload_block_self_echo() {
+            let self_cert = "12".repeat(32);
+            let remote_cert = "34".repeat(32);
+            let cached_nics = vec!["192.168.1.50".to_owned(), "10.0.50.5".to_owned()];
+            let merged_ips = super::collect_self_local_ips(
+                &cached_nics,
+                "192.168.1.50",
+                Some("100.88.10.5"),
+            );
+            assert_eq!(merged_ips.len(), 3);
+            assert!(merged_ips.iter().any(|ip| ip == "10.0.50.5"));
+
+            let self_filter = super::SelfDeviceFilter {
+                velox_id: Some("VLX-SELF-0001"),
+                cert_sha256: Some(&self_cert),
+                user_tag: Some("Cosmin#11111"),
+                local_ips: &merged_ips,
+            };
+
+            // 1. Secondary NIC IP echo in discovered LAN/mDNS peers is filtered out.
+            let secondary_nic_echo = crate::discovery::DiscoveredNamePeer {
+                ip: "10.0.50.5".to_owned(),
+                lan_ip: Some("10.0.50.5".to_owned()),
+                port: 47984,
+                name: "Self-Secondary-NIC".to_owned(),
+                os: "windows".to_owned(),
+                velox_id: None,
+                user_tag: None,
+                mac_address: None,
+                battery_pct: None,
+                charging: false,
+                rtt_ms: Some(1),
+                online: true,
+                velox_ready: true,
+            };
+            let combo = super::build_unified_combo_entries_excluding_self(
+                &[],
+                &HashSet::new(),
+                &[secondary_nic_echo],
+                &[],
+                self_filter,
+            );
+            assert!(combo.is_empty(), "secondary NIC self-echo must be excluded");
+
+            // Secondary NIC direct IP target is also blocked by `is_self_device_identity`.
+            assert!(super::is_self_device_identity(
+                None,
+                None,
+                None,
+                &["10.0.50.5:47984"],
+                self_filter,
+            ));
+
+            // 2. 8-char Cloud Quick Access Code payload matching self is rejected, remote allowed.
+            let self_code_payload = velox_core::cloud_signaling::CloudConnectCodePayload {
+                velox_id: "VLX-SELF-0001".to_owned(),
+                user_tag: Some("Cosmin#11111".to_owned()),
+                cert_sha256: self_cert.clone(),
+                host_name: "My-Desktop".to_owned(),
+                host_os: "windows".to_owned(),
+                pin: "AB23-CD45".to_owned(),
+                port: 47984,
+                lan_ip: Some("10.0.50.5".to_owned()),
+                tailscale_ip: Some("100.88.10.5".to_owned()),
+                pub_addr: None,
+                pub_v6: None,
+                mac: None,
+            };
+            assert!(super::is_self_connect_code_payload(
+                &self_code_payload,
+                self_filter,
+            ));
+
+            let remote_code_payload = velox_core::cloud_signaling::CloudConnectCodePayload {
+                velox_id: "VLX-REMO-2222".to_owned(),
+                user_tag: Some("Elena#22222".to_owned()),
+                cert_sha256: remote_cert,
+                host_name: "Elena-PC".to_owned(),
+                host_os: "windows".to_owned(),
+                pin: "EF67-GH89".to_owned(),
+                port: 47984,
+                lan_ip: Some("192.168.1.50".to_owned()),
+                tailscale_ip: None,
+                pub_addr: None,
+                pub_v6: None,
+                mac: None,
+            };
+            assert!(!super::is_self_connect_code_payload(
+                &remote_code_payload,
+                self_filter,
+            ));
         }
     }
 }

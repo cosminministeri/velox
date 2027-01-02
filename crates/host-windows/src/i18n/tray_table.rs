@@ -488,6 +488,9 @@ pub(super) fn lookup(italian: &str) -> Option<&'static str> {
         }
         "Notifiche PC → Telefono attivate" => "PC → Phone notifications enabled",
         "Notifiche PC → Telefono disattivate" => "PC → Phone notifications disabled",
+        "Non puoi collegarti a questo stesso dispositivo." => {
+            "You cannot connect to this same device."
+        }
         "Near-Lock attivato (blocco PC su disconnessione telefono)" => {
             "Near-Lock enabled (locks PC when phone disconnects)"
         }

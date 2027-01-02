@@ -15,8 +15,8 @@ android {
         applicationId = "com.velox.remote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 35
-        versionName = "0.26.0"
+        versionCode = 36
+        versionName = "0.26.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

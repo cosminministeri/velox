@@ -397,5 +397,7 @@ internal object I18nConnectTable {
         "Sincronizzazione Velox Drive avviata" to "Velox Drive sync started",
         "Collega prima un PC per sincronizzare Velox Drive." to
             "Link a PC first to sync Velox Drive.",
+        "Non puoi collegarti a questo stesso dispositivo." to
+            "You cannot connect to this same device.",
     )
 }
